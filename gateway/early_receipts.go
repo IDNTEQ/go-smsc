@@ -44,10 +44,36 @@ type earlyReceipts struct {
 	// correlation is not published yet; their Pebble record may already be
 	// visible and must not be used.
 	recording map[string]struct{}
+	// Submits on their way south (SubmitRaw running), by handset address:
+	// a held failure receipt for that address may be one of theirs.
+	inflight map[string]int
 }
 
 func newEarlyReceipts() *earlyReceipts {
-	return &earlyReceipts{byID: make(map[string]*earlyReceipt), recording: make(map[string]struct{})}
+	return &earlyReceipts{byID: make(map[string]*earlyReceipt), recording: make(map[string]struct{}),
+		inflight: make(map[string]int)}
+}
+
+// submitSouth sends a submit south. While it runs, the handset address counts
+// as in flight; once the SMSC accepted it, its SMSC id counts as recording
+// until correlate. Either way a receipt that overtakes the response is not
+// taken for a refused submit to the same handset.
+func (r *Router) submitSouth(sub Submitter, dest string, body []byte) (*smpp.SubmitResponse, error) {
+	r.early.mu.Lock()
+	r.early.inflight[dest]++
+	r.early.mu.Unlock()
+	resp, err := sub.SubmitRaw(body)
+	r.early.mu.Lock()
+	if n := r.early.inflight[dest]; n <= 1 {
+		delete(r.early.inflight, dest)
+	} else {
+		r.early.inflight[dest] = n - 1
+	}
+	if err == nil && resp.Error == nil {
+		r.early.recording[resp.MessageID] = struct{}{}
+	}
+	r.early.mu.Unlock()
+	return resp, err
 }
 
 // unknownReceipt is called for a receipt whose SMSC id has no in-memory
@@ -79,13 +105,6 @@ func (r *Router) unknownReceipt(d *smpp.Deliver, smscID, status string, start ti
 	r.metrics.DLRHeldTotal.Inc()
 	r.logger.Debug("receipt with an unknown id, held", zap.String("smsc_msg_id", smscID))
 	return nil
-}
-
-// recording marks an SMSC id whose submit is being recorded; correlate ends it.
-func (r *Router) recording(smscID string) {
-	r.early.mu.Lock()
-	r.early.recording[smscID] = struct{}{}
-	r.early.mu.Unlock()
 }
 
 // correlate publishes an SMSC id -> gateway id correlation and routes a
@@ -180,8 +199,9 @@ type refusalMatch struct {
 // callbacks may run out of order, so the refused submits to the same handset
 // up to and including rs end together, oldest first, and take the held
 // failure receipts (not DELIVRD; a refused submit was not delivered) for that
-// address oldest first. Nothing is returned if a held receipt's timer or an
-// earlier refusal's timer took rs already.
+// address oldest first; none while a submit to that address is on its way
+// south. Nothing is returned if a held receipt's timer or an earlier
+// refusal's timer took rs already.
 func (r *Router) refusalExpired(rs *rejectedSubmit) []refusalMatch {
 	r.early.mu.Lock()
 	defer r.early.mu.Unlock()
@@ -191,6 +211,9 @@ func (r *Router) refusalExpired(rs *rejectedSubmit) []refusalMatch {
 	}
 	var held []heldReceipt
 	for k, e := range r.early.byID {
+		if r.early.inflight[rs.destAddr] > 0 {
+			break // a held receipt may belong to a submit on its way south
+		}
 		if e.status == "DELIVRD" || (e.d.SourceAddr != rs.destAddr && e.d.DestAddr != rs.destAddr) {
 			continue
 		}

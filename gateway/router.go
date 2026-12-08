@@ -533,7 +533,7 @@ func (r *Router) forwardSubmitRaw(c *Connection, gwMsgID, destAddr, sourceAddr s
 		return
 	}
 
-	resp, err := sub.SubmitRaw(rawBody)
+	resp, err := r.submitSouth(sub, destAddr, rawBody)
 	if err != nil {
 		r.logger.Warn("southbound submit failed",
 			zap.String("conn_id", connID),
@@ -580,7 +580,6 @@ func (r *Router) forwardSubmitRaw(c *Connection, gwMsgID, destAddr, sourceAddr s
 // gateway id correlation published, so a receipt that follows at once finds
 // everything in place; a receipt that came even earlier is routed now.
 func (r *Router) forwarded(corr *correlation, smscMsgID, sourceAddr string, rawBody []byte) {
-	r.recording(smscMsgID)
 	if r.store != nil {
 		_ = r.store.StoreSubmit(&SubmitRecord{
 			GwMsgID:     corr.GwMsgID,
@@ -1198,7 +1197,7 @@ func (r *Router) drainSubmitRetries() {
 			continue
 		}
 
-		resp, err := sub.SubmitRaw(p.RawBody)
+		resp, err := r.submitSouth(sub, p.MSISDN, p.RawBody)
 		if err == nil && resp.Error != nil {
 			if se, ok := resp.Error.(*smpp.StatusError); ok && !se.Transient() {
 				r.awaitRejectReceipt(p.GwMsgID, p.ConnID, p.MSISDN, p.SourceAddr, se.Status)

@@ -343,3 +343,63 @@ func TestHeldReceiptsMatchRefusalsInOrder(t *testing.T) {
 		t.Fatalf("GW-B did not get the newer receipt: %+v", b)
 	}
 }
+
+// hookSubmitter hands the router an UNDELIV receipt for its message, then
+// runs during, then returns the id: the receipt is held while the submit is
+// still on its way south.
+type hookSubmitter struct {
+	router *Router
+	during func()
+}
+
+func (s *hookSubmitter) SubmitRaw(body []byte) (*smpp.SubmitResponse, error) {
+	src, dst, _, _ := smpp.ParseDeliverSM(body)
+	d, err := smpp.ParseDeliver(receipt(dst, src, "SMSC-H", "UNDELIV", nil))
+	if err != nil {
+		return nil, err
+	}
+	if err := s.router.HandleDeliver(d); err != nil {
+		return nil, err
+	}
+	s.during()
+	return &smpp.SubmitResponse{MessageID: "SMSC-H"}, nil
+}
+func (s *hookSubmitter) ActiveConnections() int { return 1 }
+func (s *hookSubmitter) IsHealthy() bool        { return true }
+func (s *hookSubmitter) Close() error           { return nil }
+
+// TestRefusalDoesNotTakeInflightReceipt: a refused submit's wait ends while
+// an accepted submit to the same handset is on its way south and its UNDELIV
+// receipt is held. The refusal does not take that receipt.
+func TestRefusalDoesNotTakeInflightReceipt(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	const dst = "99910000066"
+	var mu sync.Mutex
+	var matches []refusalMatch
+	sub := &hookSubmitter{}
+	g := startReceiptGateway(t, ctx, Config{RejectReceiptWaitMs: 60000}, func(r *Router) {
+		sub.router = r
+		sub.during = func() {
+			r.rejected.mu.Lock()
+			rs := r.rejected.byDest[dst][0]
+			r.rejected.mu.Unlock()
+			m := r.refusalExpired(rs) // the refusal's timer fires now
+			mu.Lock()
+			matches = m
+			mu.Unlock()
+		}
+		r.SetSouthboundSubmitter(sub)
+	})
+	g.router.awaitRejectReceipt("GW-R", "engine", dst, "99900060", 0x45)
+	id := g.submit(t, dst)
+	got := g.collect(1, 5*time.Second)
+	if got[id] == nil {
+		t.Fatalf("no receipt for the accepted submit %s", id)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(matches) != 1 || matches[0].held != nil {
+		t.Fatalf("refusal took a receipt: %+v", matches)
+	}
+}
