@@ -93,6 +93,10 @@ type Config struct {
 	SMPPVersion         string // "3.4" or "5.0", from GW_SMPP_VERSION (default "3.4")
 	BindMode            string // "transceiver", "transmitter", "receiver", from GW_BIND_MODE (default "transceiver")
 	CongestionThreshold int    // 0-99, from GW_CONGESTION_THRESHOLD (default 80)
+
+	// Device gateway (GW_DEVICE_*): handset apps on a WebSocket as the
+	// "device" route; off while Device.Addrs is empty.
+	Device DeviceConfig
 }
 
 // LoadConfig reads configuration from environment variables.
@@ -158,7 +162,58 @@ func LoadConfig() Config {
 		SMPPVersion:         getEnv("GW_SMPP_VERSION", "3.4"),
 		BindMode:            getEnv("GW_BIND_MODE", "transceiver"),
 		CongestionThreshold: getEnvInt("GW_CONGESTION_THRESHOLD", 80),
+
+		Device: DeviceConfig{
+			Addrs:          splitTrim(getEnv("GW_DEVICE_ADDR", "")),
+			TLSCertFile:    getEnv("GW_DEVICE_TLS_CERT", ""),
+			TLSKeyFile:     getEnv("GW_DEVICE_TLS_KEY", ""),
+			PlaintextCIDRs: splitTrim(getEnv("GW_DEVICE_PLAINTEXT_CIDRS", "")),
+			SCAddress:      getEnv("GW_DEVICE_SC_ADDRESS", ""),
+			MTTimeout:      getEnvDuration("GW_DEVICE_MT_TIMEOUT", 30*time.Second),
+			Hold:           getEnvDuration("GW_DEVICE_HOLD", 60*time.Second),
+			TunnelTargets:  splitTrim(getEnv("GW_DEVICE_TUNNEL_TARGETS", "")),
+			TunnelDefault:  getEnv("GW_DEVICE_TUNNEL_DEFAULT", ""),
+			TunnelRedirect: getEnvBool("GW_DEVICE_TUNNEL_REDIRECT", false),
+			BIPIdle:        getEnvDuration("GW_DEVICE_BIP_IDLE", 5*time.Minute),
+		},
 	}
+}
+
+// getEnvDuration reads a Go duration ("30s", "5m") or whole seconds.
+func getEnvDuration(key string, fallback time.Duration) time.Duration {
+	v := os.Getenv(key)
+	if v == "" {
+		return fallback
+	}
+	if d, err := time.ParseDuration(v); err == nil && d > 0 {
+		return d
+	}
+	if n, err := strconv.Atoi(v); err == nil && n > 0 {
+		return time.Duration(n) * time.Second
+	}
+	return fallback
+}
+
+// getEnvBool reads true/false, 1/0, yes/no.
+func getEnvBool(key string, fallback bool) bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(key))) {
+	case "1", "true", "yes", "on":
+		return true
+	case "0", "false", "no", "off":
+		return false
+	}
+	return fallback
+}
+
+// splitTrim splits a comma-separated list and drops empty items.
+func splitTrim(v string) []string {
+	var out []string
+	for _, s := range strings.Split(v, ",") {
+		if s = strings.TrimSpace(s); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 func getEnv(key, fallback string) string {

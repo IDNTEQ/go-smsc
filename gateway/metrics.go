@@ -30,6 +30,13 @@ type Metrics struct {
 
 	// Admin
 	AdminLoginTotal *prometheus.CounterVec // labels: status (success, failed)
+
+	// Device gateway
+	DevicesConnected   prometheus.Gauge
+	DeviceMTTotal      *prometheus.CounterVec // labels: outcome
+	DeviceMOTotal      *prometheus.CounterVec // labels: outcome
+	DeviceBIPBytes     *prometheus.CounterVec // labels: direction (up = device to target, down)
+	DeviceAuthFailures prometheus.Counter
 }
 
 // NewMetrics creates and registers all gateway metrics.
@@ -109,6 +116,26 @@ func NewMetrics() *Metrics {
 			Name: "smscgw_admin_login_total",
 			Help: "Total admin login attempts",
 		}, []string{"status"}),
+		DevicesConnected: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "smscgw_devices_connected",
+			Help: "Number of connected handset devices",
+		}),
+		DeviceMTTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "smscgw_device_mt_total",
+			Help: "Device MTs by outcome (delivered, failed, timeout, offline, queue_full, no_device, refused)",
+		}, []string{"outcome"}),
+		DeviceMOTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "smscgw_device_mo_total",
+			Help: "Device MOs by outcome (forwarded, malformed, rate_limited, refused)",
+		}, []string{"outcome"}),
+		DeviceBIPBytes: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "smscgw_device_bip_bytes_total",
+			Help: "Bytes carried by device BIP tunnels (up: device to target, down: target to device)",
+		}, []string{"direction"}),
+		DeviceAuthFailures: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "smscgw_device_auth_failures_total",
+			Help: "Failed device authentications",
+		}),
 	}
 
 	prometheus.MustRegister(
@@ -130,6 +157,11 @@ func NewMetrics() *Metrics {
 		m.RouteResolutions,
 		m.PoolHealthGauge,
 		m.AdminLoginTotal,
+		m.DevicesConnected,
+		m.DeviceMTTotal,
+		m.DeviceMOTotal,
+		m.DeviceBIPBytes,
+		m.DeviceAuthFailures,
 	)
 
 	return m
