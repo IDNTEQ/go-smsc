@@ -102,13 +102,22 @@ If the card does not fit the token's scope the gateway sends
 ```
 
 - `tpdu`: an SMS-DELIVER (TS 23.040 9.2.2.1) built by the gateway from the `submit_sm`: TP-OA from
-  `source_addr` (TON/NPI kept), TP-PID = `protocol_id`, TP-DCS = `data_coding`, TP-UDHI from
-  `esm_class` bit 6, TP-MMS set (no more messages), TP-SCTS = gateway time, TP-UD from
-  `short_message` or `message_payload`. Seven-bit data (DCS general/class groups with the GSM
-  alphabet) arrives in SMPP one septet per octet and is packed; anything else is copied. User
-  data longer than 140 octets is refused at submit (`ESME_RINVMSGLEN`); concatenation is the
-  ESME's job. A destination no device holds is refused with `ESME_RINVDSTADR`, a `submit_sm`
-  the gateway cannot parse with `ESME_RSUBMITFAIL`.
+  `source_addr` (TON/NPI kept), TP-PID = `protocol_id`, TP-DCS from `data_coding` (table below),
+  TP-UDHI from `esm_class` bit 6, TP-MMS set (no more messages), TP-SCTS = gateway time, TP-UD
+  from `short_message` or `message_payload`. GSM 7-bit text is packed after the UDH and its fill
+  bits (a UDH without text still gets the fill octet); anything else is copied. User data longer
+  than 140 octets is refused at submit (`ESME_RINVMSGLEN`); concatenation is the ESME's job. A
+  destination no device holds is refused with `ESME_RINVDSTADR`, a `data_coding` not in the
+  table with `ESME_RINVDCS`, a `submit_sm` the gateway cannot parse with `ESME_RSUBMITFAIL`.
+
+  | `data_coding` (SMPP) | TP-DCS | User data after the UDH |
+  |---|---|---|
+  | `0x00` SMSC default | `0x00` | GSM 7-bit, one septet per octet; packed |
+  | `0x01` IA5, `0x03` Latin-1 | `0x00`, or `0x08` if a character has no GSM 7-bit form | converted to GSM 7-bit (packed) or to UCS2 |
+  | `0x02`, `0x04` octets | `0x04` | copied |
+  | `0x08` UCS2 | `0x08` | copied |
+  | `0x10`–`0x1B`, `0xC0`–`0xFF` (GSM coding groups with a message class, message waiting, data coding / message class; e.g. `0x16`, `0xF6` for SIM data download) | the same value | packed if the group means GSM 7-bit, else copied byte for byte |
+  | anything else | refused | |
 - `sc`: the service centre address for the ENVELOPE (`GW_DEVICE_SC_ADDRESS`), optional.
 - `expires_ms`: how long the gateway waits for the result.
 
@@ -165,7 +174,9 @@ A receipt is sent only if the submit asked for one (`registered_delivery`).
 `tpdu` is an SMS-SUBMIT (TS 23.040 9.2.2.2), as the card gave it in SEND SHORT MESSAGE (packed by
 the app first if the card asked for packing). The gateway turns it into an MO `deliver_sm`:
 `source_addr` = the device MSISDN (TON 1, NPI 1), `destination_addr` = TP-DA (its TON/NPI),
-`esm_class` `0x40` if TP-UDHI, `protocol_id` = TP-PID, `data_coding` = TP-DCS, the user data in
+`esm_class` `0x40` if TP-UDHI, `protocol_id` = TP-PID, `data_coding` from TP-DCS (the general
+group without a message class, `0x00`–`0x0F`, becomes `0x00`, `0x04` or `0x08` by its alphabet;
+any other value is copied), the user data in
 `short_message` (or `message_payload` past 254 octets; seven-bit data unpacked to one septet per
 octet). TP-SRR is ignored: no status report goes back to the device. Causes: 96 malformed TPDU,
 42 over the MO rate (`mo_per_minute`), 21 refused by the gateway.
@@ -185,8 +196,10 @@ octet). TP-SRR is ignored: no status report goes back to the device. Causes: 96 
   from the card's OPEN CHANNEL (data destination address and transport level; `host` empty if
   the card gave none). The gateway picks the target: no host → `default_target`; `host:port` in
   `targets` → that; otherwise, only if `GW_DEVICE_TUNNEL_REDIRECT` is on (labs whose triggers
-  name `127.0.0.1`), `default_target`; else `bip.error` `not_allowed`. The gateway dials the
-  literal target from its own list; it never resolves names the card sent.
+  name `127.0.0.1`), `default_target`; else `bip.error` `not_allowed`. Targets
+  (`GW_DEVICE_TUNNEL_TARGETS`, `GW_DEVICE_TUNNEL_DEFAULT`) are literal IP addresses with a port,
+  so no DNS answer can move them; only a literal IP from the card can match one. The gateway
+  never resolves names, neither the card's nor its own.
 - Error codes: `not_allowed`, `unreachable` (dial failed or timed out, 10 s), `limit` (too many
   channels), `busy` (channel id already open), `disabled` (tunnel off for this token).
 - `bip.data`: raw bytes, base64, at most `bip_chunk` bytes per message. For UDP one message is
@@ -200,9 +213,14 @@ octet). TP-SRR is ignored: no status report goes back to the device. Causes: 96 
   server. Sending past the window is a protocol error (close 4400).
 - `bip.close`: either side, no answer. The gateway sends it when the remote end closes or fails
   (`remote`, `error`) or after `GW_DEVICE_BIP_IDLE` without traffic (`idle`, default 5 min). The
-  app sends it when the card closes the channel (`card`) or the user stops (`user`).
+  app sends it when the card closes the channel (`card`) or the user stops (`user`). Nothing
+  more is sent for a channel after its `bip.close`, by either side. After the app's
+  `bip.close` the gateway writes the data it already took (at most 10 s more), then closes the
+  socket; the channel id is free at once, but until the socket is closed the channel still
+  counts against `bip_channels`, and what the target sends meanwhile is discarded.
 - Rate: `bip_bytes_per_second` per device, both directions together; above it the gateway
-  delays reading.
+  delays reading. Every byte received from a target counts, including UDP datagrams dropped for
+  being larger than `bip_chunk`.
 
 ### error
 
@@ -240,10 +258,18 @@ moment get no receipt.
 
 ## Limits and abuse
 
+When a newer connection replaces an older one (4409), or the token is revoked or expires (4410),
+the older connection loses its authority at once: its tunnel sockets close, and whatever it
+still sends before the close completes is ignored. A gateway that stops closes every
+connection with 1001, including those that have not said `hello` yet.
+
 Per device: one connection; `mt_queue` queued MTs; `mo_per_minute` MOs; `bip_channels` channels;
 `bip_bytes_per_second`; at most 100 frames per second in (above that for 5 s: close 4429; 100
 leaves room for the 64 full `bip.data` frames a second that the default byte rate allows). Per
-remote address: at most 10 failed authentications per minute (then HTTP 429). Hex and base64
+remote address (IPv6: per /64): at most 10 failed authentications per minute (then HTTP 429).
+In all: at most 1000 failed authentications per minute; past that every upgrade request gets
+HTTP 429 until the minute ends, which bounds the gateway's work and memory under a distributed
+attack at the price of locking out devices that reconnect in that minute. Hex and base64
 fields are checked against their limits before decoding.
 
 ## Close codes
@@ -270,8 +296,8 @@ fields are checked against their limits before decoding.
 | `GW_DEVICE_SC_ADDRESS` | empty | Service centre address sent with `sms.mt` |
 | `GW_DEVICE_MT_TIMEOUT` | `30s` | Wait for `sms.mt.result` |
 | `GW_DEVICE_HOLD` | `60s` | Resume window, and how long MTs wait for an offline device |
-| `GW_DEVICE_TUNNEL_TARGETS` | empty | Allowed tunnel targets, `host:port` comma-separated |
-| `GW_DEVICE_TUNNEL_DEFAULT` | empty | Target for an OPEN CHANNEL without an address |
+| `GW_DEVICE_TUNNEL_TARGETS` | empty | Allowed tunnel targets, literal `ip:port` (`[v6]:port`), comma-separated |
+| `GW_DEVICE_TUNNEL_DEFAULT` | empty | Target for an OPEN CHANNEL without an address (literal `ip:port`) |
 | `GW_DEVICE_TUNNEL_REDIRECT` | `false` | Send unlisted addresses to the default target (labs) |
 | `GW_DEVICE_BIP_IDLE` | `5m` | Close an idle tunnel channel |
 
