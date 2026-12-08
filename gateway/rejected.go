@@ -48,21 +48,20 @@ func (r *Router) awaitRejectReceipt(gwMsgID, connID, destAddr, sourceAddr string
 	r.rejected.mu.Lock()
 	defer r.rejected.mu.Unlock()
 	rs.timer = time.AfterFunc(r.rejectReceiptWait, func() {
-		id, held, ok := r.refusalExpired(rs)
-		if !ok {
-			return
+		for _, m := range r.refusalExpired(rs) {
+			if m.held != nil {
+				// The SMSC's failure receipt came under a fresh id and was held.
+				r.routeRefusedReceipt(m.held, m.id, m.rs)
+				continue
+			}
+			code := fmt.Sprintf("%03X", m.rs.status&0xFFF)
+			r.logger.Info("no receipt for a refused submit, sending a synthetic one",
+				zap.String("gw_msg_id", m.rs.gwMsgID),
+				zap.String("dest", m.rs.destAddr),
+				zap.String("err", code),
+			)
+			r.sendSyntheticDLRWithErr(m.rs.connID, m.rs.gwMsgID, m.rs.destAddr, m.rs.sourceAddr, code)
 		}
-		// The SMSC's failure receipt came under a fresh id and was held.
-		if held != nil {
-			r.routeRefusedReceipt(held, id, rs)
-			return
-		}
-		r.logger.Info("no receipt for a refused submit, sending a synthetic one",
-			zap.String("gw_msg_id", gwMsgID),
-			zap.String("dest", destAddr),
-			zap.String("err", errCode),
-		)
-		r.sendSyntheticDLRWithErr(connID, gwMsgID, destAddr, sourceAddr, errCode)
 	})
 	r.rejected.byDest[destAddr] = append(r.rejected.byDest[destAddr], rs)
 }
@@ -92,20 +91,29 @@ func (r *Router) takeRejected(sourceAddr, destAddr string) *rejectedSubmit {
 	return nil
 }
 
-func (r *Router) removeRejected(rs *rejectedSubmit) bool {
+// takeRejectedThrough removes and returns the refused submits to rs's
+// address up to and including rs, oldest first (none if rs is gone), and
+// stops their timers.
+func (r *Router) takeRejectedThrough(rs *rejectedSubmit) []*rejectedSubmit {
 	r.rejected.mu.Lock()
 	defer r.rejected.mu.Unlock()
 	list := r.rejected.byDest[rs.destAddr]
 	for i, x := range list {
-		if x == rs {
-			list = append(list[:i], list[i+1:]...)
-			if len(list) == 0 {
-				delete(r.rejected.byDest, rs.destAddr)
-			} else {
-				r.rejected.byDest[rs.destAddr] = list
-			}
-			return true
+		if x != rs {
+			continue
 		}
+		due := append([]*rejectedSubmit(nil), list[:i+1]...)
+		if rest := list[i+1:]; len(rest) == 0 {
+			delete(r.rejected.byDest, rs.destAddr)
+		} else {
+			r.rejected.byDest[rs.destAddr] = rest
+		}
+		for _, d := range due {
+			if d.timer != nil {
+				d.timer.Stop()
+			}
+		}
+		return due
 	}
-	return false
+	return nil
 }
