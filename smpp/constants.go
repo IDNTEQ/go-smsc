@@ -44,33 +44,33 @@ const (
 // ---------------------------------------------------------------------------
 
 const (
-	StatusAlyBnd            uint32 = 0x00000005 // Already in bound state
-	StatusInvPrtFlg         uint32 = 0x00000006 // Invalid priority flag
-	StatusCantDel           uint32 = 0x00000007 // Cannot delete message
-	StatusInvSrcAdr         uint32 = 0x0000000A // Invalid source address
-	StatusInvDstAdr         uint32 = 0x0000000B // Invalid destination address
-	StatusInvMsgID          uint32 = 0x0000000C // Invalid message ID
-	StatusBindFail          uint32 = 0x0000000D // Bind failed
-	StatusInvPaswd          uint32 = 0x0000000E // Invalid password
-	StatusInvSysID          uint32 = 0x0000000F // Invalid system ID
-	StatusCancelFail        uint32 = 0x00000011 // Cancel SM failed
-	StatusReplaceFail       uint32 = 0x00000013 // Replace SM failed
-	StatusInvDftMsgID       uint32 = 0x00000015 // Invalid default message ID
-	StatusRInvExpiry        uint32 = 0x00000022 // Invalid expiry
-	StatusInvNumDe          uint32 = 0x00000033 // Invalid number of destinations
-	StatusInvDLName         uint32 = 0x00000034 // Invalid DL name
-	StatusInvDstFlag        uint32 = 0x00000040 // Invalid destination flag
-	StatusInvSubRep         uint32 = 0x00000042 // Invalid submit with replace request
-	StatusInvEsmClass       uint32 = 0x00000043 // Invalid ESM class field data
-	StatusCntSubDL          uint32 = 0x00000044 // Cannot submit to DL
-	StatusInvSched          uint32 = 0x00000061 // Invalid scheduled delivery time
-	StatusInvOptParStream   uint32 = 0x000000C0 // Invalid optional parameter stream
-	StatusOptParNotAllwd    uint32 = 0x000000C1 // Optional parameter not allowed
-	StatusInvParLen         uint32 = 0x000000C2 // Invalid parameter length
-	StatusMissingOptParam   uint32 = 0x000000C3 // Missing expected optional parameter
-	StatusInvOptParVal      uint32 = 0x000000C4 // Invalid optional parameter value
-	StatusDeliveryFailure   uint32 = 0x000000FE // Delivery failure (data_sm)
-	StatusUnknownErr        uint32 = 0x000000FF // Unknown error
+	StatusAlyBnd          uint32 = 0x00000005 // Already in bound state
+	StatusInvPrtFlg       uint32 = 0x00000006 // Invalid priority flag
+	StatusCantDel         uint32 = 0x00000007 // Cannot delete message
+	StatusInvSrcAdr       uint32 = 0x0000000A // Invalid source address
+	StatusInvDstAdr       uint32 = 0x0000000B // Invalid destination address
+	StatusInvMsgID        uint32 = 0x0000000C // Invalid message ID
+	StatusBindFail        uint32 = 0x0000000D // Bind failed
+	StatusInvPaswd        uint32 = 0x0000000E // Invalid password
+	StatusInvSysID        uint32 = 0x0000000F // Invalid system ID
+	StatusCancelFail      uint32 = 0x00000011 // Cancel SM failed
+	StatusReplaceFail     uint32 = 0x00000013 // Replace SM failed
+	StatusInvDftMsgID     uint32 = 0x00000015 // Invalid default message ID
+	StatusRInvExpiry      uint32 = 0x00000022 // Invalid expiry
+	StatusInvNumDe        uint32 = 0x00000033 // Invalid number of destinations
+	StatusInvDLName       uint32 = 0x00000034 // Invalid DL name
+	StatusInvDstFlag      uint32 = 0x00000040 // Invalid destination flag
+	StatusInvSubRep       uint32 = 0x00000042 // Invalid submit with replace request
+	StatusInvEsmClass     uint32 = 0x00000043 // Invalid ESM class field data
+	StatusCntSubDL        uint32 = 0x00000044 // Cannot submit to DL
+	StatusInvSched        uint32 = 0x00000061 // Invalid scheduled delivery time
+	StatusInvOptParStream uint32 = 0x000000C0 // Invalid optional parameter stream
+	StatusOptParNotAllwd  uint32 = 0x000000C1 // Optional parameter not allowed
+	StatusInvParLen       uint32 = 0x000000C2 // Invalid parameter length
+	StatusMissingOptParam uint32 = 0x000000C3 // Missing expected optional parameter
+	StatusInvOptParVal    uint32 = 0x000000C4 // Invalid optional parameter value
+	StatusDeliveryFailure uint32 = 0x000000FE // Delivery failure (data_sm)
+	StatusUnknownErr      uint32 = 0x000000FF // Unknown error
 )
 
 // ---------------------------------------------------------------------------

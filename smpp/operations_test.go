@@ -38,7 +38,7 @@ func TestQuerySM_Roundtrip(t *testing.T) {
 func TestParseQuerySMResp_Roundtrip(t *testing.T) {
 	// Build a query_sm_resp body.
 	var body []byte
-	body = append(body, []byte("MSG-42\x00")...)          // message_id
+	body = append(body, []byte("MSG-42\x00")...)           // message_id
 	body = append(body, []byte("210301120000000+\x00")...) // final_date
 	body = append(body, MsgStateDelivered)                 // message_state
 	body = append(body, 0x00)                              // error_code
@@ -229,9 +229,9 @@ func TestDataSM_Roundtrip(t *testing.T) {
 
 func TestParseDataSMResp(t *testing.T) {
 	tests := []struct {
-		name    string
-		body    []byte
-		wantID  string
+		name   string
+		body   []byte
+		wantID string
 	}{
 		{"normal message_id", []byte("DATA-001\x00"), "DATA-001"},
 		{"empty body", nil, ""},
@@ -324,9 +324,9 @@ func TestEncodeSubmitMulti_MultipleDests(t *testing.T) {
 	}
 
 	// Skip remaining mandatory fields to find short_message.
-	offset++ // esm_class
-	offset++ // protocol_id
-	offset++ // priority_flag
+	offset++                              // esm_class
+	offset++                              // protocol_id
+	offset++                              // priority_flag
 	_, offset = readCString(body, offset) // schedule_delivery_time
 	_, offset = readCString(body, offset) // validity_period
 	offset++                              // registered_delivery
@@ -350,19 +350,19 @@ func TestParseSubmitMultiResp_WithUnsuccess(t *testing.T) {
 	// Build a submit_multi_resp body.
 	var body []byte
 	body = append(body, []byte("MULTI-001\x00")...) // message_id
-	body = append(body, 0x02)                        // no_unsuccess = 2
+	body = append(body, 0x02)                       // no_unsuccess = 2
 
 	// Unsuccess entry 1
-	body = append(body, 0x01)                         // dest_addr_ton
-	body = append(body, 0x01)                         // dest_addr_npi
+	body = append(body, 0x01)                          // dest_addr_ton
+	body = append(body, 0x01)                          // dest_addr_npi
 	body = append(body, []byte("+27830001111\x00")...) // destination_addr
 	errBuf := make([]byte, 4)
 	binary.BigEndian.PutUint32(errBuf, StatusInvDstAdr)
 	body = append(body, errBuf...)
 
 	// Unsuccess entry 2
-	body = append(body, 0x01)                         // dest_addr_ton
-	body = append(body, 0x01)                         // dest_addr_npi
+	body = append(body, 0x01)                          // dest_addr_ton
+	body = append(body, 0x01)                          // dest_addr_npi
 	body = append(body, []byte("+27830002222\x00")...) // destination_addr
 	binary.BigEndian.PutUint32(errBuf, StatusThrottled)
 	body = append(body, errBuf...)
@@ -393,7 +393,7 @@ func TestParseSubmitMultiResp_WithUnsuccess(t *testing.T) {
 func TestParseSubmitMultiResp_NoUnsuccess(t *testing.T) {
 	var body []byte
 	body = append(body, []byte("MULTI-OK\x00")...) // message_id
-	body = append(body, 0x00)                       // no_unsuccess = 0
+	body = append(body, 0x00)                      // no_unsuccess = 0
 
 	msgID, unsuccess := ParseSubmitMultiResp(body)
 	if msgID != "MULTI-OK" {
