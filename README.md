@@ -136,6 +136,7 @@ CGO_ENABLED=0 go build -o smsc-gateway ./cmd/smsc-gateway
 - **Retry with backoff** — automatic retry for failed southbound submits
 - **Rate limiting** — per-connection TPS limits
 - **Graceful shutdown** — drain in-flight messages before stopping
+- **Device route** — a handset app with a SIM in a PC/SC reader acts as the SMSC for one MSISDN over a WebSocket (SMS-PP download, MO, BIP tunnel)
 
 ### Embed in Your Application
 
@@ -202,6 +203,31 @@ curl -X POST http://localhost:8080/api/v1/sms/batch \
   -d '{"messages": [{"to": "+27821234567", "body": "Hello!"}]}'
 ```
 
+### Device route
+
+A device is a desktop app that plays the phone for a SIM in a local card reader. It keeps one
+WebSocket (`/device/v1`, subprotocol `smsc-device.v1`) open to the gateway's device listener.
+An MT route to the reserved pool `device` delivers `submit_sm` for the device's MSISDN as an
+SMS-DELIVER to the app; the result comes back as a receipt with the card's
+SMS-DELIVER-REPORT in TLV `0x1400` (like ss7-gateway). Short messages the card sends go north
+as MO `deliver_sm`, and BIP channels the card opens can be tunnelled to allow-listed targets.
+The protocol, limits and close codes are in [docs/device-protocol.md](docs/device-protocol.md).
+
+```bash
+# Listener: TLS, or plaintext on loopback / GW_DEVICE_PLAINTEXT_CIDRS only
+GW_DEVICE_ADDR=127.0.0.1:8812 GW_DEVICE_TUNNEL_TARGETS=127.0.0.1:8443 ./smsc-gateway
+
+# Admin JWT, then a device token (shown once; only its SHA-256 is stored)
+JWT=$(curl -s -X POST http://localhost:8080/admin/api/login   -d '{"username":"admin","password":"..."}' | jq -r .token)
+curl -s -X POST http://localhost:8080/admin/api/devices -H "Authorization: Bearer $JWT"   -d '{"name":"lab card 96","msisdn":"99910000096","iccid":"89999010000000000996"}'
+curl -s http://localhost:8080/admin/api/devices -H "Authorization: Bearer $JWT"
+curl -s -X DELETE http://localhost:8080/admin/api/devices/dev_... -H "Authorization: Bearer $JWT"
+```
+
+Route the number with an MT route `{"prefix":"99910000096","pools":[{"name":"device"}]}`
+(admin API or `GW_BOOTSTRAP_FILE`). The bootstrap file can also list devices by
+`token_sha256` (`printf %s "$TOKEN" | sha256sum`).
+
 ### Configuration
 
 All settings via environment variables:
@@ -229,6 +255,16 @@ All settings via environment variables:
 | `GW_ENQUIRE_LINK_SEC` | `30` | Keep-alive interval for client connections |
 | `GW_IDLE_TIMEOUT_SEC` | `120` | Close idle connections after this |
 | `GW_DRAIN_TIMEOUT_SEC` | `10` | Graceful shutdown drain timeout |
+| `GW_DEVICE_ADDR` | | Device listener address(es), comma-separated (empty = off) |
+| `GW_DEVICE_TLS_CERT`, `GW_DEVICE_TLS_KEY` | | Device listener TLS |
+| `GW_DEVICE_PLAINTEXT_CIDRS` | | Networks where `ws://` is allowed besides loopback |
+| `GW_DEVICE_SC_ADDRESS` | | Service centre address sent with each MT |
+| `GW_DEVICE_MT_TIMEOUT` | `30s` | Wait for the device's result (then `err:998`) |
+| `GW_DEVICE_HOLD` | `60s` | Resume window; how long MTs wait for an offline device (then `err:999`) |
+| `GW_DEVICE_TUNNEL_TARGETS` | | Allowed BIP tunnel targets, `host:port` comma-separated |
+| `GW_DEVICE_TUNNEL_DEFAULT` | | Tunnel target for an OPEN CHANNEL without an address |
+| `GW_DEVICE_TUNNEL_REDIRECT` | `false` | Send unlisted tunnel addresses to the default target (labs) |
+| `GW_DEVICE_BIP_IDLE` | `5m` | Close an idle tunnel channel |
 
 ## Mock SMSC
 
