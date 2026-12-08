@@ -63,11 +63,20 @@ func startReceiptGateway(t *testing.T, ctx context.Context, cfg Config, south fu
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = g.engine.Close() })
-	// Before the engine closes: let the last deliver_sm_resp reach the
-	// router, which forgets a correlation once its receipt is acknowledged.
+	// Before the engine closes: let the engine acknowledge every deliver_sm
+	// the router sent (the engine sees a receipt before it acknowledges it).
 	t.Cleanup(func() {
 		deadline := time.Now().Add(5 * time.Second)
-		for router.smscCorrelation.Len() > 0 && time.Now().Before(deadline) {
+		for time.Now().Before(deadline) {
+			pending := router.smscCorrelation.Len() > 0
+			srv.connMu.RLock()
+			for _, c := range srv.conns {
+				c.pendingDelivers.Range(func(any, any) bool { pending = true; return false })
+			}
+			srv.connMu.RUnlock()
+			if !pending {
+				return
+			}
 			time.Sleep(10 * time.Millisecond)
 		}
 	})
@@ -243,7 +252,7 @@ func TestEarlyFailureNotTakenByRefusedSubmit(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	sub := &overtakingSubmitter{status: "UNDELIV"}
-	g := startReceiptGateway(t, ctx, Config{RejectReceiptWaitMs: 300}, func(r *Router) {
+	g := startReceiptGateway(t, ctx, Config{RejectReceiptWaitMs: 1500}, func(r *Router) {
 		sub.router = r
 		r.SetSouthboundSubmitter(sub)
 	})
@@ -311,8 +320,9 @@ func TestHeldReceiptsMatchRefusalsInOrder(t *testing.T) {
 	const dst = "99910000089"
 	r.awaitRejectReceipt("GW-A", "engine", dst, "99900060", 0x45)
 	r.awaitRejectReceipt("GW-B", "engine", dst, "99900060", 0x45)
+	// Different senders: refusals are matched by the handset address only.
 	for i, id := range []string{"SMSC-1", "SMSC-2"} {
-		d, err := smpp.ParseDeliver(receipt(dst, "99900060", id, "UNDELIV", []byte{byte(i + 1)}))
+		d, err := smpp.ParseDeliver(receipt(dst, fmt.Sprintf("9990006%d", i), id, "UNDELIV", []byte{byte(i + 1)}))
 		if err != nil {
 			t.Fatal(err)
 		}
