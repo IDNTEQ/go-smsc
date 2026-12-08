@@ -218,6 +218,14 @@ func (c *deviceConn) close(code websocket.StatusCode, reason string) {
 	})
 }
 
+// terminate takes a connection's authority away at once (replaced, revoked,
+// gateway stopping): messages it still sends are ignored, its tunnel sockets
+// are closed now, and a close frame is queued.
+func (c *deviceConn) terminate(code websocket.StatusCode, reason string) {
+	c.close(code, reason)
+	c.tun.closeAll()
+}
+
 func (c *deviceConn) writeLoop() {
 	for {
 		var f outFrame
@@ -329,8 +337,15 @@ func (c *deviceConn) readLoop() {
 	}
 }
 
-// handle processes one message; false ends the connection.
+// handle processes one message; false ends the connection. Once a close is
+// requested the connection reads on (for the peer's close frame) but acts on
+// nothing.
 func (c *deviceConn) handle(data []byte) bool {
+	select {
+	case <-c.closing:
+		return true
+	default:
+	}
 	var m deviceMsg
 	err := json.Unmarshal(data, &m)
 	hello := c.sessionOrNil() == nil

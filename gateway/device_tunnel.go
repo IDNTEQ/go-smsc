@@ -53,14 +53,25 @@ type msgBIPClose struct {
 	Reason  string `json:"reason"`
 }
 
+// bipDrainTimeout bounds how long a channel the device closed may take to
+// write its pending data before the socket is closed anyway.
+const bipDrainTimeout = 10 * time.Second
+
 // bipTunnel holds the tunnel channels of one connection.
 type bipTunnel struct {
-	c      *deviceConn
-	rate   *byteRate
-	mu     sync.Mutex
-	chans  map[int]*bipChannel // open or being opened
-	closed bool
+	c        *deviceConn
+	rate     *byteRate
+	mu       sync.Mutex
+	chans    map[int]*bipChannel      // open or being opened
+	draining map[*bipChannel]struct{} // closed by the device, still writing
+	closed   bool                     // the connection is gone: no new channels
+
+	// Dropped oversize UDP datagrams, logged at most every dropLogEvery.
+	dropped     int
+	lastDropLog time.Time
 }
+
+const dropLogEvery = 10 * time.Second
 
 type bipChannel struct {
 	t         *bipTunnel
@@ -84,13 +95,16 @@ type bipChannel struct {
 
 func newBIPTunnel(c *deviceConn) *bipTunnel {
 	burst := max(c.g.cfg.BIPChunk, c.g.cfg.BIPBytesPerSecond/4)
-	return &bipTunnel{c: c, chans: map[int]*bipChannel{}, rate: newByteRate(c.g.cfg.BIPBytesPerSecond, burst)}
+	return &bipTunnel{c: c, chans: map[int]*bipChannel{}, draining: map[*bipChannel]struct{}{},
+		rate: newByteRate(c.g.cfg.BIPBytesPerSecond, burst)}
 }
 
+// channelCount counts open channels and channels still draining: both hold a
+// socket, so both count against bip_channels.
 func (c *deviceConn) channelCount() int {
 	c.tun.mu.Lock()
 	defer c.tun.mu.Unlock()
-	return len(c.tun.chans)
+	return len(c.tun.chans) + len(c.tun.draining)
 }
 
 func (t *bipTunnel) bipError(re string, ch int, code, msg string) {
@@ -141,7 +155,7 @@ func (t *bipTunnel) open(m *deviceMsg) {
 		t.mu.Unlock()
 		t.bipError(m.ID, m.Channel, "busy", "channel already open")
 		return
-	case len(t.chans) >= g.cfg.BIPChannels:
+	case len(t.chans)+len(t.draining) >= g.cfg.BIPChannels:
 		t.mu.Unlock()
 		t.bipError(m.ID, m.Channel, "limit", "too many channels")
 		return
@@ -204,10 +218,12 @@ func (t *bipTunnel) get(id int) *bipChannel {
 	return ch
 }
 
-// remove takes a channel out of the table; false if it was not there.
+// remove takes a channel out of the tables; false if it was not open (it
+// may have been draining).
 func (t *bipTunnel) remove(ch *bipChannel) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	delete(t.draining, ch)
 	if t.chans[ch.id] == ch {
 		delete(t.chans, ch.id)
 		return true
@@ -277,12 +293,15 @@ func (t *bipTunnel) ack(m *deviceMsg) bool {
 }
 
 // closeFromDevice handles bip.close: pending data is written, then the
-// socket is closed. No answer.
+// socket is closed. No answer. The channel id is free at once; until the
+// socket is closed (at most bipDrainTimeout) the channel still counts
+// against bip_channels.
 func (t *bipTunnel) closeFromDevice(m *deviceMsg) {
 	t.mu.Lock()
 	ch := t.chans[m.Channel]
 	if ch != nil {
 		delete(t.chans, m.Channel)
+		t.draining[ch] = struct{}{}
 	}
 	t.mu.Unlock()
 	if ch == nil {
@@ -292,23 +311,49 @@ func (t *bipTunnel) closeFromDevice(m *deviceMsg) {
 	ch.closeReq = true
 	open := ch.sock != nil
 	ch.mu.Unlock()
-	if open {
-		ch.signal()
-	} else {
+	if !open {
 		ch.shutdown("", false) // still dialling
+		return
 	}
+	time.AfterFunc(bipDrainTimeout, func() { ch.shutdown("", false) })
+	ch.signal()
 }
 
-// closeAll closes every channel without notice (the connection is gone).
+// closeAll closes every channel, open or draining, without notice: the
+// connection is gone or no longer authorized. No channel opens afterwards.
 func (t *bipTunnel) closeAll() {
 	t.mu.Lock()
 	t.closed = true
-	chans := t.chans
+	all := make([]*bipChannel, 0, len(t.chans)+len(t.draining))
+	for _, ch := range t.chans {
+		all = append(all, ch)
+	}
+	for ch := range t.draining {
+		all = append(all, ch)
+	}
 	t.chans = map[int]*bipChannel{}
+	t.draining = map[*bipChannel]struct{}{}
 	t.mu.Unlock()
-	for _, ch := range chans {
+	for _, ch := range all {
 		ch.shutdown("", false)
 	}
+}
+
+// droppedDatagram counts an oversize UDP datagram and logs the drops at most
+// every dropLogEvery.
+func (t *bipTunnel) droppedDatagram(n int) {
+	t.mu.Lock()
+	t.dropped++
+	now := time.Now()
+	if now.Sub(t.lastDropLog) < dropLogEvery {
+		t.mu.Unlock()
+		return
+	}
+	count := t.dropped
+	t.dropped, t.lastDropLog = 0, now
+	t.mu.Unlock()
+	t.c.g.logger.Info("device tunnel: UDP datagrams larger than bip_chunk dropped",
+		zap.String("device", t.c.dev.String()), zap.Int("count", count), zap.Int("last_len", n))
 }
 
 // idleLoop closes channels without traffic for BIPIdle.
@@ -361,7 +406,7 @@ func (ch *bipChannel) shutdown(reason string, notify bool) {
 	ch.shut = true
 	ch.cond.Broadcast()
 	sock := ch.sock
-	if notify {
+	if notify && !ch.closeReq { // never for a channel the device closed
 		ch.t.c.send(msgBIPClose{Type: "bip.close", Channel: ch.id, Reason: reason})
 	}
 	ch.mu.Unlock()
@@ -447,19 +492,22 @@ func (ch *bipChannel) readLoop() {
 			n, err = ch.sock.Read(buf[:min(cfg.BIPChunk, avail)])
 		}
 		if n > 0 {
+			// Every byte received counts against the rate, dropped or not.
+			if !ch.t.rate.wait(n, ch.done) {
+				return
+			}
 			if udp && n > cfg.BIPChunk {
-				ch.t.c.g.logger.Info("device tunnel: datagram larger than bip_chunk dropped", zap.Int("len", n))
+				ch.t.droppedDatagram(n)
 			} else {
-				if !ch.t.rate.wait(n, ch.done) {
-					return
-				}
 				ch.mu.Lock()
 				if ch.shut {
 					ch.mu.Unlock()
 					return
 				}
-				ch.sentUnacked += n
-				ch.t.c.send(msgBIPData{Type: "bip.data", Channel: ch.id, Data: base64.StdEncoding.EncodeToString(buf[:n])})
+				if !ch.closeReq { // after the device closed the channel: discard
+					ch.sentUnacked += n
+					ch.t.c.send(msgBIPData{Type: "bip.data", Channel: ch.id, Data: base64.StdEncoding.EncodeToString(buf[:n])})
+				}
 				ch.mu.Unlock()
 				ch.t.countBytes("down", n)
 				ch.touch()

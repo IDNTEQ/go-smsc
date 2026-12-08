@@ -72,8 +72,8 @@ func refuse(status uint32) *smpp.SubmitResponse {
 
 // submit takes an MT submit_sm for a device. It returns at once with the
 // SMSC message id, or with a refusal: ESME_RINVDSTADR (no device holds the
-// number), ESME_RINVMSGLEN (more than one SMS), ESME_RMSGQFUL (queue full),
-// ESME_RSUBMITFAIL (malformed).
+// number), ESME_RINVMSGLEN (more than one SMS), ESME_RINVDCS (data_coding not
+// carried), ESME_RMSGQFUL (queue full), ESME_RSUBMITFAIL (malformed).
 func (g *DeviceGateway) submit(body []byte) *smpp.SubmitResponse {
 	sm, err := parseSubmitSM(body)
 	if err != nil {
@@ -93,8 +93,11 @@ func (g *DeviceGateway) submit(body []byte) *smpp.SubmitResponse {
 	if err != nil {
 		g.countMT("refused")
 		g.logger.Info("device MT refused", zap.String("dest", dest), zap.Error(err))
-		if errors.Is(err, errMsgTooLong) {
+		switch {
+		case errors.Is(err, errMsgTooLong):
 			return refuse(smpp.StatusInvMsgLen)
+		case errors.Is(err, errBadDataCoding):
+			return refuse(smpp.StatusInvDCS)
 		}
 		return refuse(smpp.StatusSubmitFail)
 	}
@@ -266,7 +269,7 @@ func (g *DeviceGateway) endDevice(id, reason string) {
 	}
 	g.mu.Unlock()
 	if c != nil {
-		c.close(closeRevoked, reason)
+		c.terminate(closeRevoked, reason)
 	}
 	g.updateConnectedGauge()
 }
@@ -291,6 +294,9 @@ func identityMismatch(d *Device, h *deviceMsg) string {
 func (g *DeviceGateway) attach(c *deviceConn, h *deviceMsg) (websocket.StatusCode, string) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if g.stopped {
+		return websocket.StatusGoingAway, "gateway stopping"
+	}
 	dev, ok := g.store.Get(c.dev.ID)
 	if !ok || dev.Expired(time.Now()) {
 		return closeRevoked, "token revoked or expired"
@@ -299,7 +305,7 @@ func (g *DeviceGateway) attach(c *deviceConn, h *deviceMsg) (websocket.StatusCod
 	resumed := s != nil && h.Resume != nil && h.Resume.Session != "" && h.Resume.Session == s.id
 	if s != nil && !resumed {
 		if s.conn != nil {
-			s.conn.close(closeReplaced, "replaced by a newer connection")
+			s.conn.terminate(closeReplaced, "replaced by a newer connection")
 			s.conn = nil
 		}
 		if e := s.inflight; e != nil {
@@ -319,7 +325,7 @@ func (g *DeviceGateway) attach(c *deviceConn, h *deviceMsg) (websocket.StatusCod
 		g.sessions[dev.ID] = s
 	}
 	if s.conn != nil && s.conn != c {
-		s.conn.close(closeReplaced, "replaced by a newer connection")
+		s.conn.terminate(closeReplaced, "replaced by a newer connection")
 	}
 	if s.hold != nil {
 		s.hold.Stop()
@@ -338,8 +344,8 @@ func (g *DeviceGateway) attach(c *deviceConn, h *deviceMsg) (websocket.StatusCod
 			BIPWindow: g.cfg.BIPWindow, BIPChunk: g.cfg.BIPChunk, BIPBytesPerSecond: g.cfg.BIPBytesPerSecond},
 		BIP: welcomeBIP{Tunnel: tunnel, Targets: []string{}}}
 	if tunnel {
-		w.BIP.Targets = g.targets
-		w.BIP.DefaultTarget = g.cfg.TunnelDefault
+		w.BIP.Targets = g.targetStrings()
+		w.BIP.DefaultTarget = g.defaultTarget()
 	}
 	c.send(w)
 	if s.inflight != nil {
@@ -403,7 +409,7 @@ func (g *DeviceGateway) mtResult(c *deviceConn, m *deviceMsg) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	s := c.sess
-	if s == nil || s.conn != c || s.inflight == nil || s.inflight.gid != m.Re {
+	if !g.ownsLocked(c) || s.inflight == nil || s.inflight.gid != m.Re {
 		c.sendError(m.Re, "unknown_id", "no sms.mt in flight with this id")
 		return
 	}
@@ -422,6 +428,13 @@ func (g *DeviceGateway) mtResult(c *deviceConn, m *deviceMsg) {
 		zap.String("detail", detail))
 	g.settleLocked(s, e, o, outcome)
 	g.pumpLocked(s)
+}
+
+// ownsLocked reports whether c is the live connection of its device's
+// current session.
+func (g *DeviceGateway) ownsLocked(c *deviceConn) bool {
+	s := c.sess
+	return s != nil && s.conn == c && g.sessions[s.dev.ID] == s
 }
 
 // maxTPDUOctets bounds a TPDU from a device (an SMS TPDU is at most 176 octets).
@@ -450,6 +463,10 @@ func (g *DeviceGateway) mo(c *deviceConn, m *deviceMsg) {
 	}
 	g.mu.Lock()
 	s := c.sess
+	if !g.ownsLocked(c) {
+		g.mu.Unlock()
+		return // replaced or revoked: the connection is closing
+	}
 	now := time.Now()
 	cut := now.Add(-time.Minute)
 	i := 0
@@ -485,6 +502,12 @@ func (g *DeviceGateway) mo(c *deviceConn, m *deviceMsg) {
 	d, err := smpp.ParseDeliver(buildMODeliverSM(dev.MSISDN, sub))
 	if err != nil || g.handler == nil {
 		answer(rpCauseRefused, "refused")
+		return
+	}
+	g.mu.Lock()
+	owns := g.ownsLocked(c)
+	g.mu.Unlock()
+	if !owns {
 		return
 	}
 	if err := g.handler(d); err != nil {

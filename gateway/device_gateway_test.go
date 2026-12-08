@@ -13,7 +13,6 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
-	"io"
 	"math/big"
 	"net"
 	"net/http"
@@ -459,7 +458,7 @@ func TestDeviceGateway_MOReachesEngine(t *testing.T) {
 }
 
 // startEcho serves TCP: it echoes data, closes on "quit", and reports each
-// connection closed by the client on closed.
+// connection the client closed (or reset) on closed.
 func startEcho(t *testing.T) (string, chan struct{}) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -484,9 +483,10 @@ func startEcho(t *testing.T) (string, chan struct{}) {
 						}
 						_, _ = c.Write(buf[:n])
 					}
-					if err != nil {
-						if err == io.EOF {
-							closed <- struct{}{}
+					if err != nil { // EOF, or a reset if unread data was left behind
+						select {
+						case closed <- struct{}{}:
+						default:
 						}
 						return
 					}
@@ -972,6 +972,9 @@ func TestDeviceGateway_SubmitRefusals(t *testing.T) {
 		return r.Error.(*smpp.StatusError).Status
 	}
 	body := func(dst string, ud []byte) []byte { return submitBody("1", 1, 1, dst, 0, 0x7f, 0xf6, 1, ud) }
+	if s := status(gw.submit(submitBody("1", 1, 1, devMSISDN, 0, 0, 0x05, 1, []byte{1}))); s != smpp.StatusInvDCS {
+		t.Fatalf("data_coding 0x05: %x", s)
+	}
 	if s := status(gw.submit(body("99910000095", []byte{1}))); s != smpp.StatusInvDstAdr {
 		t.Fatalf("unknown destination: %x", s)
 	}
@@ -1124,5 +1127,257 @@ func TestBootstrapFile_Devices(t *testing.T) {
 		if _, err := LoadBootstrapFile(p, nil); err == nil {
 			t.Fatalf("accepted: %s", bad)
 		}
+	}
+}
+
+func TestAuthLimiter(t *testing.T) {
+	now := time.Now()
+	l := newAuthLimiter(2, 5, time.Minute)
+	a, b := net.ParseIP("192.0.2.1"), net.ParseIP("192.0.2.2")
+	l.failed(a, now)
+	if l.blocked(a, now) {
+		t.Fatal("blocked after one failure")
+	}
+	l.failed(a, now)
+	if !l.blocked(a, now) || l.blocked(b, now) {
+		t.Fatal("per-address limit")
+	}
+	// IPv6 addresses count per /64.
+	v6a, v6b, v6c := net.ParseIP("2001:db8:1:2::1"), net.ParseIP("2001:db8:1:2:ffff::9"), net.ParseIP("2001:db8:1:3::1")
+	l.failed(v6a, now)
+	l.failed(v6b, now)
+	if !l.blocked(v6b, now) || l.blocked(v6c, now) {
+		t.Fatal("IPv6 /64 grouping")
+	}
+	// The global budget (5) is spent: everyone waits for the next window, and
+	// the table stops growing.
+	l.failed(b, now)
+	for i := range 100 {
+		l.failed(net.IPv4(198, 51, 100, byte(i)), now)
+	}
+	if !l.blocked(net.ParseIP("203.0.113.1"), now) || len(l.fails) > 5 || l.total != 5 {
+		t.Fatalf("global budget: %d entries, total %d", len(l.fails), l.total)
+	}
+	later := now.Add(time.Minute)
+	if l.blocked(a, later) || l.blocked(net.ParseIP("203.0.113.1"), later) || len(l.fails) != 0 {
+		t.Fatal("next window not fresh")
+	}
+}
+
+func TestDeviceGateway_TunnelTargetsLiteralIP(t *testing.T) {
+	ds, _ := NewDeviceStore(openTestStore(t))
+	newGW := func(targets []string, def string) (*DeviceGateway, error) {
+		return NewDeviceGateway(DeviceConfig{Addrs: []string{"127.0.0.1:0"}, TunnelTargets: targets, TunnelDefault: def},
+			ds, nil, nil, zap.NewNop())
+	}
+	for _, bad := range [][]string{{"localhost:8443"}, {"ota.example:8443"}, {"127.0.0.1"}, {"127.0.0.1:0"}, {"[::1]"}} {
+		if _, err := newGW(bad, ""); err == nil {
+			t.Fatalf("target %v accepted", bad)
+		}
+	}
+	if _, err := newGW(nil, "ota.example:8443"); err == nil {
+		t.Fatal("default target name accepted")
+	}
+	gw, err := newGW([]string{"127.0.0.1:8443", "[::1]:8443"}, "[0:0::1]:9443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		host string
+		port int
+		want string
+	}{
+		{"127.0.0.1", 8443, "127.0.0.1:8443"},
+		{"::ffff:127.0.0.1", 8443, "127.0.0.1:8443"},
+		{"0:0:0:0:0:0:0:1", 8443, "[::1]:8443"},
+		{"", 0, "[::1]:9443"},
+		{"localhost", 8443, ""},
+		{"127.0.0.1", 8444, ""},
+	} {
+		if got, _ := gw.pickTarget(c.host, c.port); got != c.want {
+			t.Errorf("pickTarget(%q, %d) = %q, want %q", c.host, c.port, got, c.want)
+		}
+	}
+}
+
+// TestDeviceGateway_BIPDraining: a channel the device closed counts against
+// bip_channels until its pending data is written, sends nothing more, and is
+// cut when the connection goes.
+func TestDeviceGateway_BIPDraining(t *testing.T) {
+	echo, closed := startEcho(t)
+	h := newDevTest(t, func(c *DeviceConfig) {
+		c.TunnelTargets = []string{echo}
+		c.BIPChannels = 1
+		c.BIPChunk = 4
+		c.BIPBytesPerSecond = 8 // burst 4 octets: each further chunk waits
+	})
+	f, _ := h.connect(nil)
+	open := func(id string) map[string]any {
+		f.send(map[string]any{"type": "bip.open", "id": id, "channel": 1, "transport": "tcp", "host": "127.0.0.1", "port": h.portOf(echo)})
+		for {
+			m := f.expect2("bip.opened", "bip.error", "bip.data", "bip.ack")
+			if m["type"] == "bip.opened" || m["type"] == "bip.error" {
+				return m
+			}
+		}
+	}
+	if m := open("d-1"); m["type"] != "bip.opened" {
+		t.Fatalf("open: %v", m)
+	}
+	for _, s := range []string{"aaaa", "bbbb", "cccc"} {
+		f.send(map[string]any{"type": "bip.data", "channel": 1, "data": b64(s)})
+	}
+	f.send(map[string]any{"type": "bip.close", "channel": 1, "reason": "card"})
+	if m := open("d-2"); m["type"] != "bip.error" || m["code"] != "limit" {
+		t.Fatalf("open while draining: %v", m)
+	}
+	select {
+	case <-closed: // drained and closed
+	case <-time.After(wait):
+		t.Fatal("draining channel never closed")
+	}
+	waitFor(t, func() bool { return h.gw.State(h.dev.ID).Channels == 0 })
+	if m := open("d-3"); m["type"] != "bip.opened" {
+		t.Fatalf("open after the drain: %v", m)
+	}
+
+	// The connection goes while a channel drains: its socket closes at once.
+	for _, s := range []string{"dddd", "eeee", "ffff", "gggg", "hhhh", "iiii"} {
+		f.send(map[string]any{"type": "bip.data", "channel": 1, "data": b64(s)})
+	}
+	f.send(map[string]any{"type": "bip.close", "channel": 1, "reason": "card"})
+	waitFor(t, func() bool { return h.gw.State(h.dev.ID).Channels == 1 })
+	_ = f.ws.CloseNow()
+	select {
+	case <-closed:
+	case <-time.After(1500 * time.Millisecond): // the drain would take about 3 s
+		t.Fatal("draining channel survived the connection")
+	}
+}
+
+// expect2 returns the next message, which must be one of types.
+func (f *fakeDev) expect2(types ...string) map[string]any {
+	f.t.Helper()
+	m, ok := f.next(wait)
+	if !ok {
+		f.t.Fatalf("no %v", types)
+	}
+	for _, typ := range types {
+		if m["type"] == typ {
+			return m
+		}
+	}
+	f.t.Fatalf("got %v, want one of %v", m, types)
+	return nil
+}
+
+// TestDeviceGateway_ReplacedConnectionLosesAuthority: the moment a newer
+// connection takes over, the older one's tunnel sockets close and its MOs are
+// ignored.
+func TestDeviceGateway_ReplacedConnectionLosesAuthority(t *testing.T) {
+	echo, closed := startEcho(t)
+	h := newDevTest(t, func(c *DeviceConfig) { c.TunnelTargets = []string{echo} })
+	a, _ := h.connect(nil)
+	a.send(map[string]any{"type": "bip.open", "id": "d-1", "channel": 1, "transport": "tcp", "host": "127.0.0.1", "port": h.portOf(echo)})
+	a.expect("bip.opened")
+	h.connect(nil)
+	select {
+	case <-closed:
+	case <-time.After(wait):
+		t.Fatal("the replaced connection's tunnel socket is still open")
+	}
+	tpdu := "01 05 08 91 99 09 00 05 7f f6 02 0102"
+	_ = a.ws.Write(context.Background(), websocket.MessageText,
+		[]byte(`{"type":"sms.mo","id":"d-2","tpdu":"`+strings.ReplaceAll(tpdu, " ", "")+`"}`))
+	h.noDeliver(300 * time.Millisecond)
+
+	// Revocation does the same.
+	a2, _ := h.connect(nil)
+	a2.send(map[string]any{"type": "bip.open", "id": "d-3", "channel": 1, "transport": "tcp", "host": "127.0.0.1", "port": h.portOf(echo)})
+	a2.expect("bip.opened")
+	if _, err := h.gw.Revoke(h.dev.ID); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-closed:
+	case <-time.After(wait):
+		t.Fatal("the revoked connection's tunnel socket is still open")
+	}
+}
+
+// TestDeviceGateway_UDPOversizeCharged: dropped oversize datagrams count
+// against the byte rate, and the drops are logged once per interval.
+func TestDeviceGateway_UDPOversizeCharged(t *testing.T) {
+	udp, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = udp.Close() })
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			_, from, err := udp.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			for range 5 {
+				_, _ = udp.WriteTo(bytes.Repeat([]byte{'x'}, 200), from)
+			}
+			_, _ = udp.WriteTo([]byte("ok"), from)
+		}
+	}()
+	target := udp.LocalAddr().String()
+	h := newDevTest(t, func(c *DeviceConfig) {
+		c.TunnelTargets = []string{target}
+		c.BIPChunk = 100
+		c.BIPBytesPerSecond = 1000 // burst 250
+	})
+	f, _ := h.connect(nil)
+	f.send(map[string]any{"type": "bip.open", "id": "d-1", "channel": 1, "transport": "udp", "host": "127.0.0.1", "port": h.portOf(target)})
+	f.expect("bip.opened")
+	start := time.Now()
+	f.send(map[string]any{"type": "bip.data", "channel": 1, "data": b64("go")})
+	if _, data := f.collect(ackAndEcho("ok")); data != "ok" {
+		t.Fatalf("data %q", data)
+	}
+	// 1000 octets dropped at 1000 octets/s with a 250-octet burst.
+	if el := time.Since(start); el < 500*time.Millisecond {
+		t.Fatalf("the small datagram came after %v: dropped datagrams not charged", el)
+	}
+	if n := h.logs.FilterMessage("device tunnel: UDP datagrams larger than bip_chunk dropped").Len(); n != 1 {
+		t.Fatalf("%d drop log entries, want 1", n)
+	}
+}
+
+// TestDeviceGateway_StopClosesConnectionsBeforeHello: Stop closes upgraded
+// connections that have not said hello, and they cannot attach after it.
+func TestDeviceGateway_StopClosesConnectionsBeforeHello(t *testing.T) {
+	h := newDevTest(t, func(c *DeviceConfig) { c.HelloTimeout = time.Minute })
+	f, _, err := h.dial(h.token, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool {
+		h.gw.mu.Lock()
+		defer h.gw.mu.Unlock()
+		return len(h.gw.conns) == 1
+	})
+	stopped := make(chan struct{})
+	go func() {
+		h.gw.Stop()
+		close(stopped)
+	}()
+	if code := f.closeCode(); code != websocket.StatusGoingAway {
+		t.Fatalf("close %d, want 1001", code)
+	}
+	select {
+	case <-stopped:
+	case <-time.After(wait):
+		t.Fatal("Stop did not return")
+	}
+	// attach refuses once stopped.
+	c := newDeviceConn(h.gw, nil, h.dev, "test")
+	if code, _ := h.gw.attach(c, &deviceMsg{Type: "hello", ID: "d-1", Protocol: 1}); code != websocket.StatusGoingAway {
+		t.Fatalf("attach after Stop: %d", code)
 	}
 }
