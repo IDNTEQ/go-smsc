@@ -60,6 +60,13 @@ type forwardTask struct {
 	rawBody    []byte
 }
 
+// submitCorrelator is implemented by submitters whose receipts may follow
+// SubmitRaw at once (the device gateway): the router calls Correlated after it
+// stored the SMSC id -> gateway id mapping, so a receipt never overtakes it.
+type submitCorrelator interface {
+	Correlated(smscMsgID string)
+}
+
 type Router struct {
 	rejected        *rejectedSubmits // permanent refusals waiting for the SMSC's failure receipt
 	server          *Server
@@ -564,6 +571,9 @@ func (r *Router) forwardSubmitRaw(c *Connection, gwMsgID, destAddr, sourceAddr s
 		}
 	}
 	r.smscCorrelation.Set(resp.MessageID, corr)
+	if sc, ok := sub.(submitCorrelator); ok {
+		defer sc.Correlated(resp.MessageID)
+	}
 
 	// Store the definitive Pebble record keyed by msg:{smscMsgID} with both
 	// the gateway and downstream SMSC message IDs. Then clean up the initial
@@ -1259,6 +1269,9 @@ func (r *Router) drainSubmitRetries() {
 
 		r.metrics.SubmitTotal.WithLabelValues("forwarded").Inc()
 		r.totalForwarded.Add(1)
+		if sc, ok := sub.(submitCorrelator); ok {
+			sc.Correlated(resp.MessageID)
+		}
 
 		r.logger.Debug("submit retry succeeded",
 			zap.String("gw_msg_id", p.GwMsgID),

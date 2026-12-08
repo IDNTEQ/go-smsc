@@ -1529,6 +1529,140 @@ function APIKeysPage() {
 }
 
 // ---------------------------------------------------------------------------
+// Devices page -- handset apps of the device gateway
+// ---------------------------------------------------------------------------
+
+function DevicesPage() {
+    const [devices, setDevices] = useState([]);
+    const [form, setForm] = useState({ name: '', msisdn: '', iccid: '', imsi: '', tunnel: true });
+    const [newToken, setNewToken] = useState('');
+    const [loading, setLoading] = useState(true);
+    const [error, setError] = useState('');
+
+    const refresh = useCallback(() => {
+        setLoading(true);
+        api('GET', '/admin/api/devices')
+            .then(data => { setDevices(data || []); setError(''); })
+            .catch(err => setError(err.message))
+            .finally(() => setLoading(false));
+    }, []);
+
+    useEffect(() => { refresh(); }, []);
+
+    const set = (k) => (e) => setForm({ ...form, [k]: e.target.type === 'checkbox' ? e.target.checked : e.target.value });
+
+    const createDevice = async (e) => {
+        e.preventDefault();
+        try {
+            const body = { name: form.name, msisdn: form.msisdn, tunnel: form.tunnel };
+            if (form.iccid) body.iccid = form.iccid;
+            if (form.imsi) body.imsi = form.imsi;
+            const data = await api('POST', '/admin/api/devices', body);
+            setNewToken(data.token);
+            setForm({ name: '', msisdn: '', iccid: '', imsi: '', tunnel: true });
+            showToast('Device created');
+            refresh();
+        } catch (err) {
+            showToast(err.message, 'error');
+        }
+    };
+
+    const revoke = async (d) => {
+        if (!confirm(`Revoke the token of "${d.name}"? A live connection is closed.`)) return;
+        try {
+            await api('DELETE', '/admin/api/devices/' + encodeURIComponent(d.id));
+            showToast('Device revoked');
+            refresh();
+        } catch (err) {
+            showToast(err.message, 'error');
+        }
+    };
+
+    return html`
+        <h2>Devices</h2>
+        ${error && html`<p>${error}</p>`}
+
+        <details open>
+            <summary>Create Device Token</summary>
+            <form class="inline-form" onSubmit=${createDevice}>
+                <label>Name
+                    <input type="text" value=${form.name} onInput=${set('name')} required style="width: 160px" />
+                </label>
+                <label>MSISDN
+                    <input type="text" value=${form.msisdn} onInput=${set('msisdn')} required
+                           pattern="\\+?[0-9]{1,20}" style="width: 140px" />
+                </label>
+                <label>ICCID (optional)
+                    <input type="text" value=${form.iccid} onInput=${set('iccid')} style="width: 190px" />
+                </label>
+                <label>IMSI (optional)
+                    <input type="text" value=${form.imsi} onInput=${set('imsi')} style="width: 150px" />
+                </label>
+                <label>BIP tunnel
+                    <input type="checkbox" checked=${form.tunnel} onChange=${set('tunnel')} />
+                </label>
+                <button type="submit">Create</button>
+            </form>
+        </details>
+
+        ${newToken && html`
+            <div class="new-key-display">
+                <strong>Device token (copy now, shown only once):</strong><br/>
+                <code>${newToken}</code>
+                <br/><br/>
+                <button style="font-size: 0.85rem; padding: 0.3rem 0.8rem"
+                        onClick=${() => { navigator.clipboard.writeText(newToken); showToast('Copied to clipboard'); }}>
+                    Copy
+                </button>
+                <button style="font-size: 0.85rem; padding: 0.3rem 0.8rem; margin-left: 0.5rem"
+                        class="secondary"
+                        onClick=${() => setNewToken('')}>
+                    Dismiss
+                </button>
+            </div>
+        `}
+
+        ${devices.length === 0 && !loading
+            ? html`<p>No devices.</p>`
+            : html`
+                <table>
+                    <thead>
+                        <tr>
+                            <th>Name</th>
+                            <th>MSISDN</th>
+                            <th>ICCID / IMSI</th>
+                            <th>Tunnel</th>
+                            <th>State</th>
+                            <th>MTs (in flight / queued)</th>
+                            <th>Created</th>
+                            <th></th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        ${devices.map(d => html`
+                            <tr key=${d.id}>
+                                <td>${d.name}<br/><code>${d.id}</code></td>
+                                <td>${d.msisdn}</td>
+                                <td>${d.iccid || '-'}<br/>${d.imsi || ''}</td>
+                                <td>${d.tunnel ? 'on' : 'off'}</td>
+                                <td>${d.connected
+                                    ? html`connected from ${d.remote}<br/>since ${new Date(d.connected_at).toLocaleString()}`
+                                    : (d.session ? 'offline (held)' : 'offline')}</td>
+                                <td>${d.in_flight} / ${d.queued}</td>
+                                <td>${new Date(d.created_at).toLocaleDateString()}</td>
+                                <td>
+                                    <button class="danger-btn" onClick=${() => revoke(d)}>Revoke</button>
+                                </td>
+                            </tr>
+                        `)}
+                    </tbody>
+                </table>
+            `
+        }
+    `;
+}
+
+// ---------------------------------------------------------------------------
 // Users page -- create / delete / change password
 // ---------------------------------------------------------------------------
 
@@ -1722,6 +1856,7 @@ function App() {
         '#/routes': RoutesPage,
         '#/messages': MessagesPage,
         '#/apikeys': APIKeysPage,
+        '#/devices': DevicesPage,
         '#/users': UsersPage,
     };
 
@@ -1737,6 +1872,7 @@ function App() {
             <a href="#/routes" class=${route === '#/routes' ? 'active' : ''}>Routes</a>
             <a href="#/messages" class=${route === '#/messages' ? 'active' : ''}>Messages</a>
             <a href="#/apikeys" class=${route === '#/apikeys' ? 'active' : ''}>API Keys</a>
+            <a href="#/devices" class=${route === '#/devices' ? 'active' : ''}>Devices</a>
             <a href="#/users" class=${route === '#/users' ? 'active' : ''}>Users</a>
             <a href="#" onClick=${logout}>Logout</a>
         </nav>

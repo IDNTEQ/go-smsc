@@ -86,6 +86,17 @@ func newTestMetrics() *Metrics {
 		AdminLoginTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "test_smscgw_admin_login_total",
 		}, []string{"status"}),
+		DevicesConnected: prometheus.NewGauge(prometheus.GaugeOpts{Name: "test_smscgw_devices_connected"}),
+		DeviceMTTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "test_smscgw_device_mt_total",
+		}, []string{"outcome"}),
+		DeviceMOTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "test_smscgw_device_mo_total",
+		}, []string{"outcome"}),
+		DeviceBIPBytes: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "test_smscgw_device_bip_bytes_total",
+		}, []string{"direction"}),
+		DeviceAuthFailures: prometheus.NewCounter(prometheus.CounterOpts{Name: "test_smscgw_device_auth_failures_total"}),
 	}
 }
 

@@ -22,6 +22,8 @@ type AdminAPI struct {
 	metrics         *Metrics
 	server          *Server
 	logger          *zap.Logger
+	deviceStore     *DeviceStore
+	deviceGW        *DeviceGateway
 }
 
 // NewAdminAPI creates a new AdminAPI.
@@ -96,6 +98,11 @@ func (a *AdminAPI) RegisterRoutes(mux *http.ServeMux) {
 
 	// Message log
 	mux.Handle("GET /admin/api/messages", auth(http.HandlerFunc(a.handleListMessages)))
+
+	// Devices (handset apps of the device gateway)
+	mux.Handle("GET /admin/api/devices", auth(http.HandlerFunc(a.handleListDevices)))
+	mux.Handle("POST /admin/api/devices", auth(http.HandlerFunc(a.handleCreateDevice)))
+	mux.Handle("DELETE /admin/api/devices/{id}", auth(http.HandlerFunc(a.handleRevokeDevice)))
 
 	// WebSocket for real-time metrics
 	mux.Handle("GET /admin/ws", auth(websocket.Handler(a.handleWebSocket)))
