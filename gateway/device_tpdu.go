@@ -142,16 +142,116 @@ func dcsIsGSM7(dcs byte) bool {
 // errMsgTooLong marks user data that does not fit one SMS.
 var errMsgTooLong = errors.New("user data longer than one SMS")
 
+// errBadDataCoding marks an SMPP data_coding the device route does not
+// carry (ESME_RINVDCS).
+var errBadDataCoding = errors.New("data_coding not supported")
+
+// mtCoding maps an SMPP data_coding (SMPP 3.4 5.2.19) and the text after the
+// UDH to the TP-DCS and text of an SMS-DELIVER. gsm7 means the text is GSM
+// 7-bit, one septet per octet, to be packed.
+//
+//	0x00 SMSC default      TP-DCS 0x00, the text is GSM 7-bit septets
+//	0x01 IA5, 0x03 Latin-1 TP-DCS 0x00 after conversion to GSM 7-bit, or
+//	                       0x08 (UCS2) if a character has no GSM 7-bit form
+//	0x02, 0x04 octets      TP-DCS 0x04
+//	0x08 UCS2              TP-DCS 0x08
+//	0x10-0x1F, 0xC0-0xFF   the GSM coding groups (general data coding with a
+//	                       message class, message waiting, data coding /
+//	                       message class, e.g. 0x16 or 0xF6 for SIM data
+//	                       download): copied as TP-DCS unchanged
+//
+// Anything else (other national alphabets, compressed or reserved groups) is
+// refused.
+func mtCoding(dc byte, text []byte) (dcs byte, out []byte, gsm7 bool, err error) {
+	switch {
+	case dc == smpp.DataCodingDefault:
+		return 0x00, text, true, nil
+	case dc == smpp.DataCodingIA5 || dc == smpp.DataCodingLatin1:
+		var s string
+		if dc == smpp.DataCodingIA5 {
+			for _, c := range text {
+				if c > 0x7F {
+					return 0, nil, false, fmt.Errorf("%w: IA5 data with octet 0x%02X", errBadSubmit, c)
+				}
+			}
+			s, err = smpp.DecodeIA5(text)
+		} else {
+			s, err = smpp.DecodeLatin1(text)
+		}
+		if err != nil {
+			return 0, nil, false, fmt.Errorf("%w: %v", errBadSubmit, err)
+		}
+		if packed, n, err := smpp.EncodeGSM7(s); err == nil {
+			septets, err := unpackSeptets(packed, 0, n)
+			if err != nil {
+				return 0, nil, false, err
+			}
+			return 0x00, septets, true, nil
+		}
+		ucs2, err := smpp.EncodeUCS2(s)
+		if err != nil {
+			return 0, nil, false, fmt.Errorf("%w: %v", errBadSubmit, err)
+		}
+		return 0x08, ucs2, false, nil
+	case dc == 0x02 || dc == smpp.DataCodingBinary:
+		return 0x04, text, false, nil
+	case dc == smpp.DataCodingUCS2:
+		return 0x08, text, false, nil
+	case dc >= 0x10 && dc <= 0x1F && dc&0x0C != 0x0C, dc >= 0xC0:
+		return dc, text, dcsIsGSM7(dc), nil
+	}
+	return 0, nil, false, fmt.Errorf("%w: 0x%02X", errBadDataCoding, dc)
+}
+
+// moDataCoding maps the TP-DCS of an SMS-SUBMIT to the deliver_sm
+// data_coding: the general data coding group without a message class
+// (0x00-0x0F, uncompressed) becomes 0x00, 0x04 or 0x08 by its alphabet; every
+// other value is copied (the same GSM coding groups as mtCoding).
+func moDataCoding(dcs byte) byte {
+	if dcs <= 0x0F {
+		switch dcs & 0x0C {
+		case 0x00:
+			return smpp.DataCodingDefault
+		case 0x04:
+			return smpp.DataCodingBinary
+		case 0x08:
+			return smpp.DataCodingUCS2
+		}
+	}
+	return dcs
+}
+
+// splitUDH splits SMPP user data into the UDH (with its length octet) and
+// the rest.
+func splitUDH(data []byte, udhi bool) (hdr, rest []byte, err error) {
+	if !udhi {
+		return nil, data, nil
+	}
+	if len(data) == 0 || int(data[0])+1 > len(data) {
+		return nil, nil, fmt.Errorf("%w: UDH length past the data", errBadSubmit)
+	}
+	n := int(data[0]) + 1
+	return data[:n], data[n:], nil
+}
+
 // buildSMSDeliver builds the SMS-DELIVER TPDU (TS 23.040 9.2.2.1) for a
-// submit_sm: TP-OA from source_addr, TP-PID, TP-DCS, TP-UDHI from esm_class,
-// TP-MMS set, TP-SCTS = now (UTC). Seven-bit user data (one septet per
-// octet in SMPP, after the UDH if any) is packed.
+// submit_sm: TP-OA from source_addr, TP-PID, TP-DCS mapped from data_coding
+// (mtCoding), TP-UDHI from esm_class, TP-MMS set, TP-SCTS = now (UTC).
+// Seven-bit text is packed after the UDH and its fill bits.
 func buildSMSDeliver(s *submitSM, now time.Time) ([]byte, error) {
 	oa, err := encodeAddress(s.SourceAddr, s.SourceTON, s.SourceNPI)
 	if err != nil {
 		return nil, err
 	}
-	udl, ud, err := encodeUserData(s.UserData, s.UDHI(), dcsIsGSM7(s.DataCoding))
+	hdr, text, err := splitUDH(s.UserData, s.UDHI())
+	if err != nil {
+		return nil, err
+	}
+	dcs, text, gsm7, err := mtCoding(s.DataCoding, text)
+	if err != nil {
+		return nil, err
+	}
+	udl, ud, err := encodeUserData(hdr, text, gsm7)
 	if err != nil {
 		return nil, err
 	}
@@ -162,29 +262,24 @@ func buildSMSDeliver(s *submitSM, now time.Time) ([]byte, error) {
 	out := make([]byte, 0, 1+len(oa)+2+7+1+len(ud))
 	out = append(out, first)
 	out = append(out, oa...)
-	out = append(out, s.ProtocolID, s.DataCoding)
+	out = append(out, s.ProtocolID, dcs)
 	out = append(out, encodeSCTS(now)...)
 	out = append(out, udl)
 	out = append(out, ud...)
 	return out, nil
 }
 
-// encodeUserData returns TP-UDL and TP-UD for SMPP user data.
-func encodeUserData(data []byte, udhi, gsm7 bool) (byte, []byte, error) {
+// encodeUserData returns TP-UDL and TP-UD for a UDH (or nil) and the text.
+func encodeUserData(hdr, text []byte, gsm7 bool) (byte, []byte, error) {
 	if !gsm7 {
-		if len(data) > maxTPUserData {
-			return 0, nil, fmt.Errorf("%w: %d octets", errMsgTooLong, len(data))
+		n := len(hdr) + len(text)
+		if n > maxTPUserData {
+			return 0, nil, fmt.Errorf("%w: %d octets", errMsgTooLong, n)
 		}
-		return byte(len(data)), data, nil
+		return byte(n), append(append(make([]byte, 0, n), hdr...), text...), nil
 	}
-	hdrLen := 0
-	if udhi {
-		if len(data) == 0 || int(data[0])+1 > len(data) {
-			return 0, nil, fmt.Errorf("%w: UDH length past the data", errBadSubmit)
-		}
-		hdrLen = int(data[0]) + 1
-	}
-	septets := data[hdrLen:]
+	hdrLen := len(hdr)
+	septets := text
 	for _, c := range septets {
 		if c > 0x7F {
 			return 0, nil, fmt.Errorf("%w: seven-bit data with octet 0x%02X", errBadSubmit, c)
@@ -198,14 +293,15 @@ func encodeUserData(data []byte, udhi, gsm7 bool) (byte, []byte, error) {
 		return 0, nil, fmt.Errorf("%w: %d septets", errMsgTooLong, udl)
 	}
 	ud := make([]byte, 0, hdrLen+len(packed))
-	ud = append(ud, data[:hdrLen]...)
+	ud = append(ud, hdr...)
 	ud = append(ud, packed...)
 	return byte(udl), ud, nil
 }
 
-// packSeptets packs septets LSB first, starting after fill bits.
+// packSeptets packs septets LSB first, starting after fill bits. With fill
+// bits and no septets it still returns the octet holding the fill bits.
 func packSeptets(septets []byte, fill int) []byte {
-	if len(septets) == 0 {
+	if len(septets) == 0 && fill == 0 {
 		return nil
 	}
 	out := make([]byte, (fill+7*len(septets)+7)/8)
@@ -431,7 +527,7 @@ func buildMODeliverSM(msisdn string, s *smsSubmit) []byte {
 	}
 	b.Write([]byte{esm, s.ProtocolID, 0}) // esm_class, protocol_id, priority_flag
 	b.Write([]byte{0, 0})                 // schedule_delivery_time, validity_period
-	b.Write([]byte{0, 0, s.DataCoding, 0})
+	b.Write([]byte{0, 0, moDataCoding(s.DataCoding), 0})
 	if len(s.UserData) > 254 {
 		b.WriteByte(0)
 		var h [4]byte

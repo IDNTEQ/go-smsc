@@ -333,3 +333,109 @@ func TestSeptetPacking_RoundTrip(t *testing.T) {
 		}
 	}
 }
+
+// TestBuildSMSDeliver_7bitUDHOnly: a GSM 7-bit MT with a UDH and no text
+// still carries the fill bits: TP-UDL 7 septets in 7 octets.
+func TestBuildSMSDeliver_7bitUDHOnly(t *testing.T) {
+	sm, err := parseSubmitSM(submitBody("99900050", 1, 1, "99910000096", 0x40, 0, 0x00, 1, mustHex(t, "050003010201")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := buildSMSDeliver(sm, testSCTSTime)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := mustHex(t, "44 08 91 99 09 00 05 00 00"+testSCTS+"07 050003010201 00")
+	if !bytes.Equal(got, want) {
+		t.Fatalf("SMS-DELIVER\n got %x\nwant %x", got, want)
+	}
+	// The MO parser reads the same user data back.
+	if s, err := parseSMSSubmit(mustHex(t, "41 00 04 81 2143 00 00 07 050003010201 00")); err != nil ||
+		!bytes.Equal(s.UserData, mustHex(t, "050003010201")) {
+		t.Fatalf("parse: %v %+v", err, s)
+	}
+}
+
+// TestMTCoding: SMPP data_coding to TP-DCS, with alphabet conversion.
+func TestMTCoding(t *testing.T) {
+	cases := []struct {
+		name string
+		dc   byte
+		in   []byte
+		dcs  byte
+		out  []byte
+		gsm7 bool
+	}{
+		{"default", 0x00, []byte("hi"), 0x00, []byte("hi"), true},
+		{"IA5 to GSM", 0x01, []byte("hi@"), 0x00, []byte{'h', 'i', 0x00}, true},
+		{"IA5 extension", 0x01, []byte("["), 0x00, []byte{0x1b, 0x3c}, true},
+		{"IA5 to UCS2", 0x01, []byte("a`"), 0x08, mustHex(t, "00610060"), false},
+		{"Latin-1 to GSM", 0x03, []byte{'e', 0xe9}, 0x00, []byte{'e', 0x05}, true},
+		{"Latin-1 to UCS2", 0x03, []byte{0xea}, 0x08, mustHex(t, "00ea"), false},
+		{"octets 0x02", 0x02, []byte{0xff}, 0x04, []byte{0xff}, false},
+		{"octets 0x04", 0x04, []byte{0xff}, 0x04, []byte{0xff}, false},
+		{"UCS2", 0x08, mustHex(t, "0041"), 0x08, mustHex(t, "0041"), false},
+		{"8-bit class 2", 0x16, []byte{0xff}, 0x16, []byte{0xff}, false},
+		{"7-bit class 0", 0x10, []byte("a"), 0x10, []byte("a"), true},
+		{"data coding/class 8-bit class 2", 0xf6, []byte{0xff}, 0xf6, []byte{0xff}, false},
+		{"data coding/class 7-bit", 0xf0, []byte("a"), 0xf0, []byte("a"), true},
+		{"MWI store UCS2", 0xe0, mustHex(t, "0041"), 0xe0, mustHex(t, "0041"), false},
+	}
+	for _, c := range cases {
+		dcs, out, gsm7, err := mtCoding(c.dc, c.in)
+		if err != nil || dcs != c.dcs || !bytes.Equal(out, c.out) || gsm7 != c.gsm7 {
+			t.Errorf("%s: dcs %02x out %x gsm7 %v err %v", c.name, dcs, out, gsm7, err)
+		}
+	}
+	for _, dc := range []byte{0x05, 0x06, 0x07, 0x09, 0x0a, 0x0d, 0x0e, 0x0f, 0x1c, 0x1f, 0x20, 0x3f, 0x40, 0xbf} {
+		if _, _, _, err := mtCoding(dc, []byte("a")); !errors.Is(err, errBadDataCoding) {
+			t.Errorf("data_coding %02x: %v", dc, err)
+		}
+	}
+	if _, _, _, err := mtCoding(0x01, []byte{0x80}); !errors.Is(err, errBadSubmit) {
+		t.Errorf("IA5 octet 0x80: %v", err)
+	}
+
+	// A whole SMS-DELIVER: IA5 "hello" goes out packed with TP-DCS 0x00.
+	sm, err := parseSubmitSM(submitBody("99900050", 1, 1, "99910000096", 0, 0, 0x01, 1, []byte("hello")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := buildSMSDeliver(sm, testSCTSTime)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := mustHex(t, "04 08 91 99 09 00 05 00 00"+testSCTS+"05 e8329bfd06"); !bytes.Equal(got, want) {
+		t.Fatalf("IA5 SMS-DELIVER\n got %x\nwant %x", got, want)
+	}
+}
+
+// TestBuildSMSDeliver_OTACodings: what ota-platform sends (UDHI, PID 7F,
+// data_coding F6, 16 or 04) goes out byte for byte.
+func TestBuildSMSDeliver_OTACodings(t *testing.T) {
+	packet := mustHex(t, "027000002815060303b00011")
+	for _, dc := range []byte{0xf6, 0x16, 0x04} {
+		sm, err := parseSubmitSM(submitBody("99900050", 1, 1, "99910000096", 0x40, 0x7f, dc, 1, packet))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := buildSMSDeliver(sm, testSCTSTime)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := append(mustHex(t, "44 08 91 99 09 00 05 7f"), dc)
+		want = append(want, mustHex(t, testSCTS+"0c 027000002815060303b00011")...)
+		if !bytes.Equal(got, want) {
+			t.Fatalf("data_coding %02x\n got %x\nwant %x", dc, got, want)
+		}
+	}
+}
+
+func TestMODataCoding(t *testing.T) {
+	for in, want := range map[byte]byte{0x00: 0x00, 0x01: 0x00, 0x03: 0x00, 0x04: 0x04, 0x05: 0x04, 0x08: 0x08,
+		0x0a: 0x08, 0x0c: 0x0c, 0x16: 0x16, 0x24: 0x24, 0xf6: 0xf6, 0xf2: 0xf2} {
+		if got := moDataCoding(in); got != want {
+			t.Errorf("moDataCoding(%02x) = %02x, want %02x", in, got, want)
+		}
+	}
+}
