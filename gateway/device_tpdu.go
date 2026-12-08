@@ -352,8 +352,14 @@ const bcdDigits = "0123456789*#abc"
 
 // encodeAddress encodes an address field (TS 23.040 9.1.2.5). Digits (and
 // * # a b c) are semi-octets; TON 5 or any other character is alphanumeric,
-// GSM 7-bit packed.
+// GSM 7-bit packed. A source of decimal digits only with TON 5 (as OTA
+// platforms often send their short code) becomes an international number,
+// as ss7-gateway builds TP-OA: the card answers a PoR by SMS-SUBMIT to TP-OA,
+// and an alphanumeric TP-DA cannot be routed back.
 func encodeAddress(addr string, ton, npi byte) ([]byte, error) {
+	if ton == 5 && addr != "" && strings.Trim(addr, "0123456789") == "" {
+		ton, npi = 1, 1
+	}
 	numeric := ton != 5
 	for _, c := range addr {
 		if !strings.ContainsRune(bcdDigits, c) {

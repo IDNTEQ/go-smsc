@@ -102,7 +102,8 @@ If the card does not fit the token's scope the gateway sends
 ```
 
 - `tpdu`: an SMS-DELIVER (TS 23.040 9.2.2.1) built by the gateway from the `submit_sm`: TP-OA from
-  `source_addr` (TON/NPI kept), TP-PID = `protocol_id`, TP-DCS from `data_coding` (table below),
+  `source_addr` (TON/NPI kept; decimal digits with TON 5 alphanumeric go out as an international
+  number, as ss7-gateway sends them, so that a PoR by SMS-SUBMIT can be addressed back), TP-PID = `protocol_id`, TP-DCS from `data_coding` (table below),
   TP-UDHI from `esm_class` bit 6, TP-MMS set (no more messages), TP-SCTS = gateway time, TP-UD
   from `short_message` or `message_payload`. GSM 7-bit text is packed after the UDH and its fill
   bits (a UDH without text still gets the fill octet); anything else is copied. User data longer
