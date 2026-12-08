@@ -7,6 +7,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"os"
 	"os/signal"
@@ -72,7 +73,14 @@ func run(ctx context.Context, logger *zap.Logger) error {
 	// Bootstrap convenience: if no pools persisted in Pebble and GW_SMSC_HOST
 	// is configured, create a "default" pool via PoolManager so it gets
 	// persisted and can be managed via the admin UI afterwards.
-	if len(poolConfigs) == 0 && cfg.SMSCHost != "" {
+	if cfg.BootstrapFile != "" {
+		pools, routes, err := gateway.ApplyBootstrapFile(ctx, cfg.BootstrapFile, poolManager, routeConfig)
+		if err != nil {
+			return fmt.Errorf("bootstrap file: %w", err)
+		}
+		logger.Info("bootstrap file applied", zap.String("file", cfg.BootstrapFile),
+			zap.Strings("pools_created", pools), zap.Strings("mt_routes", routes))
+	} else if len(poolConfigs) == 0 && cfg.SMSCHost != "" {
 		defaultPoolCfg := &gateway.SouthboundPoolConfig{
 			Name:             "default",
 			Host:             cfg.SMSCHost,
