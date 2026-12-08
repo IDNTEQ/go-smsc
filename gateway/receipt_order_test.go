@@ -202,7 +202,7 @@ func TestReceiptBackToBack(t *testing.T) {
 // TestUnknownReceiptDropped: a receipt whose id never gets correlated is
 // held for the wait, then dropped with a warning.
 func TestUnknownReceiptDropped(t *testing.T) {
-	core, logs := observer.New(zapcore.InfoLevel)
+	core, logs := observer.New(zapcore.DebugLevel)
 	r := NewRouter(openTestStore(t), newTestMetrics(), Config{ForwardQueueSize: 10, EarlyReceiptWaitMs: 50}, zap.New(core))
 	d, err := smpp.ParseDeliver(receipt("99910000001", "99900060", "SMSC-X", "DELIVRD", nil))
 	if err != nil {
@@ -211,12 +211,7 @@ func TestUnknownReceiptDropped(t *testing.T) {
 	if err := r.HandleDeliver(d); err != nil {
 		t.Fatal(err)
 	}
-	held := func() int {
-		r.early.mu.Lock()
-		defer r.early.mu.Unlock()
-		return len(r.early.byID)
-	}
-	if held() != 1 {
+	if logs.FilterMessage("receipt with an unknown id, held").Len() != 1 {
 		t.Fatal("receipt not held")
 	}
 	deadline := time.Now().Add(2 * time.Second)
@@ -226,12 +221,43 @@ func TestUnknownReceiptDropped(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if held() != 0 {
+	r.early.mu.Lock()
+	n := len(r.early.byID)
+	r.early.mu.Unlock()
+	if n != 0 {
 		t.Fatal("receipt still held after the wait")
 	}
 	// Correlating the id later finds nothing to release.
 	r.correlate("SMSC-X", &correlation{GwMsgID: "GW-X", NorthConnID: "engine"})
 	if logs.FilterMessage("held receipt released").Len() != 0 {
 		t.Fatal("expired receipt released")
+	}
+}
+
+// TestEarlyFailureNotTakenByRefusedSubmit: a refused submit to a handset
+// waits for its failure receipt; an accepted submit to the same handset gets
+// an UNDELIV receipt before its correlation. That receipt goes to the
+// accepted submit; the refused one gets its synthetic receipt.
+func TestEarlyFailureNotTakenByRefusedSubmit(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sub := &overtakingSubmitter{status: "UNDELIV"}
+	g := startReceiptGateway(t, ctx, Config{RejectReceiptWaitMs: 300}, func(r *Router) {
+		sub.router = r
+		r.SetSouthboundSubmitter(sub)
+	})
+	const dst = "99910000077"
+	g.router.awaitRejectReceipt("GW-R", "engine", dst, "99900060", 0x45)
+	id := g.submit(t, dst)
+	got := g.collect(2, 5*time.Second)
+	d := got[id]
+	if d == nil {
+		t.Fatalf("no receipt for the accepted submit %s (got %d)", id, len(got))
+	}
+	if r := smpp.ParseDLRReceipt(string(d.Payload)); r == nil || r.MessageID != id || r.Status != "UNDELIV" {
+		t.Fatalf("receipt text %q", d.Payload)
+	}
+	if got["GW-R"] == nil {
+		t.Fatal("no synthetic receipt for the refused submit")
 	}
 }
