@@ -1,0 +1,521 @@
+package gateway
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/coder/websocket"
+	"go.uber.org/zap"
+
+	"github.com/idnteq/go-smsc/smpp"
+)
+
+// Receipt err values for MTs that got no answer from the device.
+const (
+	errDeviceTimeout = 998 // no sms.mt.result within the MT timeout
+	errDeviceOffline = 999 // the device did not connect before the hold time ended
+)
+
+// mtEntry is one MT for a device, from submit to receipt.
+type mtEntry struct {
+	smscID    string
+	gid       string // "g-<n>", assigned when first sent
+	sm        *submitSM
+	tpdu      []byte
+	submitted time.Time
+	timer     *time.Timer // result timeout while sent on a live connection
+
+	corrOnce sync.Once
+	corr     chan struct{} // closed once the router stored the correlation
+}
+
+// deviceSession is the gateway's state for one device: its live connection
+// (if any), the MT in flight and the queue. It outlives a dropped connection
+// for the hold time so the app can resume. Guarded by DeviceGateway.mu.
+type deviceSession struct {
+	id       string
+	dev      *Device
+	conn     *deviceConn
+	inflight *mtEntry
+	queue    []*mtEntry
+	hold     *time.Timer
+	gseq     uint64
+	moTimes  []time.Time
+}
+
+func newSessionID() string {
+	b := make([]byte, 12)
+	_, _ = rand.Read(b)
+	return "s-" + hex.EncodeToString(b)
+}
+
+func (g *DeviceGateway) countMT(outcome string) {
+	if g.metrics != nil && g.metrics.DeviceMTTotal != nil {
+		g.metrics.DeviceMTTotal.WithLabelValues(outcome).Inc()
+	}
+}
+
+func (g *DeviceGateway) countMO(outcome string) {
+	if g.metrics != nil && g.metrics.DeviceMOTotal != nil {
+		g.metrics.DeviceMOTotal.WithLabelValues(outcome).Inc()
+	}
+}
+
+func refuse(status uint32) *smpp.SubmitResponse {
+	return &smpp.SubmitResponse{Error: &smpp.StatusError{Command: "submit_sm", Status: status}}
+}
+
+// submit takes an MT submit_sm for a device. It returns at once with the
+// SMSC message id, or with a refusal: ESME_RINVDSTADR (no device holds the
+// number), ESME_RINVMSGLEN (more than one SMS), ESME_RINVDCS (data_coding not
+// carried), ESME_RMSGQFUL (queue full), ESME_RSUBMITFAIL (malformed).
+func (g *DeviceGateway) submit(body []byte) *smpp.SubmitResponse {
+	sm, err := parseSubmitSM(body)
+	if err != nil {
+		g.countMT("refused")
+		g.logger.Warn("device MT: malformed submit_sm", zap.Error(err))
+		return refuse(smpp.StatusSubmitFail)
+	}
+	dest := normalizeMSISDN(sm.DestAddr)
+	now := time.Now()
+	dev, ok := g.store.ByMSISDN(dest)
+	if !ok || dev.Expired(now) {
+		g.countMT("no_device")
+		g.logger.Info("device MT: no device for destination", zap.String("dest", dest))
+		return refuse(smpp.StatusInvDstAdr)
+	}
+	tpdu, err := buildSMSDeliver(sm, now)
+	if err != nil {
+		g.countMT("refused")
+		g.logger.Info("device MT refused", zap.String("dest", dest), zap.Error(err))
+		switch {
+		case errors.Is(err, errMsgTooLong):
+			return refuse(smpp.StatusInvMsgLen)
+		case errors.Is(err, errBadDataCoding):
+			return refuse(smpp.StatusInvDCS)
+		}
+		return refuse(smpp.StatusSubmitFail)
+	}
+	e := &mtEntry{smscID: g.newMsgID(), sm: sm, tpdu: tpdu, submitted: now, corr: make(chan struct{})}
+
+	g.mu.Lock()
+	s := g.sessionLocked(dev)
+	if len(s.queue) >= g.cfg.MTQueue {
+		g.mu.Unlock()
+		g.countMT("queue_full")
+		return refuse(smpp.StatusMsgQFull)
+	}
+	s.queue = append(s.queue, e)
+	g.pending[e.smscID] = e
+	g.pumpLocked(s)
+	g.mu.Unlock()
+	g.logger.Debug("device MT queued", zap.String("device", dev.String()), zap.String("smsc_msg_id", e.smscID))
+	return &smpp.SubmitResponse{MessageID: e.smscID}
+}
+
+// sessionLocked returns the device's session, creating an offline one (with
+// the hold timer running) if there is none.
+func (g *DeviceGateway) sessionLocked(dev *Device) *deviceSession {
+	if s, ok := g.sessions[dev.ID]; ok {
+		return s
+	}
+	s := &deviceSession{id: newSessionID(), dev: dev}
+	g.sessions[dev.ID] = s
+	g.armHoldLocked(s)
+	return s
+}
+
+// armHoldLocked starts the hold timer of a session without a connection.
+func (g *DeviceGateway) armHoldLocked(s *deviceSession) {
+	if s.hold != nil {
+		s.hold.Stop()
+	}
+	s.hold = time.AfterFunc(g.cfg.Hold, func() { g.holdExpired(s) })
+}
+
+// pumpLocked sends the next queued MT if the device is connected and idle.
+func (g *DeviceGateway) pumpLocked(s *deviceSession) {
+	if s.conn == nil || s.inflight != nil || len(s.queue) == 0 {
+		return
+	}
+	e := s.queue[0]
+	s.queue = s.queue[1:]
+	s.inflight = e
+	if e.gid == "" {
+		s.gseq++
+		e.gid = fmt.Sprintf("g-%d", s.gseq)
+	}
+	g.sendMTLocked(s, e)
+}
+
+// sendMTLocked sends (or re-sends) the MT in flight and arms its timeout.
+func (g *DeviceGateway) sendMTLocked(s *deviceSession, e *mtEntry) {
+	if e.timer != nil {
+		e.timer.Stop()
+	}
+	s.conn.send(msgSMSMT{Type: "sms.mt", ID: e.gid, TPDU: hex.EncodeToString(e.tpdu),
+		SC: g.cfg.SCAddress, ExpiresMs: g.cfg.MTTimeout.Milliseconds()})
+	e.timer = time.AfterFunc(g.cfg.MTTimeout, func() { g.mtTimeout(s, e) })
+}
+
+func (g *DeviceGateway) mtTimeout(s *deviceSession, e *mtEntry) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if s.inflight != e || s.conn == nil || g.stopped {
+		return
+	}
+	s.inflight = nil
+	g.logger.Info("device MT timed out", zap.String("device", s.dev.String()), zap.String("id", e.gid))
+	g.settleLocked(s, e, receiptOutcome{Err: errDeviceTimeout}, "timeout")
+	g.pumpLocked(s)
+}
+
+// settleLocked ends an MT: counts it and sends its receipt if one was asked for.
+func (g *DeviceGateway) settleLocked(s *deviceSession, e *mtEntry, o receiptOutcome, outcome string) {
+	if e.timer != nil {
+		e.timer.Stop()
+	}
+	g.countMT(outcome)
+	if !wantsReceipt(e.sm.RegisteredDelivery, o.Delivered) || g.stopped {
+		delete(g.pending, e.smscID)
+		return
+	}
+	g.receipts.Add(1)
+	go func() {
+		defer g.receipts.Done()
+		g.emitReceipt(e, s.dev.MSISDN, o, time.Now())
+	}()
+}
+
+// emitReceipt sends an MT's receipt to the router, after the router stored
+// the SMSC id -> gateway id correlation (or ReceiptWait at most).
+func (g *DeviceGateway) emitReceipt(e *mtEntry, msisdn string, o receiptOutcome, done time.Time) {
+	select {
+	case <-e.corr:
+	case <-g.ctx.Done():
+	case <-time.After(g.cfg.ReceiptWait):
+		g.logger.Warn("device receipt: no correlation from the router, sending anyway", zap.String("smsc_msg_id", e.smscID))
+	}
+	g.mu.Lock()
+	delete(g.pending, e.smscID)
+	g.mu.Unlock()
+	body := buildDeviceReceipt(e.smscID, msisdn, e.sm, e.submitted, done, o)
+	d, err := smpp.ParseDeliver(body)
+	if err != nil {
+		g.logger.Error("device receipt does not parse", zap.Error(err))
+		return
+	}
+	if g.handler != nil {
+		if err := g.handler(d); err != nil {
+			g.logger.Warn("device receipt not taken", zap.String("smsc_msg_id", e.smscID), zap.Error(err))
+		}
+	}
+}
+
+// correlated releases the receipt of an MT once the router knows its id.
+func (g *DeviceGateway) correlated(smscID string) {
+	g.mu.Lock()
+	e := g.pending[smscID]
+	g.mu.Unlock()
+	if e != nil {
+		e.corrOnce.Do(func() { close(e.corr) })
+	}
+}
+
+// holdExpired ends a session whose device did not come back in time.
+func (g *DeviceGateway) holdExpired(s *deviceSession) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.sessions[s.dev.ID] != s || s.conn != nil || g.stopped {
+		return
+	}
+	g.endSessionLocked(s)
+}
+
+// endSessionLocked removes a session: the MT in flight gets err 998, queued
+// MTs err 999.
+func (g *DeviceGateway) endSessionLocked(s *deviceSession) {
+	if g.sessions[s.dev.ID] == s {
+		delete(g.sessions, s.dev.ID)
+	}
+	if s.hold != nil {
+		s.hold.Stop()
+		s.hold = nil
+	}
+	if e := s.inflight; e != nil {
+		s.inflight = nil
+		g.settleLocked(s, e, receiptOutcome{Err: errDeviceTimeout}, "timeout")
+	}
+	for _, e := range s.queue {
+		g.settleLocked(s, e, receiptOutcome{Err: errDeviceOffline}, "offline")
+	}
+	s.queue = nil
+}
+
+// endDevice closes a device's connection with 4410 and ends its session.
+func (g *DeviceGateway) endDevice(id, reason string) {
+	g.mu.Lock()
+	s, ok := g.sessions[id]
+	var c *deviceConn
+	if ok {
+		c = s.conn
+		s.conn = nil
+		g.endSessionLocked(s)
+	}
+	g.mu.Unlock()
+	if c != nil {
+		c.terminate(closeRevoked, reason)
+	}
+	g.updateConnectedGauge()
+}
+
+// identityMismatch checks the card in hello against the token's scope.
+func identityMismatch(d *Device, h *deviceMsg) string {
+	if d.ICCID != "" && normalizeICCID(h.Card.ICCID) != d.ICCID {
+		return "the card's ICCID does not match this token"
+	}
+	if d.IMSI != "" && strings.TrimSpace(h.Card.IMSI) != d.IMSI {
+		return "the card's IMSI does not match this token"
+	}
+	return ""
+}
+
+// attach binds a connection that sent a valid hello to its device session
+// and sends welcome, then any MT to (re)send. A hello resuming the current
+// session keeps it (resumed: true) and re-sends the unanswered MT with the
+// same id. Otherwise a new session starts: an MT sent in the old one and not
+// answered gets err 998, MTs not yet sent move to the new session. An older
+// live connection of the same device is closed with 4409.
+func (g *DeviceGateway) attach(c *deviceConn, h *deviceMsg) (websocket.StatusCode, string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.stopped {
+		return websocket.StatusGoingAway, "gateway stopping"
+	}
+	dev, ok := g.store.Get(c.dev.ID)
+	if !ok || dev.Expired(time.Now()) {
+		return closeRevoked, "token revoked or expired"
+	}
+	s := g.sessions[dev.ID]
+	resumed := s != nil && h.Resume != nil && h.Resume.Session != "" && h.Resume.Session == s.id
+	if s != nil && !resumed {
+		if s.conn != nil {
+			s.conn.terminate(closeReplaced, "replaced by a newer connection")
+			s.conn = nil
+		}
+		if e := s.inflight; e != nil {
+			s.inflight = nil
+			g.settleLocked(s, e, receiptOutcome{Err: errDeviceTimeout}, "timeout")
+		}
+		if s.hold != nil {
+			s.hold.Stop()
+		}
+		ns := &deviceSession{id: newSessionID(), dev: dev, queue: s.queue, moTimes: s.moTimes}
+		s.queue = nil
+		g.sessions[dev.ID] = ns
+		s = ns
+	}
+	if s == nil {
+		s = &deviceSession{id: newSessionID(), dev: dev}
+		g.sessions[dev.ID] = s
+	}
+	if s.conn != nil && s.conn != c {
+		s.conn.terminate(closeReplaced, "replaced by a newer connection")
+	}
+	if s.hold != nil {
+		s.hold.Stop()
+		s.hold = nil
+	}
+	s.dev = dev
+	s.conn = c
+	c.sess = s
+	c.dev = dev
+
+	tunnel := g.tunnelEnabled(dev)
+	w := msgWelcome{Type: "welcome", Re: h.ID, Session: s.id, Resumed: resumed, MSISDN: dev.MSISDN,
+		HeartbeatS: max(1, int(g.cfg.Heartbeat.Round(time.Second)/time.Second)),
+		Limits: welcomeLimits{MaxFrame: g.cfg.MaxFrame, MTTimeoutMs: g.cfg.MTTimeout.Milliseconds(),
+			MTQueue: g.cfg.MTQueue, MOPerMinute: g.cfg.MOPerMinute, BIPChannels: g.cfg.BIPChannels,
+			BIPWindow: g.cfg.BIPWindow, BIPChunk: g.cfg.BIPChunk, BIPBytesPerSecond: g.cfg.BIPBytesPerSecond},
+		BIP: welcomeBIP{Tunnel: tunnel, Targets: []string{}}}
+	if tunnel {
+		w.BIP.Targets = g.targetStrings()
+		w.BIP.DefaultTarget = g.defaultTarget()
+	}
+	c.send(w)
+	if s.inflight != nil {
+		g.sendMTLocked(s, s.inflight)
+	}
+	g.pumpLocked(s)
+	g.logger.Info("device connected", zap.String("device", dev.String()), zap.String("remote", c.remote),
+		zap.String("session", s.id), zap.Bool("resumed", resumed),
+		zap.String("client", h.Client.Name+" "+h.Client.Version))
+	return 0, ""
+}
+
+// detach unbinds a closed connection: the session waits the hold time for a
+// resume; the MT in flight stops its timeout until it is re-sent.
+func (g *DeviceGateway) detach(c *deviceConn) {
+	g.mu.Lock()
+	s := c.sess
+	if s == nil || s.conn != c {
+		g.mu.Unlock()
+		return
+	}
+	s.conn = nil
+	if s.inflight != nil && s.inflight.timer != nil {
+		s.inflight.timer.Stop()
+	}
+	if g.sessions[s.dev.ID] == s {
+		g.armHoldLocked(s)
+	}
+	g.mu.Unlock()
+	g.logger.Info("device disconnected", zap.String("device", s.dev.String()), zap.String("session", s.id))
+}
+
+// mtResult takes an sms.mt.result.
+func (g *DeviceGateway) mtResult(c *deviceConn, m *deviceMsg) {
+	var o receiptOutcome
+	switch m.Outcome {
+	case "rp-ack":
+		o.Delivered = true
+	case "rp-error":
+		if m.Cause == nil || *m.Cause < 0 || *m.Cause > 255 {
+			c.sendError(m.Re, "bad_message", "rp-error needs a cause 0-255")
+			return
+		}
+		o.Err = *m.Cause
+	default:
+		c.sendError(m.Re, "bad_message", "outcome must be rp-ack or rp-error")
+		return
+	}
+	if m.Report != "" {
+		if len(m.Report) > 2*maxTPDUOctets {
+			c.sendError(m.Re, "too_large", "report too long")
+			return
+		}
+		rep, err := hex.DecodeString(m.Report)
+		if err != nil {
+			c.sendError(m.Re, "bad_message", "report is not hex")
+			return
+		}
+		o.Report = rep
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	s := c.sess
+	if !g.ownsLocked(c) || s.inflight == nil || s.inflight.gid != m.Re {
+		c.sendError(m.Re, "unknown_id", "no sms.mt in flight with this id")
+		return
+	}
+	e := s.inflight
+	s.inflight = nil
+	outcome := "delivered"
+	if !o.Delivered {
+		outcome = "failed"
+	}
+	detail := m.Detail
+	if len(detail) > 200 {
+		detail = detail[:200]
+	}
+	g.logger.Info("device MT result", zap.String("device", s.dev.String()), zap.String("id", e.gid),
+		zap.String("outcome", m.Outcome), zap.Int("cause", o.Err), zap.Int("report_len", len(o.Report)),
+		zap.String("detail", detail))
+	g.settleLocked(s, e, o, outcome)
+	g.pumpLocked(s)
+}
+
+// ownsLocked reports whether c is the live connection of its device's
+// current session.
+func (g *DeviceGateway) ownsLocked(c *deviceConn) bool {
+	s := c.sess
+	return s != nil && s.conn == c && g.sessions[s.dev.ID] == s
+}
+
+// maxTPDUOctets bounds a TPDU from a device (an SMS TPDU is at most 176 octets).
+const maxTPDUOctets = 200
+
+// RP-causes in sms.mo.result (TS 24.011 8.2.5.4).
+const (
+	rpCauseRefused    = 21 // short message transfer rejected
+	rpCauseCongestion = 42
+	rpCauseMalformed  = 96 // invalid mandatory information
+)
+
+// mo takes an sms.mo: an SMS-SUBMIT from the card goes north as MO deliver_sm.
+func (g *DeviceGateway) mo(c *deviceConn, m *deviceMsg) {
+	answer := func(cause int, outcome string) {
+		g.countMO(outcome)
+		if cause == 0 {
+			c.send(msgMOResult{Type: "sms.mo.result", Re: m.ID, Outcome: "rp-ack"})
+			return
+		}
+		c.send(msgMOResult{Type: "sms.mo.result", Re: m.ID, Outcome: "rp-error", Cause: cause})
+	}
+	if m.ID == "" {
+		c.sendError("", "bad_message", "sms.mo needs an id")
+		return
+	}
+	g.mu.Lock()
+	s := c.sess
+	if !g.ownsLocked(c) {
+		g.mu.Unlock()
+		return // replaced or revoked: the connection is closing
+	}
+	now := time.Now()
+	cut := now.Add(-time.Minute)
+	i := 0
+	for i < len(s.moTimes) && s.moTimes[i].Before(cut) {
+		i++
+	}
+	s.moTimes = s.moTimes[i:]
+	over := len(s.moTimes) >= g.cfg.MOPerMinute
+	if !over {
+		s.moTimes = append(s.moTimes, now)
+	}
+	dev := s.dev
+	g.mu.Unlock()
+	if over {
+		answer(rpCauseCongestion, "rate_limited")
+		return
+	}
+	if len(m.TPDU) > 2*maxTPDUOctets {
+		answer(rpCauseMalformed, "malformed")
+		return
+	}
+	raw, err := hex.DecodeString(m.TPDU)
+	if err != nil {
+		answer(rpCauseMalformed, "malformed")
+		return
+	}
+	sub, err := parseSMSSubmit(raw)
+	if err != nil {
+		g.logger.Info("device MO malformed", zap.String("device", dev.String()), zap.Error(err))
+		answer(rpCauseMalformed, "malformed")
+		return
+	}
+	d, err := smpp.ParseDeliver(buildMODeliverSM(dev.MSISDN, sub))
+	if err != nil || g.handler == nil {
+		answer(rpCauseRefused, "refused")
+		return
+	}
+	g.mu.Lock()
+	owns := g.ownsLocked(c)
+	g.mu.Unlock()
+	if !owns {
+		return
+	}
+	if err := g.handler(d); err != nil {
+		g.logger.Warn("device MO not taken", zap.String("device", dev.String()), zap.Error(err))
+		answer(rpCauseRefused, "refused")
+		return
+	}
+	g.logger.Info("device MO", zap.String("device", dev.String()), zap.String("dest", sub.DestAddr),
+		zap.Int("len", len(sub.UserData)))
+	answer(0, "forwarded")
+}
