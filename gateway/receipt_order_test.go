@@ -403,3 +403,32 @@ func TestRefusalDoesNotTakeInflightReceipt(t *testing.T) {
 		t.Fatalf("refusal took a receipt: %+v", matches)
 	}
 }
+
+// TestExpiryDoesNotTakeInflightReceipt: a held UNDELIV receipt's wait ends
+// while its submit is still on its way south; it is not given to a refused
+// submit to the same handset and reaches its own submit.
+func TestExpiryDoesNotTakeInflightReceipt(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	const dst = "99910000055"
+	sub := &hookSubmitter{}
+	g := startReceiptGateway(t, ctx, Config{RejectReceiptWaitMs: 60000}, func(r *Router) {
+		sub.router = r
+		sub.during = func() {
+			r.early.mu.Lock()
+			e := r.early.byID["SMSC-H"]
+			r.early.mu.Unlock()
+			r.expireEarlyReceipt("SMSC-H", e) // the receipt's timer fires now
+		}
+		r.SetSouthboundSubmitter(sub)
+	})
+	g.router.awaitRejectReceipt("GW-R", "engine", dst, "99900060", 0x45)
+	id := g.submit(t, dst)
+	got := g.collect(1, 5*time.Second)
+	if got[id] == nil {
+		t.Fatalf("no receipt for the accepted submit %s (got %v)", id, got)
+	}
+	if got["GW-R"] != nil {
+		t.Fatal("the refused submit took the accepted submit's receipt")
+	}
+}

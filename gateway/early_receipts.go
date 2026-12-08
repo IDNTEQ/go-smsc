@@ -131,8 +131,8 @@ func (r *Router) correlate(smscID string, corr *correlation) {
 }
 
 // expireEarlyReceipt ends the wait of a held receipt: it goes to a refused
-// submit to its address, if one waits, or is dropped. A receipt whose submit
-// is being recorded right now waits on; correlate releases it. Timer
+// submit to its address, if one waits, or is dropped. A receipt that may
+// still belong to a submit in progress (mayBeOwnLocked) waits on. Timer
 // callbacks may run out of order, so a receipt ends together with every older
 // held receipt (all are due, the wait is the same), oldest first, and the
 // failure receipts take the refused submits oldest first.
@@ -146,7 +146,7 @@ func (r *Router) expireEarlyReceipt(smscID string, e *earlyReceipt) {
 		r.early.mu.Unlock()
 		return
 	}
-	if _, busy := r.early.recording[smscID]; busy {
+	if r.mayBeOwnLocked(smscID, e) {
 		e.timer.Reset(r.earlyReceiptWait)
 		r.early.mu.Unlock()
 		return
@@ -155,10 +155,7 @@ func (r *Router) expireEarlyReceipt(smscID string, e *earlyReceipt) {
 	// too; their timers have not run yet.
 	due := []heldReceipt{{smscID, e}}
 	for k, h := range r.early.byID {
-		if h == e || h.start.After(e.start) {
-			continue
-		}
-		if _, busy := r.early.recording[k]; busy {
+		if h == e || h.start.After(e.start) || r.mayBeOwnLocked(k, h) {
 			continue
 		}
 		due = append(due, heldReceipt{k, h})
@@ -180,6 +177,16 @@ func (r *Router) expireEarlyReceipt(smscID string, e *earlyReceipt) {
 			r.dropUnknownReceipt(h.e.d, h.id, h.e.status, time.Since(h.e.start))
 		}
 	}
+}
+
+// mayBeOwnLocked tells whether a held receipt may still belong to a submit
+// the router is handling: its SMSC id is being recorded, or a submit to its
+// handset is on its way south. Such a receipt waits on. Needs early.mu.
+func (r *Router) mayBeOwnLocked(smscID string, e *earlyReceipt) bool {
+	if _, busy := r.early.recording[smscID]; busy {
+		return true
+	}
+	return r.early.inflight[e.d.SourceAddr] > 0 || r.early.inflight[e.d.DestAddr] > 0
 }
 
 type heldReceipt struct {
