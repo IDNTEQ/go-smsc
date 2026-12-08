@@ -255,12 +255,12 @@ func splitRuneChunks(runes []rune, chunkSize int) [][]rune {
 //	seqNum      — Sequence number
 func prependUDH(payload []byte, refNum uint16, totalParts, seqNum byte) []byte {
 	udh := []byte{
-		0x05,              // UDH length
-		0x00,              // Concatenated SM IEI
-		0x03,              // IEI data length
-		byte(refNum),      // reference number (low byte)
-		totalParts,        // total parts
-		seqNum,            // sequence number
+		0x05,         // UDH length
+		0x00,         // Concatenated SM IEI
+		0x03,         // IEI data length
+		byte(refNum), // reference number (low byte)
+		totalParts,   // total parts
+		seqNum,       // sequence number
 	}
 	result := make([]byte, len(udh)+len(payload))
 	copy(result, udh)

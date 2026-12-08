@@ -21,7 +21,7 @@ import (
 type AdminUser struct {
 	Username     string    `json:"username"`
 	PasswordHash string    `json:"password_hash"` // bcrypt
-	Role         string    `json:"role"`           // "admin"
+	Role         string    `json:"role"`          // "admin"
 	CreatedAt    time.Time `json:"created_at"`
 	MustChange   bool      `json:"must_change"` // force password change on first login
 }

@@ -27,13 +27,13 @@ import (
 
 func TestParseDLRReceipt(t *testing.T) {
 	tests := []struct {
-		name      string
-		text      string
-		wantNil   bool   // expect nil return (not a DLR)
-		wantID    string
-		wantStat  string
-		wantErr   string
-		note      string // RCA / rationale
+		name     string
+		text     string
+		wantNil  bool // expect nil return (not a DLR)
+		wantID   string
+		wantStat string
+		wantErr  string
+		note     string // RCA / rationale
 	}{
 		// -----------------------------------------------------------------
 		// Standard SMPP 3.4 §4.7.1 format

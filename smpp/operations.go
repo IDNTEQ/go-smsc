@@ -121,7 +121,7 @@ func ParseDataSMResp(body []byte) (messageID string) {
 
 // DestAddress represents a destination in a submit_multi PDU.
 type DestAddress struct {
-	Flag    byte   // 0x01 = SME address, 0x02 = distribution list
+	Flag    byte // 0x01 = SME address, 0x02 = distribution list
 	TON     byte
 	NPI     byte
 	Address string

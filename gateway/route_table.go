@@ -10,9 +10,9 @@ import (
 
 // MTRoute defines a route for outbound (MT) messages.
 type MTRoute struct {
-	Prefix   string      `json:"prefix"`   // MSISDN prefix to match, "*" = default
-	Strategy string      `json:"strategy"` // failover, round_robin, least_cost
-	Pools    []RoutePool `json:"pools"`
+	Prefix   string        `json:"prefix"`   // MSISDN prefix to match, "*" = default
+	Strategy string        `json:"strategy"` // failover, round_robin, least_cost
+	Pools    []RoutePool   `json:"pools"`
 	rrIndex  atomic.Uint64 // for round-robin
 }
 

@@ -7,8 +7,8 @@ import (
 	"sync"
 	"time"
 
-	"go.uber.org/zap"
 	"github.com/idnteq/go-smsc/smpp"
+	"go.uber.org/zap"
 )
 
 // SouthboundPoolConfig defines a named southbound SMSC connection pool.
