@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -109,19 +110,23 @@ func (c DeviceConfig) withDefaults() DeviceConfig {
 // DeviceGateway is the WebSocket server for handset apps and the "device"
 // route's Submitter.
 type DeviceGateway struct {
-	cfg       DeviceConfig
-	store     *DeviceStore
-	handler   smpp.DeliverHandler
-	metrics   *Metrics
-	logger    *zap.Logger
-	tlsConfig *tls.Config
-	plainNets []*net.IPNet
-	targets   []string // allowed tunnel targets (incl. the default)
+	cfg           DeviceConfig
+	store         *DeviceStore
+	handler       smpp.DeliverHandler
+	metrics       *Metrics
+	logger        *zap.Logger
+	tlsConfig     *tls.Config
+	plainNets     []*net.IPNet
+	targets       []netip.AddrPort // allowed tunnel targets (incl. the default)
+	tunnelDefault netip.AddrPort   // invalid when there is none
 
-	mu        sync.Mutex
-	sessions  map[string]*deviceSession // by device id
-	pending   map[string]*mtEntry       // by SMSC message id, until settled
-	authFails map[string][]time.Time    // remote IP -> recent failures
+	mu       sync.Mutex
+	sessions map[string]*deviceSession // by device id
+	pending  map[string]*mtEntry       // by SMSC message id, until settled
+	conns    map[*deviceConn]struct{}  // every upgraded connection, before and after hello
+	connWG   sync.WaitGroup
+
+	auth *authLimiter
 
 	servers   []*http.Server
 	listeners []net.Listener
@@ -140,16 +145,17 @@ func NewDeviceGateway(cfg DeviceConfig, store *DeviceStore, handler smpp.Deliver
 	cfg = cfg.withDefaults()
 	ctx, cancel := context.WithCancel(context.Background())
 	g := &DeviceGateway{
-		ctx:       ctx,
-		cancel:    cancel,
-		cfg:       cfg,
-		store:     store,
-		handler:   handler,
-		metrics:   metrics,
-		logger:    logger,
-		sessions:  map[string]*deviceSession{},
-		pending:   map[string]*mtEntry{},
-		authFails: map[string][]time.Time{},
+		ctx:      ctx,
+		cancel:   cancel,
+		cfg:      cfg,
+		store:    store,
+		handler:  handler,
+		metrics:  metrics,
+		logger:   logger,
+		sessions: map[string]*deviceSession{},
+		pending:  map[string]*mtEntry{},
+		conns:    map[*deviceConn]struct{}{},
+		auth:     newAuthLimiter(cfg.AuthFailures, authGlobalFactor*cfg.AuthFailures, time.Minute),
 	}
 	if len(cfg.Addrs) == 0 {
 		return nil, errors.New("device gateway: no listen address")
@@ -182,19 +188,23 @@ func NewDeviceGateway(cfg DeviceConfig, store *DeviceStore, handler smpp.Deliver
 			}
 		}
 	}
-	for _, t := range append(append([]string(nil), cfg.TunnelTargets...), cfg.TunnelDefault) {
+	// Tunnel targets are literal IP:port, so no DNS answer can move them.
+	for i, t := range append(append([]string(nil), cfg.TunnelTargets...), cfg.TunnelDefault) {
 		t = strings.TrimSpace(t)
 		if t == "" {
 			continue
 		}
-		if _, err := splitTarget(t); err != nil {
+		ap, err := parseTarget(t)
+		if err != nil {
 			return nil, fmt.Errorf("device gateway: tunnel target %q: %w", t, err)
 		}
-		if !containsString(g.targets, t) {
-			g.targets = append(g.targets, t)
+		if !containsAddrPort(g.targets, ap) {
+			g.targets = append(g.targets, ap)
+		}
+		if i == len(cfg.TunnelTargets) {
+			g.tunnelDefault = ap
 		}
 	}
-	g.cfg.TunnelDefault = strings.TrimSpace(cfg.TunnelDefault)
 	b := make([]byte, 4)
 	if _, err := rand.Read(b); err != nil {
 		return nil, err
@@ -203,25 +213,43 @@ func NewDeviceGateway(cfg DeviceConfig, store *DeviceStore, handler smpp.Deliver
 	return g, nil
 }
 
-func splitTarget(t string) (int, error) {
-	_, p, err := net.SplitHostPort(t)
+// parseTarget parses a tunnel target: a literal IP address and a port
+// ("10.0.0.5:8443", "[fd00::5]:8443"); host names are refused.
+func parseTarget(t string) (netip.AddrPort, error) {
+	ap, err := netip.ParseAddrPort(t)
 	if err != nil {
-		return 0, err
+		return netip.AddrPort{}, errors.New("must be a literal IP address and port")
 	}
-	port, err := strconv.Atoi(p)
-	if err != nil || port < 1 || port > 65535 {
-		return 0, fmt.Errorf("bad port %q", p)
+	if ap.Port() == 0 {
+		return netip.AddrPort{}, errors.New("port must not be 0")
 	}
-	return port, nil
+	return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()), nil
 }
 
-func containsString(list []string, s string) bool {
+func containsAddrPort(list []netip.AddrPort, ap netip.AddrPort) bool {
 	for _, x := range list {
-		if x == s {
+		if x == ap {
 			return true
 		}
 	}
 	return false
+}
+
+// targetStrings returns the tunnel targets as strings, for welcome.
+func (g *DeviceGateway) targetStrings() []string {
+	out := make([]string, len(g.targets))
+	for i, t := range g.targets {
+		out[i] = t.String()
+	}
+	return out
+}
+
+// defaultTarget returns the default tunnel target, or "".
+func (g *DeviceGateway) defaultTarget() string {
+	if !g.tunnelDefault.IsValid() {
+		return ""
+	}
+	return g.tunnelDefault.String()
 }
 
 // plaintextAllowed reports whether ws:// is allowed for ip.
@@ -269,20 +297,22 @@ func (g *DeviceGateway) Addrs() []net.Addr {
 	return out
 }
 
-// Stop closes the listeners and every device connection (1001). Pending MTs
-// get no receipt; receipts already on their way are delivered first.
+// stopCloseWait is how long Stop lets connections finish the close handshake
+// before it drops them.
+const stopCloseWait = 5 * time.Second
+
+// Stop closes the listeners and every device connection (1001), including
+// connections that have not said hello yet, and waits for them to end.
+// Pending MTs get no receipt; receipts already on their way are delivered
+// first.
 func (g *DeviceGateway) Stop() {
 	g.cancel()
 	for _, s := range g.servers {
-		_ = s.Close()
+		_ = s.Close() // does not close upgraded (hijacked) connections
 	}
 	g.mu.Lock()
 	g.stopped = true
-	var conns []*deviceConn
 	for _, s := range g.sessions {
-		if s.conn != nil {
-			conns = append(conns, s.conn)
-		}
 		if s.hold != nil {
 			s.hold.Stop()
 		}
@@ -290,9 +320,26 @@ func (g *DeviceGateway) Stop() {
 			s.inflight.timer.Stop()
 		}
 	}
+	conns := make([]*deviceConn, 0, len(g.conns))
+	for c := range g.conns {
+		conns = append(conns, c)
+	}
 	g.mu.Unlock()
 	for _, c := range conns {
-		c.close(websocket.StatusGoingAway, "gateway stopping")
+		c.terminate(websocket.StatusGoingAway, "gateway stopping")
+	}
+	done := make(chan struct{})
+	go func() {
+		g.connWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(stopCloseWait):
+		for _, c := range conns {
+			_ = c.ws.CloseNow()
+		}
+		<-done
 	}
 	g.receipts.Wait()
 }
@@ -309,7 +356,7 @@ func (g *DeviceGateway) serveDevice(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "TLS required", http.StatusForbidden)
 		return
 	}
-	if g.authBlocked(host) {
+	if g.auth.blocked(ip, time.Now()) {
 		http.Error(w, "too many failed authentications", http.StatusTooManyRequests)
 		return
 	}
@@ -319,7 +366,10 @@ func (g *DeviceGateway) serveDevice(w http.ResponseWriter, r *http.Request) {
 		dev, _ = g.store.Authenticate(strings.TrimSpace(token), time.Now())
 	}
 	if dev == nil {
-		g.authFailed(host)
+		g.auth.failed(ip, time.Now())
+		if g.metrics != nil && g.metrics.DeviceAuthFailures != nil {
+			g.metrics.DeviceAuthFailures.Inc()
+		}
 		g.logger.Info("device authentication failed", zap.String("remote", r.RemoteAddr))
 		w.WriteHeader(http.StatusUnauthorized)
 		return
@@ -336,7 +386,23 @@ func (g *DeviceGateway) serveDevice(w http.ResponseWriter, r *http.Request) {
 		_ = ws.Close(websocket.StatusProtocolError, "subprotocol "+deviceSubprotocol+" required")
 		return
 	}
-	newDeviceConn(g, ws, dev, r.RemoteAddr).run()
+	c := newDeviceConn(g, ws, dev, r.RemoteAddr)
+	g.mu.Lock()
+	if g.stopped {
+		g.mu.Unlock()
+		_ = ws.Close(websocket.StatusGoingAway, "gateway stopping")
+		return
+	}
+	g.conns[c] = struct{}{}
+	g.connWG.Add(1)
+	g.mu.Unlock()
+	defer func() {
+		g.mu.Lock()
+		delete(g.conns, c)
+		g.mu.Unlock()
+		g.connWG.Done()
+	}()
+	c.run()
 }
 
 // offersSubprotocol reports whether the request lists proto in
@@ -352,59 +418,21 @@ func offersSubprotocol(h http.Header, proto string) bool {
 	return false
 }
 
-// authBlocked reports whether a remote address has too many recent failures.
-func (g *DeviceGateway) authBlocked(host string) bool {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	return len(g.recentFailsLocked(host)) >= g.cfg.AuthFailures
-}
-
-func (g *DeviceGateway) authFailed(host string) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	g.authFails[host] = append(g.recentFailsLocked(host), time.Now())
-	if g.metrics != nil && g.metrics.DeviceAuthFailures != nil {
-		g.metrics.DeviceAuthFailures.Inc()
-	}
-	if len(g.authFails) > 10000 { // bound memory: drop addresses without recent failures
-		for h := range g.authFails {
-			if len(g.recentFailsLocked(h)) == 0 {
-				delete(g.authFails, h)
-			}
-		}
-	}
-}
-
-func (g *DeviceGateway) recentFailsLocked(host string) []time.Time {
-	cut := time.Now().Add(-time.Minute)
-	list := g.authFails[host]
-	i := 0
-	for i < len(list) && list[i].Before(cut) {
-		i++
-	}
-	list = list[i:]
-	if len(list) == 0 {
-		delete(g.authFails, host)
-		return nil
-	}
-	g.authFails[host] = list
-	return list
-}
-
 // pickTarget chooses the tunnel target for a card's OPEN CHANNEL address.
 // The card's host is only compared as a string; it is never resolved.
+// Only a literal IP address can match a target.
 func (g *DeviceGateway) pickTarget(host string, port int) (string, bool) {
 	if host == "" {
-		return g.cfg.TunnelDefault, g.cfg.TunnelDefault != ""
+		return g.defaultTarget(), g.tunnelDefault.IsValid()
 	}
-	want := net.JoinHostPort(host, strconv.Itoa(port))
-	for _, t := range g.targets {
-		if strings.EqualFold(t, want) {
-			return t, true
+	if addr, err := netip.ParseAddr(host); err == nil && port > 0 && port <= 65535 {
+		want := netip.AddrPortFrom(addr.Unmap(), uint16(port))
+		if containsAddrPort(g.targets, want) {
+			return want.String(), true
 		}
 	}
-	if g.cfg.TunnelRedirect && g.cfg.TunnelDefault != "" {
-		return g.cfg.TunnelDefault, true
+	if g.cfg.TunnelRedirect && g.tunnelDefault.IsValid() {
+		return g.defaultTarget(), true
 	}
 	return "", false
 }
