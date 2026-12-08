@@ -94,6 +94,21 @@ func run(ctx context.Context, logger *zap.Logger) error {
 			if err := routeConfig.SavePoolConfig(defaultPoolCfg); err != nil {
 				logger.Warn("failed to persist bootstrap default pool config", zap.Error(err))
 			}
+			// Without a route the pool is never used: with a pool manager the
+			// router only submits through MT routes. Add a catch-all route to
+			// the bootstrap pool unless routes were configured already.
+			if existing, _ := routeConfig.LoadAllMTRoutes(); len(existing) == 0 {
+				defaultRoute := &gateway.MTRoute{
+					Prefix:   "*",
+					Strategy: "failover",
+					Pools:    []gateway.RoutePool{{Name: defaultPoolCfg.Name}},
+				}
+				if err := routeConfig.SaveMTRoute(defaultRoute); err != nil {
+					logger.Warn("failed to persist bootstrap default MT route", zap.Error(err))
+				} else {
+					logger.Info("bootstrap: created catch-all MT route to the default pool")
+				}
+			}
 			logger.Info("bootstrap: created default pool from env vars",
 				zap.String("host", cfg.SMSCHost),
 				zap.Int("port", cfg.SMSCPort),
@@ -114,6 +129,15 @@ func run(ctx context.Context, logger *zap.Logger) error {
 	server := gateway.NewServer(cfg, metrics, logger.Named("server"))
 	server.SetRouter(router)
 	router.SetServer(server)
+
+	// Client accounts must exist before the listener accepts binds.
+	connConfigStore := gateway.NewConnectionConfigStore(store)
+	server.SetConnConfigStore(connConfigStore)
+	if created, err := gateway.BootstrapClients(connConfigStore, cfg.BootstrapClients); err != nil {
+		return err
+	} else if len(created) > 0 {
+		logger.Info("bootstrap: created northbound client accounts", zap.Strings("system_ids", created))
+	}
 
 	// 7. Start northbound listener
 	if err := server.Start(); err != nil {
@@ -140,8 +164,6 @@ func run(ctx context.Context, logger *zap.Logger) error {
 	if err := userStore.Bootstrap(); err != nil {
 		logger.Warn("admin bootstrap error", zap.Error(err))
 	}
-	connConfigStore := gateway.NewConnectionConfigStore(store)
-	server.SetConnConfigStore(connConfigStore)
 
 	// 11. HTTP server: REST API + Admin API + Admin UI
 	httpMux := http.NewServeMux()
