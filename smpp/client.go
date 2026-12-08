@@ -717,7 +717,7 @@ func (c *Client) ReadLoop() {
 		}
 
 		cmdLen := binary.BigEndian.Uint32(headerBuf[0:4])
-		if cmdLen < pduHeaderLen {
+		if cmdLen < pduHeaderLen || cmdLen > MaxPDULength {
 			c.logger.Error("invalid PDU command_length", zap.Uint32("length", cmdLen))
 			c.handleDisconnect()
 			return

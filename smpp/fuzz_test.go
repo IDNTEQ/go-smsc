@@ -13,13 +13,14 @@ func FuzzDecodePDU(f *testing.F) {
 		Body: buildDeliverSMBody("31612345678", "1234", 0x40, []byte{0x02, 0x70, 0x00, 0x01})}))
 	f.Add([]byte{0, 0, 0, 8, 0, 0, 0, 0x15, 0, 0, 0, 0, 0, 0, 0, 1}) // command_length below the header
 	f.Add([]byte{0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0x04})             // truncated, huge length
+	f.Add([]byte{0, 2, 0, 1, 0, 0, 0, 0x05, 0, 0, 0, 0, 0, 0, 0, 1}) // command_length MaxPDULength+1
 	f.Fuzz(func(t *testing.T, data []byte) {
 		pdu, err := DecodePDU(data)
 		if err != nil {
 			return
 		}
-		if int(pdu.CommandLength) < pduHeaderLen {
-			return // the readers reject these before decoding
+		if pdu.CommandLength > MaxPDULength || pdu.CommandLength < pduHeaderLen {
+			t.Fatalf("command_length %d outside %d..%d decoded", pdu.CommandLength, pduHeaderLen, MaxPDULength)
 		}
 		if got := EncodePDU(pdu); !bytes.Equal(got, data[:pdu.CommandLength]) {
 			t.Fatalf("re-encoded PDU differs:\n in  %x\n out %x", data[:pdu.CommandLength], got)

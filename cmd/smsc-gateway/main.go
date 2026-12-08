@@ -70,16 +70,34 @@ func run(ctx context.Context, logger *zap.Logger) error {
 		}
 	}
 
+	// Device tokens, and the device gateway as the reserved "device" pool
+	// when GW_DEVICE_ADDR is set.
+	deviceStore, err := gateway.NewDeviceStore(store)
+	if err != nil {
+		return fmt.Errorf("device store: %w", err)
+	}
+	var deviceGW *gateway.DeviceGateway
+	if len(cfg.Device.Addrs) > 0 {
+		deviceGW, err = gateway.NewDeviceGateway(cfg.Device, deviceStore, router.HandleDeliver, metrics, logger.Named("device"))
+		if err != nil {
+			return err
+		}
+		if err := poolManager.AddSubmitter(gateway.DevicePoolName, deviceGW.Submitter()); err != nil {
+			return err
+		}
+	}
+
 	// Bootstrap convenience: if no pools persisted in Pebble and GW_SMSC_HOST
 	// is configured, create a "default" pool via PoolManager so it gets
 	// persisted and can be managed via the admin UI afterwards.
 	if cfg.BootstrapFile != "" {
-		pools, routes, err := gateway.ApplyBootstrapFile(ctx, cfg.BootstrapFile, poolManager, routeConfig)
+		res, err := gateway.ApplyBootstrapFile(ctx, cfg.BootstrapFile, poolManager, routeConfig, deviceStore)
 		if err != nil {
 			return fmt.Errorf("bootstrap file: %w", err)
 		}
 		logger.Info("bootstrap file applied", zap.String("file", cfg.BootstrapFile),
-			zap.Strings("pools_created", pools), zap.Strings("mt_routes", routes))
+			zap.Strings("pools_created", res.PoolsCreated), zap.Strings("mt_routes", res.MTRoutes),
+			zap.Strings("devices", res.Devices))
 	} else if len(poolConfigs) == 0 && cfg.SMSCHost != "" {
 		defaultPoolCfg := &gateway.SouthboundPoolConfig{
 			Name:             "default",
@@ -153,6 +171,15 @@ func run(ctx context.Context, logger *zap.Logger) error {
 	}
 	defer server.Stop()
 
+	// Device gateway listeners (receipts and MO go through the router, which
+	// now has its northbound server).
+	if deviceGW != nil {
+		if err := deviceGW.Start(); err != nil {
+			return err
+		}
+		defer deviceGW.Stop()
+	}
+
 	// 8. Forward worker pool (bounded goroutines for southbound submits)
 	router.StartForwardWorkers(cfg.ForwardWorkers)
 
@@ -181,6 +208,7 @@ func run(ctx context.Context, logger *zap.Logger) error {
 
 	// Admin API endpoints (/admin/api/*)
 	adminAPI := gateway.NewAdminAPI(router, poolManager, routeConfig, keyStore, userStore, connConfigStore, metrics, server, logger.Named("admin"))
+	adminAPI.SetDevices(deviceStore, deviceGW)
 	adminAPI.RegisterRoutes(httpMux)
 
 	// Admin UI (catch-all for /admin/*)
