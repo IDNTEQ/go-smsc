@@ -111,44 +111,62 @@ func (r *Router) correlate(smscID string, corr *correlation) {
 }
 
 // expireEarlyReceipt ends the wait of a held receipt: it goes to a refused
-// submit to its address, if one waits, or is dropped.
+// submit to its address, if one waits, or is dropped. A receipt whose submit
+// is being recorded right now waits on; correlate releases it.
+//
+// Lock order: early.mu, then rejected.mu (here and in the refusal's timer),
+// so a held receipt and a refused submit are matched by one of the two
+// timers, never lost between them.
 func (r *Router) expireEarlyReceipt(smscID string, e *earlyReceipt) {
 	r.early.mu.Lock()
 	if r.early.byID[smscID] != e {
 		r.early.mu.Unlock()
 		return
 	}
+	if _, busy := r.early.recording[smscID]; busy {
+		e.timer.Reset(r.earlyReceiptWait)
+		r.early.mu.Unlock()
+		return
+	}
 	delete(r.early.byID, smscID)
-	r.early.mu.Unlock()
+	var rs *rejectedSubmit
 	if e.status != "DELIVRD" {
-		if rs := r.takeRejected(e.d.SourceAddr, e.d.DestAddr); rs != nil {
-			r.routeRefusedReceipt(e, smscID, rs)
-			return
-		}
+		rs = r.takeRejected(e.d.SourceAddr, e.d.DestAddr)
+	}
+	r.early.mu.Unlock()
+	if rs != nil {
+		r.routeRefusedReceipt(e, smscID, rs)
+		return
 	}
 	r.dropUnknownReceipt(e.d, smscID, e.status, time.Since(e.start))
 }
 
-// takeHeldFailure returns and forgets the oldest held failure receipt (not
-// DELIVRD; a refused submit was not delivered) for the handset address addr.
-func (r *Router) takeHeldFailure(addr string) (string, *earlyReceipt) {
+// refusalExpired ends the wait of a refused submit (its timer fired): it
+// takes the oldest held failure receipt (not DELIVRD; a refused submit was
+// not delivered) for its handset address, if any. ok is false if a held
+// receipt's timer took the refused submit first.
+func (r *Router) refusalExpired(rs *rejectedSubmit) (id string, held *earlyReceipt, ok bool) {
 	r.early.mu.Lock()
 	defer r.early.mu.Unlock()
-	var id string
-	var oldest *earlyReceipt
+	if !r.removeRejected(rs) {
+		return "", nil, false
+	}
 	for k, e := range r.early.byID {
-		if e.status == "DELIVRD" || (e.d.SourceAddr != addr && e.d.DestAddr != addr) {
+		if e.status == "DELIVRD" || (e.d.SourceAddr != rs.destAddr && e.d.DestAddr != rs.destAddr) {
 			continue
 		}
-		if oldest == nil || e.start.Before(oldest.start) {
-			id, oldest = k, e
+		if _, busy := r.early.recording[k]; busy {
+			continue // its own submit is being recorded
+		}
+		if held == nil || e.start.Before(held.start) {
+			id, held = k, e
 		}
 	}
-	if oldest != nil {
+	if held != nil {
 		delete(r.early.byID, id)
-		oldest.timer.Stop()
+		held.timer.Stop()
 	}
-	return id, oldest
+	return id, held, true
 }
 
 // routeRefusedReceipt sends a held failure receipt to the engine under the
