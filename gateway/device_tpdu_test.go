@@ -61,6 +61,24 @@ func TestBuildSMSDeliver_7bitPacked(t *testing.T) {
 	}
 }
 
+// TestBuildSMSDeliver_DigitSenderTON5: an all-digit source_addr with TON 5
+// (the OTA platform's short code) goes out as an international number, as
+// ss7-gateway sends it, so the card can address its PoR SMS-SUBMIT to it.
+func TestBuildSMSDeliver_DigitSenderTON5(t *testing.T) {
+	sm, err := parseSubmitSM(submitBody("99900060", 5, 0, "99910000096", 0, 0x7f, 0xf6, 0, []byte{0x02, 0x70, 0x00}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := buildSMSDeliver(sm, testSCTSTime)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := mustHex(t, "04 08 91 99 09 00 06 7f f6"+testSCTS+"03 027000")
+	if !bytes.Equal(got, want) {
+		t.Fatalf("SMS-DELIVER\n got %x\nwant %x", got, want)
+	}
+}
+
 func TestBuildSMSDeliver_7bitWithUDH(t *testing.T) {
 	ud := append(mustHex(t, "050003010201"), "hi"...)
 	sm, err := parseSubmitSM(submitBody("99900050", 1, 1, "99910000096", 0x40, 0, 0xf0, 1, ud))
