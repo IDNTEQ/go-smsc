@@ -10,7 +10,7 @@ import (
 	"go.uber.org/zap"
 )
 
-// oversizeHeader is a PDU header whose command_length is past MaxPDULength.
+// oversizeHeader is a PDU header with command_length n.
 func oversizeHeader(n uint32) []byte {
 	h := make([]byte, pduHeaderLen)
 	binary.BigEndian.PutUint32(h[0:], n)
@@ -19,18 +19,25 @@ func oversizeHeader(n uint32) []byte {
 	return h
 }
 
-func TestDecodePDU_RejectsOversizeCommandLength(t *testing.T) {
-	for _, n := range []uint32{MaxPDULength + 1, 0xFFFFFFFF} {
-		data := oversizeHeader(n)
-		if _, err := DecodePDU(data); err == nil {
-			t.Fatalf("command_length %d accepted", n)
+// TestDecodePDU_CommandLengthBounds: command_length must lie in
+// 16..MaxPDULength; the data always holds enough octets here, so only the
+// bounds decide.
+func TestDecodePDU_CommandLengthBounds(t *testing.T) {
+	buf := make([]byte, MaxPDULength+1)
+	for _, tc := range []struct {
+		n  uint32
+		ok bool
+	}{
+		{0, false}, {15, false}, {16, true}, {MaxPDULength, true}, {MaxPDULength + 1, false}, {0xFFFFFFFF, false},
+	} {
+		copy(buf, oversizeHeader(tc.n))
+		pdu, err := DecodePDU(buf)
+		if (err == nil) != tc.ok {
+			t.Fatalf("command_length %d: err %v, want ok=%v", tc.n, err, tc.ok)
 		}
-	}
-	// The cap itself is accepted.
-	buf := make([]byte, MaxPDULength)
-	copy(buf, oversizeHeader(MaxPDULength))
-	if _, err := DecodePDU(buf); err != nil {
-		t.Fatalf("command_length at the cap refused: %v", err)
+		if tc.ok && (pdu.CommandLength != tc.n || len(pdu.Body) != int(tc.n)-pduHeaderLen) {
+			t.Fatalf("command_length %d: decoded %d with %d body octets", tc.n, pdu.CommandLength, len(pdu.Body))
+		}
 	}
 }
 
