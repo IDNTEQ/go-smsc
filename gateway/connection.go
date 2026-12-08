@@ -147,6 +147,10 @@ func (c *Connection) ReadLoop(
 		case smpp.CmdEnquireLink:
 			_ = c.sendResponse(smpp.CmdEnquireLinkResp, smpp.StatusOK, pdu.SequenceNumber, nil)
 
+		case smpp.CmdEnquireLinkResp, smpp.CmdGenericNack:
+			// Answers to our own keepalives (RunEnquireLink). Activity is already
+			// recorded above; a response PDU must never be answered.
+
 		case smpp.CmdDeliverSMResp:
 			onDeliverResp(c.ID, pdu.SequenceNumber, pdu.CommandStatus)
 
