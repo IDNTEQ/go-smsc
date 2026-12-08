@@ -86,6 +86,9 @@ func DecodePDU(data []byte) (*PDU, error) {
 		return nil, fmt.Errorf("data too short for PDU header: got %d bytes, need %d", len(data), pduHeaderLen)
 	}
 	cmdLen := binary.BigEndian.Uint32(data[0:4])
+	if cmdLen < pduHeaderLen {
+		return nil, fmt.Errorf("command_length %d is shorter than the %d-octet header", cmdLen, pduHeaderLen)
+	}
 	if cmdLen > MaxPDULength {
 		return nil, fmt.Errorf("command_length %d exceeds the maximum of %d", cmdLen, MaxPDULength)
 	}

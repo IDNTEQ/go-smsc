@@ -19,11 +19,8 @@ func FuzzDecodePDU(f *testing.F) {
 		if err != nil {
 			return
 		}
-		if pdu.CommandLength > MaxPDULength {
-			t.Fatalf("command_length %d past the cap decoded", pdu.CommandLength)
-		}
-		if int(pdu.CommandLength) < pduHeaderLen {
-			return // the readers reject these before decoding
+		if pdu.CommandLength > MaxPDULength || pdu.CommandLength < pduHeaderLen {
+			t.Fatalf("command_length %d outside %d..%d decoded", pdu.CommandLength, pduHeaderLen, MaxPDULength)
 		}
 		if got := EncodePDU(pdu); !bytes.Equal(got, data[:pdu.CommandLength]) {
 			t.Fatalf("re-encoded PDU differs:\n in  %x\n out %x", data[:pdu.CommandLength], got)
