@@ -174,7 +174,7 @@ func (s *Server) handleConnection(conn net.Conn) {
 		}
 
 		cmdLen := binary.BigEndian.Uint32(headerBuf[0:4])
-		if cmdLen < 16 {
+		if cmdLen < 16 || cmdLen > smpp.MaxPDULength {
 			s.logger.Error("invalid PDU command_length", zap.Uint32("length", cmdLen))
 			return
 		}
