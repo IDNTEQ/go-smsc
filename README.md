@@ -261,8 +261,8 @@ All settings via environment variables:
 | `GW_DEVICE_SC_ADDRESS` | | Service centre address sent with each MT |
 | `GW_DEVICE_MT_TIMEOUT` | `30s` | Wait for the device's result (then `err:998`) |
 | `GW_DEVICE_HOLD` | `60s` | Resume window; how long MTs wait for an offline device (then `err:999`) |
-| `GW_DEVICE_TUNNEL_TARGETS` | | Allowed BIP tunnel targets, `host:port` comma-separated |
-| `GW_DEVICE_TUNNEL_DEFAULT` | | Tunnel target for an OPEN CHANNEL without an address |
+| `GW_DEVICE_TUNNEL_TARGETS` | | Allowed BIP tunnel targets, literal `ip:port`, comma-separated |
+| `GW_DEVICE_TUNNEL_DEFAULT` | | Tunnel target (literal `ip:port`) for an OPEN CHANNEL without an address |
 | `GW_DEVICE_TUNNEL_REDIRECT` | `false` | Send unlisted tunnel addresses to the default target (labs) |
 | `GW_DEVICE_BIP_IDLE` | `5m` | Close an idle tunnel channel |
 
