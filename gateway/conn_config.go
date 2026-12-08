@@ -3,6 +3,7 @@ package gateway
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/cockroachdb/pebble"
@@ -193,4 +194,39 @@ func (cs *ConnectionConfigStore) Authenticate(systemID, plainPassword string) (*
 	}
 
 	return cfg, nil
+}
+
+// BootstrapClients creates northbound client accounts from "system_id:password"
+// entries (the GW_BOOTSTRAP_CLIENTS environment variable) so that a gateway can
+// be brought up without the admin UI, e.g. in a lab or CI. Accounts that
+// already exist are left unchanged. Returns the system IDs it created.
+func BootstrapClients(cs *ConnectionConfigStore, entries []string) ([]string, error) {
+	var created []string
+	for _, entry := range entries {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		systemID, password, ok := strings.Cut(entry, ":")
+		if !ok || systemID == "" || password == "" {
+			return created, fmt.Errorf("bootstrap client %q: want system_id:password", systemID)
+		}
+		existing, err := cs.Get(systemID)
+		if err != nil {
+			return created, err
+		}
+		if existing != nil {
+			continue
+		}
+		if err := cs.Create(&ConnectionConfig{
+			SystemID:    systemID,
+			Password:    password,
+			Description: "bootstrapped from GW_BOOTSTRAP_CLIENTS",
+			Enabled:     true,
+		}); err != nil {
+			return created, err
+		}
+		created = append(created, systemID)
+	}
+	return created, nil
 }

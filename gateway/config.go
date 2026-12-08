@@ -15,6 +15,10 @@ type Config struct {
 	ServerSystemID string   // system_id to present in bind_resp
 	ServerPassword string   // password engines must present
 
+	// BootstrapClients are "system_id:password" northbound accounts created at
+	// startup if missing (GW_BOOTSTRAP_CLIENTS, comma-separated).
+	BootstrapClients []string
+
 	// Southbound (client) — connects to real/mock SMSC
 	SMSCHost       string
 	SMSCPort       int
@@ -85,16 +89,15 @@ type Config struct {
 
 // LoadConfig reads configuration from environment variables.
 func LoadConfig() Config {
-	var allowed []string
-	if v := getEnv("GW_ALLOWED_ENGINES", ""); v != "" {
-		allowed = strings.Split(v, ",")
-	}
+	allowed := splitList(getEnv("GW_ALLOWED_ENGINES", ""))
 
 	return Config{
 		ListenAddr:     getEnv("GW_LISTEN_ADDR", ":2776"),
 		AllowedEngines: allowed,
 		ServerSystemID: getEnv("GW_SERVER_SYSTEM_ID", "smscgw"),
 		ServerPassword: getEnv("GW_SERVER_PASSWORD", "password"),
+
+		BootstrapClients: splitList(getEnv("GW_BOOTSTRAP_CLIENTS", "")),
 
 		SMSCHost:       getEnv("GW_SMSC_HOST", "localhost"),
 		SMSCPort:       getEnvInt("GW_SMSC_PORT", 2775),
@@ -162,4 +165,12 @@ func getEnvInt(key string, fallback int) int {
 		}
 	}
 	return fallback
+}
+
+// splitList splits a comma-separated list; an empty string gives nil.
+func splitList(v string) []string {
+	if v == "" {
+		return nil
+	}
+	return strings.Split(v, ",")
 }
