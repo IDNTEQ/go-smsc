@@ -580,6 +580,7 @@ func (r *Router) forwardSubmitRaw(c *Connection, gwMsgID, destAddr, sourceAddr s
 // gateway id correlation published, so a receipt that follows at once finds
 // everything in place; a receipt that came even earlier is routed now.
 func (r *Router) forwarded(corr *correlation, smscMsgID, sourceAddr string, rawBody []byte) {
+	r.recording(smscMsgID)
 	if r.store != nil {
 		_ = r.store.StoreSubmit(&SubmitRecord{
 			GwMsgID:     corr.GwMsgID,
@@ -594,13 +595,9 @@ func (r *Router) forwarded(corr *correlation, smscMsgID, sourceAddr string, rawB
 
 		// Update durable status for REST query.
 		if corr.NorthConnID == "rest-api" {
-			_ = r.store.SetMessageStatus(&MessageStatus{
-				GwMsgID:   corr.GwMsgID,
-				To:        corr.MSISDN,
-				From:      sourceAddr,
-				Status:    "forwarded",
-				SmscMsgID: smscMsgID,
-				UpdatedAt: time.Now(),
+			_ = r.store.UpdateMessageStatus(corr.GwMsgID, func(st *MessageStatus) {
+				st.Status = "forwarded"
+				st.SmscMsgID = smscMsgID
 			})
 		}
 
@@ -667,38 +664,13 @@ func (r *Router) handleDLR(d *smpp.Deliver, start time.Time) {
 }
 
 // receiptCorrelation finds the submit a receipt belongs to. A receipt with
-// an id the router does not know yet is held (see earlyReceipts); nil is
+// an id the router does not know yet is held (see early_receipts.go); nil is
 // returned then.
 func (r *Router) receiptCorrelation(d *smpp.Deliver, smscID, status string, start time.Time) *correlation {
-	// Lookup correlation: smscMsgID -> {gwMsgID, connID}.
 	if corr, ok := r.smscCorrelation.Get(smscID); ok {
 		return corr
 	}
-	// Pebble store as fallback (crash recovery path).
-	if r.store != nil {
-		if record, _ := r.store.GetSubmit(smscID); record != nil {
-			return &correlation{
-				GwMsgID:     record.GwMsgID,
-				NorthConnID: record.NorthConnID,
-				MSISDN:      record.MSISDN,
-			}
-		}
-	}
-	// A receipt for a submit the SMSC refused: the engine got no SMSC id,
-	// so the SMSC sends the failure (e.g. with the handset's report) under
-	// a fresh id. Match it to the refused submit by address. A refused
-	// submit was not delivered, so a DELIVRD receipt is never its own.
-	if status != "DELIVRD" {
-		if rs := r.takeRejected(d.SourceAddr, d.DestAddr); rs != nil {
-			r.logger.Info("receipt for a refused submit",
-				zap.String("gw_msg_id", rs.gwMsgID),
-				zap.String("smsc_msg_id", smscID),
-				zap.String("status", status),
-			)
-			return &correlation{GwMsgID: rs.gwMsgID, NorthConnID: rs.connID, MSISDN: rs.destAddr}
-		}
-	}
-	return r.holdReceipt(d, smscID, status, start)
+	return r.unknownReceipt(d, smscID, status, start)
 }
 
 // routeReceipt sends a receipt to the engine that submitted its message,
@@ -735,12 +707,9 @@ func (r *Router) routeReceipt(d *smpp.Deliver, start time.Time, smscID, status s
 
 		// Update durable status for REST query.
 		if r.store != nil {
-			_ = r.store.SetMessageStatus(&MessageStatus{
-				GwMsgID:   corr.GwMsgID,
-				To:        corr.MSISDN,
-				Status:    "delivered",
-				DLRStatus: status,
-				UpdatedAt: time.Now(),
+			_ = r.store.UpdateMessageStatus(corr.GwMsgID, func(st *MessageStatus) {
+				st.Status = "delivered"
+				st.DLRStatus = status
 			})
 		}
 
@@ -1144,13 +1113,9 @@ func (r *Router) sendSyntheticDLRWithErr(connID, gwMsgID, destAddr, sourceAddr, 
 	// REST-originated: update durable status, fire callback, no SMPP delivery.
 	if connID == "rest-api" {
 		if r.store != nil {
-			_ = r.store.SetMessageStatus(&MessageStatus{
-				GwMsgID:   gwMsgID,
-				To:        destAddr,
-				From:      sourceAddr,
-				Status:    "failed",
-				DLRStatus: "UNDELIV",
-				UpdatedAt: time.Now(),
+			_ = r.store.UpdateMessageStatus(gwMsgID, func(st *MessageStatus) {
+				st.Status = "failed"
+				st.DLRStatus = "UNDELIV"
 			})
 		}
 		r.deliverDLRCallback(gwMsgID, "UNDELIV", destAddr, sourceAddr)
