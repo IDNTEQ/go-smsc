@@ -70,10 +70,10 @@ func NewConnection(id string, conn net.Conn, logger *zap.Logger) *Connection {
 
 // BindConfig holds bind-time validation parameters passed from the server.
 type BindConfig struct {
-	Password        string                // required password (empty = accept any)
-	AllowedEngines  []string              // system_id whitelist (empty = allow all)
-	ServerSystemID  string                // system_id to present in bind_resp
-	SMPPVersion     string                // "3.4" or "5.0" — when "5.0", include sc_interface_version TLV in bind_resp
+	Password        string                 // required password (empty = accept any)
+	AllowedEngines  []string               // system_id whitelist (empty = allow all)
+	ServerSystemID  string                 // system_id to present in bind_resp
+	SMPPVersion     string                 // "3.4" or "5.0" — when "5.0", include sc_interface_version TLV in bind_resp
 	ConnConfigStore *ConnectionConfigStore // per-connection config store (nil = disabled)
 }
 
@@ -108,7 +108,7 @@ func (c *Connection) ReadLoop(
 		}
 
 		cmdLen := binary.BigEndian.Uint32(headerBuf[0:4])
-		if cmdLen < 16 {
+		if cmdLen < 16 || cmdLen > smpp.MaxPDULength {
 			c.logger.Error("invalid PDU command_length", zap.Uint32("length", cmdLen))
 			return
 		}
@@ -500,7 +500,8 @@ func ParseSubmitSMAddresses(body []byte) (sourceAddr, destAddr string) {
 // modified body. If the body is malformed, returns it unchanged.
 //
 // submit_sm body layout:
-//   service_type(C) + source_addr_ton(1) + source_addr_npi(1) + source_addr(C) + rest...
+//
+//	service_type(C) + source_addr_ton(1) + source_addr_npi(1) + source_addr(C) + rest...
 func RewriteSubmitSMSource(body []byte, newAddr string, newTON, newNPI byte) []byte {
 	if len(body) == 0 {
 		return body
@@ -529,11 +530,11 @@ func RewriteSubmitSMSource(body []byte, newAddr string, newTON, newNPI byte) []b
 
 	// Build new body: service_type + new TON/NPI + new source_addr + rest
 	var buf []byte
-	buf = append(buf, body[:serviceTypeEnd]...)  // service_type (unchanged)
-	buf = append(buf, newTON, newNPI)            // new TON/NPI
-	buf = append(buf, []byte(newAddr)...)         // new source_addr
-	buf = append(buf, 0x00)                       // null terminator
-	buf = append(buf, body[sourceAddrEnd:]...)    // dest_addr_ton + rest (unchanged)
+	buf = append(buf, body[:serviceTypeEnd]...) // service_type (unchanged)
+	buf = append(buf, newTON, newNPI)           // new TON/NPI
+	buf = append(buf, []byte(newAddr)...)       // new source_addr
+	buf = append(buf, 0x00)                     // null terminator
+	buf = append(buf, body[sourceAddrEnd:]...)  // dest_addr_ton + rest (unchanged)
 	return buf
 }
 
@@ -546,20 +547,20 @@ func BuildDeliverSMBody(sourceAddr, destAddr string, esmClass byte, shortMessage
 	size := len(sourceAddr) + len(destAddr) + 20 + len(shortMessage)
 	buf := make([]byte, 0, size)
 
-	buf = appendCString(buf, "")          // service_type
-	buf = append(buf, 0x00, 0x00)         // source_addr_ton, source_addr_npi
-	buf = appendCString(buf, sourceAddr)  // source_addr
-	buf = append(buf, 0x01, 0x01)         // dest_addr_ton (international), dest_addr_npi (ISDN)
-	buf = appendCString(buf, destAddr)    // destination_addr
-	buf = append(buf, esmClass)           // esm_class
-	buf = append(buf, 0x00)               // protocol_id
-	buf = append(buf, 0x00)               // priority_flag
-	buf = appendCString(buf, "")          // schedule_delivery_time
-	buf = appendCString(buf, "")          // validity_period
-	buf = append(buf, 0x00)               // registered_delivery
-	buf = append(buf, 0x00)               // replace_if_present_flag
-	buf = append(buf, 0x00)               // data_coding
-	buf = append(buf, 0x00)               // sm_default_msg_id
+	buf = appendCString(buf, "")         // service_type
+	buf = append(buf, 0x00, 0x00)        // source_addr_ton, source_addr_npi
+	buf = appendCString(buf, sourceAddr) // source_addr
+	buf = append(buf, 0x01, 0x01)        // dest_addr_ton (international), dest_addr_npi (ISDN)
+	buf = appendCString(buf, destAddr)   // destination_addr
+	buf = append(buf, esmClass)          // esm_class
+	buf = append(buf, 0x00)              // protocol_id
+	buf = append(buf, 0x00)              // priority_flag
+	buf = appendCString(buf, "")         // schedule_delivery_time
+	buf = appendCString(buf, "")         // validity_period
+	buf = append(buf, 0x00)              // registered_delivery
+	buf = append(buf, 0x00)              // replace_if_present_flag
+	buf = append(buf, 0x00)              // data_coding
+	buf = append(buf, 0x00)              // sm_default_msg_id
 
 	if len(shortMessage) > 254 {
 		buf = append(buf, 0x00) // sm_length = 0
@@ -587,20 +588,20 @@ func BuildSubmitSMBody(sourceAddr, destAddr string, message []byte) []byte {
 	size := len(sourceAddr) + len(destAddr) + 20 + len(message)
 	buf := make([]byte, 0, size)
 
-	buf = appendCString(buf, "")          // service_type
-	buf = append(buf, 0x00, 0x00)         // source_addr_ton, source_addr_npi
-	buf = appendCString(buf, sourceAddr)  // source_addr
-	buf = append(buf, 0x01, 0x01)         // dest_addr_ton (international), dest_addr_npi (ISDN)
-	buf = appendCString(buf, destAddr)    // destination_addr
-	buf = append(buf, 0x00)               // esm_class
-	buf = append(buf, 0x00)               // protocol_id
-	buf = append(buf, 0x00)               // priority_flag
-	buf = appendCString(buf, "")          // schedule_delivery_time
-	buf = appendCString(buf, "")          // validity_period
-	buf = append(buf, 0x01)               // registered_delivery (request DLR)
-	buf = append(buf, 0x00)               // replace_if_present_flag
-	buf = append(buf, 0x00)               // data_coding
-	buf = append(buf, 0x00)               // sm_default_msg_id
+	buf = appendCString(buf, "")         // service_type
+	buf = append(buf, 0x00, 0x00)        // source_addr_ton, source_addr_npi
+	buf = appendCString(buf, sourceAddr) // source_addr
+	buf = append(buf, 0x01, 0x01)        // dest_addr_ton (international), dest_addr_npi (ISDN)
+	buf = appendCString(buf, destAddr)   // destination_addr
+	buf = append(buf, 0x00)              // esm_class
+	buf = append(buf, 0x00)              // protocol_id
+	buf = append(buf, 0x00)              // priority_flag
+	buf = appendCString(buf, "")         // schedule_delivery_time
+	buf = appendCString(buf, "")         // validity_period
+	buf = append(buf, 0x01)              // registered_delivery (request DLR)
+	buf = append(buf, 0x00)              // replace_if_present_flag
+	buf = append(buf, 0x00)              // data_coding
+	buf = append(buf, 0x00)              // sm_default_msg_id
 
 	if len(message) > 254 {
 		buf = append(buf, 0x00) // sm_length = 0

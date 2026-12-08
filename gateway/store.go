@@ -18,8 +18,8 @@ import (
 // Both GwMsgID (returned to engine) and SmscMsgID (from downstream SMSC)
 // are persisted so crash recovery can reconstruct DLR correlation correctly.
 type SubmitRecord struct {
-	GwMsgID     string    `json:"gw_msg_id"`      // Gateway-generated ID (sent to engine)
-	SmscMsgID   string    `json:"smsc_msg_id"`     // Downstream SMSC ID (for DLR correlation)
+	GwMsgID     string    `json:"gw_msg_id"`   // Gateway-generated ID (sent to engine)
+	SmscMsgID   string    `json:"smsc_msg_id"` // Downstream SMSC ID (for DLR correlation)
 	NorthConnID string    `json:"north_conn_id"`
 	OrigSeqNum  uint32    `json:"orig_seq_num"`
 	MSISDN      string    `json:"msisdn"`
@@ -628,14 +628,14 @@ func prefixUpperBound(prefix []byte) []byte {
 // MessageStatus tracks a message's lifecycle for REST API query.
 // Stored under key "status:{gwMsgID}".
 type MessageStatus struct {
-	GwMsgID    string    `json:"gw_msg_id"`
-	To         string    `json:"to"`
-	From       string    `json:"from"`
-	Reference  string    `json:"reference,omitempty"`
-	Status     string    `json:"status"`     // accepted, forwarded, delivered, failed
-	DLRStatus  string    `json:"dlr_status,omitempty"` // DELIVRD, UNDELIV, etc.
-	SmscMsgID  string    `json:"smsc_msg_id,omitempty"`
-	UpdatedAt  time.Time `json:"updated_at"`
+	GwMsgID   string    `json:"gw_msg_id"`
+	To        string    `json:"to"`
+	From      string    `json:"from"`
+	Reference string    `json:"reference,omitempty"`
+	Status    string    `json:"status"`               // accepted, forwarded, delivered, failed
+	DLRStatus string    `json:"dlr_status,omitempty"` // DELIVRD, UNDELIV, etc.
+	SmscMsgID string    `json:"smsc_msg_id,omitempty"`
+	UpdatedAt time.Time `json:"updated_at"`
 }
 
 // SetMessageStatus persists a message lifecycle status record.
@@ -662,7 +662,7 @@ type MessageLogEntry struct {
 	ConnID     string    `json:"conn_id"`
 	SourceAddr string    `json:"source_addr"`
 	DestAddr   string    `json:"dest_addr"`
-	Status     string    `json:"status"`      // accepted, forwarded, delivered, failed, rejected
+	Status     string    `json:"status"` // accepted, forwarded, delivered, failed, rejected
 	DLRStatus  string    `json:"dlr_status,omitempty"`
 	Cost       float64   `json:"cost,omitempty"`
 	CreatedAt  time.Time `json:"created_at"`

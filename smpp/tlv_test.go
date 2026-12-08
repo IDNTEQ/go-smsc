@@ -310,10 +310,10 @@ func TestTLVSet_Has(t *testing.T) {
 func TestTLVSet_EncodeSortedOrder(t *testing.T) {
 	ts := make(TLVSet)
 	// Insert in reverse order to ensure sorting is applied.
-	ts.SetUint8(TagCongestionState, 0xFF)       // 0x0428
-	ts.SetUint8(TagMessageState, 0x02)           // 0x0427
-	ts.SetUint16(TagSourcePort, 0x1234)          // 0x020A
-	ts.SetUint8(TagDestAddrSubunit, 0x01)        // 0x0005
+	ts.SetUint8(TagCongestionState, 0xFF) // 0x0428
+	ts.SetUint8(TagMessageState, 0x02)    // 0x0427
+	ts.SetUint16(TagSourcePort, 0x1234)   // 0x020A
+	ts.SetUint8(TagDestAddrSubunit, 0x01) // 0x0005
 
 	encoded := ts.Encode()
 
@@ -409,8 +409,8 @@ func TestTLVSet_GetBytesCopiesOutput(t *testing.T) {
 func FuzzDecodeTLVs(f *testing.F) {
 	// Seed corpus with valid TLV data.
 	f.Add([]byte{})
-	f.Add([]byte{0x04, 0x27, 0x00, 0x01, 0x02})                         // message_state=0x02
-	f.Add([]byte{0x04, 0x27, 0x00, 0x00})                                 // zero-length value
+	f.Add([]byte{0x04, 0x27, 0x00, 0x01, 0x02})                                     // message_state=0x02
+	f.Add([]byte{0x04, 0x27, 0x00, 0x00})                                           // zero-length value
 	f.Add([]byte{0x04, 0x27, 0x00, 0x01, 0x02, 0x02, 0x0A, 0x00, 0x02, 0xBE, 0xEF}) // two TLVs
 
 	f.Fuzz(func(t *testing.T, data []byte) {

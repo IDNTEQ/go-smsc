@@ -23,19 +23,28 @@ const (
 
 // SMPP status codes.
 const (
-	StatusOK          uint32 = 0x00000000
-	StatusInvMsgLen   uint32 = 0x00000001
-	StatusInvCmdLen   uint32 = 0x00000002
-	StatusInvCmdID    uint32 = 0x00000003
-	StatusInvBnd      uint32 = 0x00000004
-	StatusSysErr      uint32 = 0x00000008
-	StatusThrottled   uint32 = 0x00000058
-	StatusMsgQFull    uint32 = 0x00000014
-	StatusSubmitFail  uint32 = 0x00000045
+	StatusOK         uint32 = 0x00000000
+	StatusInvMsgLen  uint32 = 0x00000001
+	StatusInvCmdLen  uint32 = 0x00000002
+	StatusInvCmdID   uint32 = 0x00000003
+	StatusInvBnd     uint32 = 0x00000004
+	StatusSysErr     uint32 = 0x00000008
+	StatusThrottled  uint32 = 0x00000058
+	StatusMsgQFull   uint32 = 0x00000014
+	StatusSubmitFail uint32 = 0x00000045
 )
 
 // PDU header length in bytes.
 const pduHeaderLen = 16
+
+// MaxPDULength is the largest command_length a reader accepts from a peer.
+// command_length is a 32-bit field, so without a cap a peer can make a reader
+// allocate up to 4 GiB per PDU. The largest legitimate PDU carries a full
+// message_payload TLV (16-bit length, at most 65535 octets) plus the header,
+// the mandatory fields (a few hundred octets; submit_multi with 255
+// destinations about 6.5 KB) and other TLVs, so 128 KiB accepts every valid
+// PDU with room to spare while bounding the memory a peer can claim.
+const MaxPDULength = 128 * 1024
 
 // PDU represents an SMPP Protocol Data Unit.
 type PDU struct {
@@ -77,6 +86,12 @@ func DecodePDU(data []byte) (*PDU, error) {
 		return nil, fmt.Errorf("data too short for PDU header: got %d bytes, need %d", len(data), pduHeaderLen)
 	}
 	cmdLen := binary.BigEndian.Uint32(data[0:4])
+	if cmdLen < pduHeaderLen {
+		return nil, fmt.Errorf("command_length %d is shorter than the %d-octet header", cmdLen, pduHeaderLen)
+	}
+	if cmdLen > MaxPDULength {
+		return nil, fmt.Errorf("command_length %d exceeds the maximum of %d", cmdLen, MaxPDULength)
+	}
 	if uint32(len(data)) < cmdLen {
 		return nil, fmt.Errorf("data too short for PDU: got %d bytes, header says %d", len(data), cmdLen)
 	}
@@ -145,27 +160,27 @@ func EncodeSubmitSM(sourceAddr string, sourceTON, sourceNPI byte,
 
 	var buf bytes.Buffer
 
-	writeCString(&buf, "")    // service_type (default)
-	buf.WriteByte(sourceTON)  // source_addr_ton
-	buf.WriteByte(sourceNPI)  // source_addr_npi
-	writeCString(&buf, sourceAddr) // source_addr
-	buf.WriteByte(destTON)    // dest_addr_ton
-	buf.WriteByte(destNPI)    // dest_addr_npi
-	writeCString(&buf, destAddr) // destination_addr
-	buf.WriteByte(esmClass)   // esm_class
-	buf.WriteByte(protocolID) // protocol_id
-	buf.WriteByte(0x00)       // priority_flag
-	writeCString(&buf, "")    // schedule_delivery_time (immediate)
-	writeCString(&buf, "")    // validity_period (SMSC default)
+	writeCString(&buf, "")            // service_type (default)
+	buf.WriteByte(sourceTON)          // source_addr_ton
+	buf.WriteByte(sourceNPI)          // source_addr_npi
+	writeCString(&buf, sourceAddr)    // source_addr
+	buf.WriteByte(destTON)            // dest_addr_ton
+	buf.WriteByte(destNPI)            // dest_addr_npi
+	writeCString(&buf, destAddr)      // destination_addr
+	buf.WriteByte(esmClass)           // esm_class
+	buf.WriteByte(protocolID)         // protocol_id
+	buf.WriteByte(0x00)               // priority_flag
+	writeCString(&buf, "")            // schedule_delivery_time (immediate)
+	writeCString(&buf, "")            // validity_period (SMSC default)
 	buf.WriteByte(registeredDelivery) // registered_delivery
-	buf.WriteByte(0x00)       // replace_if_present_flag
-	buf.WriteByte(dataCoding) // data_coding
-	buf.WriteByte(0x00)       // sm_default_msg_id
+	buf.WriteByte(0x00)               // replace_if_present_flag
+	buf.WriteByte(dataCoding)         // data_coding
+	buf.WriteByte(0x00)               // sm_default_msg_id
 	// sm_length + short_message
 	if len(shortMessage) > 254 {
 		buf.WriteByte(0x00) // sm_length = 0 when using message_payload TLV
 		// Append message_payload TLV (tag=0x0424)
-		_ = binary.Write(&buf, binary.BigEndian, uint16(0x0424)) // TLV tag
+		_ = binary.Write(&buf, binary.BigEndian, uint16(0x0424))            // TLV tag
 		_ = binary.Write(&buf, binary.BigEndian, uint16(len(shortMessage))) // TLV length
 		buf.Write(shortMessage)
 	} else {

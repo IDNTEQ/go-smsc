@@ -286,7 +286,7 @@ func mandatoryLenQuerySMResp(body []byte) int {
 // mandatoryLenCancelSM calculates the mandatory field length for cancel_sm.
 // Layout: service_type(C) + message_id(C) + source_addr_ton(1) + source_addr_npi(1)
 //
-//	+ source_addr(C) + dest_addr_ton(1) + dest_addr_npi(1) + destination_addr(C)
+//   - source_addr(C) + dest_addr_ton(1) + dest_addr_npi(1) + destination_addr(C)
 func mandatoryLenCancelSM(body []byte) int {
 	offset := 0
 	n := len(body)
@@ -333,8 +333,8 @@ func mandatoryLenCancelSM(body []byte) int {
 // mandatoryLenReplaceSM calculates the mandatory field length for replace_sm.
 // Layout: message_id(C) + source_addr_ton(1) + source_addr_npi(1) + source_addr(C)
 //
-//	+ schedule_delivery_time(C) + validity_period(C)
-//	+ registered_delivery(1) + sm_default_msg_id(1) + sm_length(1) + short_message(sm_length)
+//   - schedule_delivery_time(C) + validity_period(C)
+//   - registered_delivery(1) + sm_default_msg_id(1) + sm_length(1) + short_message(sm_length)
 func mandatoryLenReplaceSM(body []byte) int {
 	offset := 0
 	n := len(body)
@@ -394,8 +394,8 @@ func mandatoryLenReplaceSM(body []byte) int {
 // mandatoryLenDataSM calculates the mandatory field length for data_sm.
 // Layout: service_type(C) + source_addr_ton(1) + source_addr_npi(1) + source_addr(C)
 //
-//	+ dest_addr_ton(1) + dest_addr_npi(1) + destination_addr(C)
-//	+ esm_class(1) + registered_delivery(1) + data_coding(1)
+//   - dest_addr_ton(1) + dest_addr_npi(1) + destination_addr(C)
+//   - esm_class(1) + registered_delivery(1) + data_coding(1)
 func mandatoryLenDataSM(body []byte) int {
 	offset := 0
 	n := len(body)
@@ -477,8 +477,8 @@ func mandatoryLenAlertNotification(body []byte) int {
 // mandatoryLenBroadcastSM calculates the mandatory field length for broadcast_sm.
 // Layout: service_type(C) + source_addr_ton(1) + source_addr_npi(1) + source_addr(C)
 //
-//	+ message_id(C) + priority_flag(1) + schedule_delivery_time(C) + validity_period(C)
-//	+ replace_if_present(1) + data_coding(1) + sm_default_msg_id(1)
+//   - message_id(C) + priority_flag(1) + schedule_delivery_time(C) + validity_period(C)
+//   - replace_if_present(1) + data_coding(1) + sm_default_msg_id(1)
 func mandatoryLenBroadcastSM(body []byte) int {
 	offset := 0
 	n := len(body)

@@ -7,8 +7,8 @@ import (
 	"sync"
 	"time"
 
-	"go.uber.org/zap"
 	"github.com/idnteq/go-smsc/smpp"
+	"go.uber.org/zap"
 )
 
 // SouthboundPoolConfig defines a named southbound SMSC connection pool.
@@ -62,6 +62,9 @@ func (pm *PoolManager) Add(ctx context.Context, cfg *SouthboundPoolConfig) error
 	pm.mu.Lock()
 	defer pm.mu.Unlock()
 
+	if cfg.Name == DevicePoolName {
+		return fmt.Errorf("pool name %q is reserved for the device gateway", cfg.Name)
+	}
 	if _, exists := pm.submitters[cfg.Name]; exists {
 		return fmt.Errorf("pool %q already exists", cfg.Name)
 	}
@@ -145,6 +148,22 @@ func (pm *PoolManager) addSMPP(ctx context.Context, cfg *SouthboundPoolConfig) e
 	return nil
 }
 
+// AddSubmitter registers a Submitter that is not an SMPP pool, such as the
+// device gateway under DevicePoolName.
+func (pm *PoolManager) AddSubmitter(name string, sub Submitter) error {
+	pm.mu.Lock()
+	defer pm.mu.Unlock()
+	if _, exists := pm.submitters[name]; exists {
+		return fmt.Errorf("pool %q already exists", name)
+	}
+	if _, exists := pm.pools[name]; exists {
+		return fmt.Errorf("pool %q already exists", name)
+	}
+	pm.submitters[name] = sub
+	pm.logger.Info("submitter added", zap.String("name", name))
+	return nil
+}
+
 // Get returns the SMPP pool with the given name and true, or nil and false if
 // not found. For backward compatibility only; prefer GetSubmitter for new code.
 func (pm *PoolManager) Get(name string) (*smpp.Pool, bool) {
@@ -167,6 +186,9 @@ func (pm *PoolManager) Remove(name string) error {
 	pm.mu.Lock()
 	defer pm.mu.Unlock()
 
+	if name == DevicePoolName {
+		return fmt.Errorf("pool %q is reserved for the device gateway", name)
+	}
 	sub, ok := pm.submitters[name]
 	if !ok {
 		// Fall back to legacy pools map.
