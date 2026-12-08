@@ -534,7 +534,8 @@ func TestIntegration_MORouteTable(t *testing.T) {
 	destAddr := "12345"
 	esmClass := byte(0x00) // MO, not DLR
 
-	err := router.HandleDeliver(sourceAddr, destAddr, esmClass, moPayload)
+	err := router.HandleDeliver(&smpp.Deliver{SourceAddr: sourceAddr, DestAddr: destAddr, ESMClass: esmClass, Payload: moPayload,
+		Body: BuildDeliverSMBody(sourceAddr, destAddr, esmClass, moPayload)})
 	if err != nil {
 		t.Fatalf("HandleDeliver: %v", err)
 	}

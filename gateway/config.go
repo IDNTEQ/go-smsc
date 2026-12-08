@@ -18,6 +18,11 @@ type Config struct {
 	// BootstrapClients are "system_id:password" northbound accounts created at
 	// startup if missing (GW_BOOTSTRAP_CLIENTS, comma-separated).
 	BootstrapClients []string
+	// BootstrapFile (GW_BOOTSTRAP_FILE) is a JSON file with southbound pools
+	// and MT routes, applied at start: pools that do not exist yet are
+	// created, routes are created or replaced by prefix. When set, the
+	// single-pool GW_SMSC_* bootstrap is not used.
+	BootstrapFile string
 
 	// Southbound (client) — connects to real/mock SMSC
 	SMSCHost       string
@@ -37,13 +42,16 @@ type Config struct {
 	CleanupInterval time.Duration
 
 	// Retry
-	RetryInterval      time.Duration
-	MaxRetryAge        time.Duration
-	ReconnectGraceSec  int // seconds to wait for engine reconnect before fallback
+	RetryInterval     time.Duration
+	MaxRetryAge       time.Duration
+	ReconnectGraceSec int // seconds to wait for engine reconnect before fallback
+	// RejectReceiptWaitMs: after a permanent submit refusal, how long to wait
+	// for the SMSC failure receipt (with its details) before a synthetic one.
+	RejectReceiptWaitMs int
 
 	// Southbound submit retries
-	MaxSubmitRetries      int           // max retries before synthetic failure DLR (0 = no retries)
-	SubmitRetryInterval   time.Duration // how often to drain retry queue
+	MaxSubmitRetries    int           // max retries before synthetic failure DLR (0 = no retries)
+	SubmitRetryInterval time.Duration // how often to drain retry queue
 
 	// Forwarding worker pool
 	ForwardWorkers   int // goroutines for southbound forwarding (default 64)
@@ -98,6 +106,7 @@ func LoadConfig() Config {
 		ServerPassword: getEnv("GW_SERVER_PASSWORD", "password"),
 
 		BootstrapClients: splitList(getEnv("GW_BOOTSTRAP_CLIENTS", "")),
+		BootstrapFile:    getEnv("GW_BOOTSTRAP_FILE", ""),
 
 		SMSCHost:       getEnv("GW_SMSC_HOST", "localhost"),
 		SMSCPort:       getEnvInt("GW_SMSC_PORT", 2775),
@@ -113,9 +122,10 @@ func LoadConfig() Config {
 		MessageTTL:      time.Duration(getEnvInt("GW_MESSAGE_TTL_HOURS", 24)) * time.Hour,
 		CleanupInterval: time.Duration(getEnvInt("GW_CLEANUP_INTERVAL_MIN", 5)) * time.Minute,
 
-		RetryInterval:     time.Duration(getEnvInt("GW_RETRY_INTERVAL_SEC", 5)) * time.Second,
-		MaxRetryAge:       time.Duration(getEnvInt("GW_MAX_RETRY_AGE_MIN", 60)) * time.Minute,
-		ReconnectGraceSec: getEnvInt("GW_RECONNECT_GRACE_SEC", 60),
+		RetryInterval:       time.Duration(getEnvInt("GW_RETRY_INTERVAL_SEC", 5)) * time.Second,
+		MaxRetryAge:         time.Duration(getEnvInt("GW_MAX_RETRY_AGE_MIN", 60)) * time.Minute,
+		ReconnectGraceSec:   getEnvInt("GW_RECONNECT_GRACE_SEC", 60),
+		RejectReceiptWaitMs: getEnvInt("GW_REJECT_RECEIPT_WAIT_MS", 3000),
 
 		MaxSubmitRetries:    getEnvInt("GW_MAX_SUBMIT_RETRIES", 3),
 		SubmitRetryInterval: time.Duration(getEnvInt("GW_SUBMIT_RETRY_INTERVAL_SEC", 10)) * time.Second,

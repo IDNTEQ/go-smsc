@@ -50,6 +50,7 @@ type correlation struct {
 //	a configurable grace period (default 60s) to allow the engine to
 //	reconnect with the same system_id (preserving all affinity mappings).
 //	Only after the grace period expires does it fall back to round-robin.
+//
 // forwardTask represents a submit forwarding job for the worker pool.
 type forwardTask struct {
 	conn       *Connection
@@ -60,6 +61,7 @@ type forwardTask struct {
 }
 
 type Router struct {
+	rejected        *rejectedSubmits // permanent refusals waiting for the SMSC's failure receipt
 	server          *Server
 	southbound      Submitter
 	poolManager     *PoolManager
@@ -67,13 +69,16 @@ type Router struct {
 	moRoutes        *MORouteTable
 	routeConfig     *RouteConfigStore
 	msisdnAffinity  *ShardMap[string]       // MSISDN → northbound connID
-	smscCorrelation *ShardMap[*correlation]  // downstream smscMsgID → correlation
-	gwCorrelation   *ShardMap[*correlation]  // gwMsgID → correlation (for cleanup)
+	smscCorrelation *ShardMap[*correlation] // downstream smscMsgID → correlation
+	gwCorrelation   *ShardMap[*correlation] // gwMsgID → correlation (for cleanup)
 	store           *MessageStore
 	metrics         *Metrics
 	logger          *zap.Logger
 	msgSeq          atomic.Uint64 // for generating unique gateway message IDs
 	reconnectGrace  time.Duration // how long to wait for engine reconnect
+
+	// How long a permanently refused submit waits for the SMSC failure receipt.
+	rejectReceiptWait time.Duration
 
 	// Bounded worker pool for southbound forwarding.
 	forwardCh chan forwardTask
@@ -120,6 +125,8 @@ func NewRouter(store *MessageStore, metrics *Metrics, cfg Config, logger *zap.Lo
 		metrics:               metrics,
 		logger:                logger,
 		reconnectGrace:        time.Duration(cfg.ReconnectGraceSec) * time.Second,
+		rejectReceiptWait:     time.Duration(cfg.RejectReceiptWaitMs) * time.Millisecond,
+		rejected:              newRejectedSubmits(),
 		rateLimitTPS:          cfg.RateLimitTPS,
 		maxSubmitRetries:      cfg.MaxSubmitRetries,
 		forwardCh:             make(chan forwardTask, queueSize),
@@ -538,6 +545,10 @@ func (r *Router) forwardSubmitRaw(c *Connection, gwMsgID, destAddr, sourceAddr s
 			zap.Error(resp.Error),
 		)
 		r.metrics.SubmitTotal.WithLabelValues("forward_rejected").Inc()
+		if se, ok := resp.Error.(*smpp.StatusError); ok && !se.Transient() {
+			r.awaitRejectReceipt(gwMsgID, connID, destAddr, sourceAddr, se.Status)
+			return
+		}
 		r.enqueueSubmitRetryOrFail(gwMsgID, connID, destAddr, sourceAddr, rawBody, 0)
 		return
 	}
@@ -604,13 +615,17 @@ func (r *Router) forwardSubmitRaw(c *Connection, gwMsgID, destAddr, sourceAddr s
 // HandleDeliver is the DeliverHandler for the southbound SMPP pool.
 // Called when the downstream SMSC sends deliver_sm (DLR or MO).
 // Returns nil to ACK the downstream SMSC immediately.
-func (r *Router) HandleDeliver(sourceAddr, destAddr string, esmClass byte, payload []byte) error {
+//
+// The PDU goes north unchanged (protocol_id, data_coding, esm_class and every
+// TLV, e.g. an SMS-DELIVER-REPORT in a vendor TLV of a receipt). The only
+// change is the message id in a receipt, from the SMSC's id to the gateway's.
+func (r *Router) HandleDeliver(d *smpp.Deliver) error {
 	start := time.Now()
 
-	if smpp.IsDLR(esmClass) {
-		r.handleDLR(sourceAddr, destAddr, esmClass, payload, start)
+	if smpp.IsDLR(d.ESMClass) {
+		r.handleDLR(d, start)
 	} else {
-		r.handleMO(sourceAddr, destAddr, esmClass, payload, start)
+		r.handleMO(d, start)
 	}
 
 	// Always return nil to ACK the downstream SMSC immediately.
@@ -621,23 +636,25 @@ func (r *Router) HandleDeliver(sourceAddr, destAddr string, esmClass byte, paylo
 // handleDLR routes a DLR deliver_sm to the engine that submitted the message.
 // It translates the SMSC message ID to the gateway message ID that the
 // engine knows about.
-func (r *Router) handleDLR(sourceAddr, destAddr string, esmClass byte, payload []byte, start time.Time) {
+func (r *Router) handleDLR(d *smpp.Deliver, start time.Time) {
 	r.totalDLRs.Add(1)
+	sourceAddr, destAddr, esmClass := d.SourceAddr, d.DestAddr, d.ESMClass
 
-	// Parse DLR receipt to extract the downstream SMSC's message_id.
-	receipt := smpp.ParseDLRReceipt(string(payload))
-	if receipt == nil {
-		r.logger.Warn("unparseable DLR receipt", zap.String("payload", string(payload)))
+	// The downstream SMSC's message_id: receipted_message_id TLV, else the text.
+	smscID := d.ReceiptMessageID()
+	receipt := smpp.ParseDLRReceipt(string(d.Payload))
+	if smscID == "" || receipt == nil {
+		r.logger.Warn("unparseable DLR receipt", zap.String("payload", string(d.Payload)))
 		r.metrics.DLRTotal.WithLabelValues("unknown", "false").Inc()
 		return
 	}
 
-	// Lookup correlation: smscMsgID → {gwMsgID, connID}.
-	corr, ok := r.smscCorrelation.Get(receipt.MessageID)
+	// Lookup correlation: smscMsgID -> {gwMsgID, connID}.
+	corr, ok := r.smscCorrelation.Get(smscID)
 	if !ok {
 		// Try Pebble store as fallback (crash recovery path).
 		if r.store != nil {
-			if record, _ := r.store.GetSubmit(receipt.MessageID); record != nil {
+			if record, _ := r.store.GetSubmit(smscID); record != nil {
 				corr = &correlation{
 					GwMsgID:     record.GwMsgID,
 					NorthConnID: record.NorthConnID,
@@ -647,19 +664,37 @@ func (r *Router) handleDLR(sourceAddr, destAddr string, esmClass byte, payload [
 			}
 		}
 	}
+	if !ok {
+		// A receipt for a submit the SMSC refused: the engine got no SMSC id,
+		// so the SMSC sends the failure (e.g. with the handset's report) under
+		// a fresh id. Match it to the refused submit by address.
+		if rs := r.takeRejected(sourceAddr, destAddr); rs != nil {
+			r.logger.Info("receipt for a refused submit",
+				zap.String("gw_msg_id", rs.gwMsgID),
+				zap.String("smsc_msg_id", smscID),
+				zap.String("status", receipt.Status),
+			)
+			corr = &correlation{GwMsgID: rs.gwMsgID, NorthConnID: rs.connID, MSISDN: rs.destAddr}
+			ok = true
+		}
+	}
 
 	if !ok {
 		r.logger.Debug("DLR for unknown message_id",
-			zap.String("smsc_msg_id", receipt.MessageID),
+			zap.String("smsc_msg_id", smscID),
 		)
 		r.metrics.DLRTotal.WithLabelValues(receipt.Status, "false").Inc()
 		return
 	}
 
-	// Translate the message ID in the DLR receipt from SMSC ID → gateway ID.
+	// Translate the message ID in the receipt from SMSC ID to gateway ID.
 	// The engine expects the same message ID it received in submit_sm_resp.
-	translatedPayload := translateDLRMessageID(string(payload), receipt.MessageID, corr.GwMsgID)
-	body := BuildDeliverSMBody(sourceAddr, destAddr, esmClass, []byte(translatedPayload))
+	body, err := smpp.RewriteReceiptID(d.Body, smscID, corr.GwMsgID)
+	if err != nil {
+		r.logger.Warn("cannot rewrite DLR receipt id", zap.String("smsc_msg_id", smscID), zap.Error(err))
+		r.metrics.DLRTotal.WithLabelValues(receipt.Status, "false").Inc()
+		return
+	}
 
 	connID := corr.NorthConnID
 
@@ -691,10 +726,10 @@ func (r *Router) handleDLR(sourceAddr, destAddr string, esmClass byte, payload [
 		}
 
 		// Clean up correlation.
-		r.smscCorrelation.Delete(receipt.MessageID)
+		r.smscCorrelation.Delete(smscID)
 		r.gwCorrelation.Delete(corr.GwMsgID)
 		if r.store != nil {
-			_ = r.store.DeleteSubmit(receipt.MessageID)
+			_ = r.store.DeleteSubmit(smscID)
 		}
 		r.metrics.DLRTotal.WithLabelValues(receipt.Status, "true").Inc()
 		r.metrics.DeliverLatency.Observe(time.Since(start).Seconds())
@@ -706,10 +741,10 @@ func (r *Router) handleDLR(sourceAddr, destAddr string, esmClass byte, payload [
 
 	if delivered {
 		// Clean up correlation after DLR delivered.
-		r.smscCorrelation.Delete(receipt.MessageID)
+		r.smscCorrelation.Delete(smscID)
 		r.gwCorrelation.Delete(corr.GwMsgID)
 		if r.store != nil {
-			_ = r.store.DeleteSubmit(receipt.MessageID)
+			_ = r.store.DeleteSubmit(smscID)
 		}
 		r.metrics.DLRTotal.WithLabelValues(receipt.Status, "true").Inc()
 		r.metrics.DeliverLatency.Observe(time.Since(start).Seconds())
@@ -723,9 +758,10 @@ func (r *Router) handleDLR(sourceAddr, destAddr string, esmClass byte, payload [
 }
 
 // handleMO routes an MO deliver_sm to the engine based on MO route table
-// or MSISDN affinity fallback.
-func (r *Router) handleMO(sourceAddr, destAddr string, esmClass byte, payload []byte, start time.Time) {
+// or MSISDN affinity fallback. The PDU body goes north unchanged.
+func (r *Router) handleMO(d *smpp.Deliver, start time.Time) {
 	r.totalMO.Add(1)
+	sourceAddr, destAddr, esmClass, body := d.SourceAddr, d.DestAddr, d.ESMClass, d.Body
 
 	// Check MO route table first.
 	if r.moRoutes != nil {
@@ -733,14 +769,13 @@ func (r *Router) handleMO(sourceAddr, destAddr string, esmClass byte, payload []
 		if target != nil {
 			r.metrics.RouteResolutions.WithLabelValues("mo", "routed").Inc()
 			if target.Type == "http" {
-				r.deliverMOCallback(target.CallbackURL, sourceAddr, destAddr, payload)
+				r.deliverMOCallback(target.CallbackURL, sourceAddr, destAddr, d.Payload)
 				r.metrics.MOTotal.WithLabelValues("http_route").Inc()
 				r.metrics.DeliverLatency.Observe(time.Since(start).Seconds())
 				return
 			}
 			if target.Type == "smpp" && target.ConnID != "" {
 				// Route to specific SMPP connection.
-				body := BuildDeliverSMBody(sourceAddr, destAddr, esmClass, payload)
 				delivered := r.deliverWithGrace(target.ConnID, body, sourceAddr, esmClass, sourceAddr, destAddr, fmt.Sprintf("mo-%d", time.Now().UnixNano()), false)
 				if delivered {
 					r.metrics.MOTotal.WithLabelValues("smpp_route").Inc()
@@ -757,7 +792,7 @@ func (r *Router) handleMO(sourceAddr, destAddr string, esmClass byte, payload []
 	r.metrics.RouteResolutions.WithLabelValues("mo", "fallback").Inc()
 	connID, ok := r.msisdnAffinity.Get(sourceAddr)
 	if !ok {
-		// No affinity — round-robin to any connected engine.
+		// No affinity: round-robin to any connected engine.
 		connID = r.server.RoundRobinConnID()
 		if connID == "" {
 			r.logger.Warn("no engines connected for MO",
@@ -766,7 +801,7 @@ func (r *Router) handleMO(sourceAddr, destAddr string, esmClass byte, payload []
 			if r.store != nil {
 				_ = r.store.EnqueueRetry(fmt.Sprintf("mo-%d", time.Now().UnixNano()), &PendingDeliver{
 					MSISDN:     sourceAddr,
-					PDUBody:    BuildDeliverSMBody(sourceAddr, destAddr, esmClass, payload),
+					PDUBody:    body,
 					ESMClass:   esmClass,
 					SourceAddr: sourceAddr,
 					DestAddr:   destAddr,
@@ -778,7 +813,6 @@ func (r *Router) handleMO(sourceAddr, destAddr string, esmClass byte, payload []
 		}
 	}
 
-	body := BuildDeliverSMBody(sourceAddr, destAddr, esmClass, payload)
 	delivered := r.deliverWithGrace(connID, body, sourceAddr, esmClass, sourceAddr, destAddr, fmt.Sprintf("mo-%d", time.Now().UnixNano()), false)
 
 	if delivered {
@@ -874,16 +908,6 @@ func (r *Router) deliverWithGrace(connID string, body []byte, msisdn string, esm
 		})
 	}
 	return false
-}
-
-// translateDLRMessageID replaces the SMSC message ID in a DLR receipt text
-// with the gateway message ID so the engine sees the ID it received in
-// submit_sm_resp.
-//
-// DLR format: "id:SMSC-123 sub:001 dlvrd:001 ... stat:DELIVRD ..."
-// → becomes: "id:GW-456 sub:001 dlvrd:001 ... stat:DELIVRD ..."
-func translateDLRMessageID(receiptText, smscMsgID, gwMsgID string) string {
-	return strings.Replace(receiptText, "id:"+smscMsgID, "id:"+gwMsgID, 1)
 }
 
 // RunRetryLoop periodically drains buffered DLR/MO and attempts redelivery.
@@ -1068,7 +1092,12 @@ func (r *Router) enqueueSubmitRetryOrFail(gwMsgID, connID, destAddr, sourceAddr 
 // the card transitions out of awaiting_dlr. The DLR receipt uses the gateway
 // message ID that the engine received in submit_sm_resp.
 func (r *Router) sendSyntheticDLR(connID, gwMsgID, destAddr, sourceAddr string) {
-	receipt := fmt.Sprintf("id:%s sub:001 dlvrd:000 submit date:0000000000 done date:0000000000 stat:UNDELIV err:001 text:", gwMsgID)
+	r.sendSyntheticDLRWithErr(connID, gwMsgID, destAddr, sourceAddr, "001")
+}
+
+// sendSyntheticDLRWithErr is sendSyntheticDLR with the receipt's err field.
+func (r *Router) sendSyntheticDLRWithErr(connID, gwMsgID, destAddr, sourceAddr, errCode string) {
+	receipt := fmt.Sprintf("id:%s sub:001 dlvrd:000 submit date:0000000000 done date:0000000000 stat:UNDELIV err:%s text:", gwMsgID, errCode)
 
 	r.metrics.SyntheticDLRTotal.Inc()
 
@@ -1173,8 +1202,14 @@ func (r *Router) drainSubmitRetries() {
 		}
 
 		resp, err := sub.SubmitRaw(p.RawBody)
+		if err == nil && resp.Error != nil {
+			if se, ok := resp.Error.(*smpp.StatusError); ok && !se.Transient() {
+				r.awaitRejectReceipt(p.GwMsgID, p.ConnID, p.MSISDN, p.SourceAddr, se.Status)
+				continue
+			}
+		}
 		if err != nil || resp.Error != nil {
-			// Still failing — retry or give up.
+			// Still failing: retry or give up.
 			r.enqueueSubmitRetryOrFail(p.GwMsgID, p.ConnID, p.MSISDN, p.SourceAddr, p.RawBody, p.RetryCount)
 			continue
 		}
