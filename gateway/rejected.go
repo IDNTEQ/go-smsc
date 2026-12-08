@@ -44,9 +44,9 @@ func (r *Router) awaitRejectReceipt(gwMsgID, connID, destAddr, sourceAddr string
 		return
 	}
 	rs := &rejectedSubmit{gwMsgID: gwMsgID, connID: connID, destAddr: destAddr, sourceAddr: sourceAddr, status: status, at: time.Now()}
+	// The timer is set under the lock, before a receipt can take the entry.
 	r.rejected.mu.Lock()
-	r.rejected.byDest[destAddr] = append(r.rejected.byDest[destAddr], rs)
-	r.rejected.mu.Unlock()
+	defer r.rejected.mu.Unlock()
 	rs.timer = time.AfterFunc(r.rejectReceiptWait, func() {
 		if r.removeRejected(rs) {
 			r.logger.Info("no receipt for a refused submit, sending a synthetic one",
@@ -57,6 +57,7 @@ func (r *Router) awaitRejectReceipt(gwMsgID, connID, destAddr, sourceAddr string
 			r.sendSyntheticDLRWithErr(connID, gwMsgID, destAddr, sourceAddr, errCode)
 		}
 	})
+	r.rejected.byDest[destAddr] = append(r.rejected.byDest[destAddr], rs)
 }
 
 // takeRejected returns and forgets the oldest refused submit to this
