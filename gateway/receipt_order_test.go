@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net"
@@ -295,5 +296,40 @@ func TestRefusalsMatchHeldReceiptsInOrder(t *testing.T) {
 	}
 	if again := r.refusalExpired(a); again != nil {
 		t.Fatalf("refusal A ended twice: %+v", again)
+	}
+}
+
+// TestHeldReceiptsMatchRefusalsInOrder: as above, but the newer held
+// receipt's timer runs first. Each receipt carries its own report.
+func TestHeldReceiptsMatchRefusalsInOrder(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	g := startReceiptGateway(t, ctx, Config{RejectReceiptWaitMs: 60000, EarlyReceiptWaitMs: 60000}, func(r *Router) {
+		r.SetSouthboundSubmitter(&overtakingSubmitter{router: r, status: "DELIVRD"})
+	})
+	r := g.router
+	const dst = "99910000089"
+	r.awaitRejectReceipt("GW-A", "engine", dst, "99900060", 0x45)
+	r.awaitRejectReceipt("GW-B", "engine", dst, "99900060", 0x45)
+	for i, id := range []string{"SMSC-1", "SMSC-2"} {
+		d, err := smpp.ParseDeliver(receipt(dst, "99900060", id, "UNDELIV", []byte{byte(i + 1)}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := r.HandleDeliver(d); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(2 * time.Millisecond) // distinct hold times
+	}
+	r.early.mu.Lock()
+	r2 := r.early.byID["SMSC-2"]
+	r.early.mu.Unlock()
+	r.expireEarlyReceipt("SMSC-2", r2) // R2's timer runs first
+	got := g.collect(2, 5*time.Second)
+	if a := got["GW-A"]; a == nil || !bytes.Equal(a.TLVs[0x1400], []byte{1}) {
+		t.Fatalf("GW-A did not get the older receipt: %+v", a)
+	}
+	if b := got["GW-B"]; b == nil || !bytes.Equal(b.TLVs[0x1400], []byte{2}) {
+		t.Fatalf("GW-B did not get the newer receipt: %+v", b)
 	}
 }
