@@ -71,6 +71,9 @@ func newTestMetrics() *Metrics {
 		SyntheticDLRTotal: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "test_smscgw_synthetic_dlr_total",
 		}),
+		DLRHeldTotal: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "test_smscgw_dlr_held_total",
+		}),
 		SubmitRetryTotal: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "test_smscgw_submit_retry_total",
 		}),
