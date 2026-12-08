@@ -15,7 +15,7 @@ import (
 // APIKey represents a REST API authentication key.
 type APIKey struct {
 	ID        string    `json:"id"`
-	KeyHash   string    `json:"key_hash"`   // sha256 hash of the plain key
+	KeyHash   string    `json:"key_hash"` // sha256 hash of the plain key
 	Label     string    `json:"label"`
 	RateLimit int       `json:"rate_limit"` // TPS, 0=unlimited
 	CreatedAt time.Time `json:"created_at"`

@@ -263,9 +263,9 @@ func TestReadCString(t *testing.T) {
 
 func TestParseSubmitSMResp(t *testing.T) {
 	tests := []struct {
-		name     string
-		body     []byte
-		wantID   string
+		name   string
+		body   []byte
+		wantID string
 	}{
 		{"normal message_id", []byte("MOCK-12345\x00"), "MOCK-12345"},
 		{"gateway-style ID", []byte("GW-42\x00"), "GW-42"},
@@ -294,12 +294,12 @@ func TestParseSubmitSMResp(t *testing.T) {
 
 func TestParseDeliverSM(t *testing.T) {
 	tests := []struct {
-		name           string
-		body           []byte
-		wantSource     string
-		wantDest       string
-		wantESMClass   byte
-		wantMsgLen     int  // -1 = nil message expected
+		name         string
+		body         []byte
+		wantSource   string
+		wantDest     string
+		wantESMClass byte
+		wantMsgLen   int // -1 = nil message expected
 	}{
 		{
 			name:         "standard DLR deliver_sm",
@@ -544,12 +544,12 @@ func extractMessagePayloadTLV(body []byte) []byte {
 	for offset < len(body) && body[offset] != 0x00 {
 		offset++
 	}
-	offset++ // skip null
+	offset++    // skip null
 	offset += 2 // source TON+NPI
 	for offset < len(body) && body[offset] != 0x00 {
 		offset++
 	}
-	offset++ // skip null
+	offset++    // skip null
 	offset += 2 // dest TON+NPI
 	for offset < len(body) && body[offset] != 0x00 {
 		offset++

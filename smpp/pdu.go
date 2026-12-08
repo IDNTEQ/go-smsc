@@ -23,15 +23,15 @@ const (
 
 // SMPP status codes.
 const (
-	StatusOK          uint32 = 0x00000000
-	StatusInvMsgLen   uint32 = 0x00000001
-	StatusInvCmdLen   uint32 = 0x00000002
-	StatusInvCmdID    uint32 = 0x00000003
-	StatusInvBnd      uint32 = 0x00000004
-	StatusSysErr      uint32 = 0x00000008
-	StatusThrottled   uint32 = 0x00000058
-	StatusMsgQFull    uint32 = 0x00000014
-	StatusSubmitFail  uint32 = 0x00000045
+	StatusOK         uint32 = 0x00000000
+	StatusInvMsgLen  uint32 = 0x00000001
+	StatusInvCmdLen  uint32 = 0x00000002
+	StatusInvCmdID   uint32 = 0x00000003
+	StatusInvBnd     uint32 = 0x00000004
+	StatusSysErr     uint32 = 0x00000008
+	StatusThrottled  uint32 = 0x00000058
+	StatusMsgQFull   uint32 = 0x00000014
+	StatusSubmitFail uint32 = 0x00000045
 )
 
 // PDU header length in bytes.
@@ -145,27 +145,27 @@ func EncodeSubmitSM(sourceAddr string, sourceTON, sourceNPI byte,
 
 	var buf bytes.Buffer
 
-	writeCString(&buf, "")    // service_type (default)
-	buf.WriteByte(sourceTON)  // source_addr_ton
-	buf.WriteByte(sourceNPI)  // source_addr_npi
-	writeCString(&buf, sourceAddr) // source_addr
-	buf.WriteByte(destTON)    // dest_addr_ton
-	buf.WriteByte(destNPI)    // dest_addr_npi
-	writeCString(&buf, destAddr) // destination_addr
-	buf.WriteByte(esmClass)   // esm_class
-	buf.WriteByte(protocolID) // protocol_id
-	buf.WriteByte(0x00)       // priority_flag
-	writeCString(&buf, "")    // schedule_delivery_time (immediate)
-	writeCString(&buf, "")    // validity_period (SMSC default)
+	writeCString(&buf, "")            // service_type (default)
+	buf.WriteByte(sourceTON)          // source_addr_ton
+	buf.WriteByte(sourceNPI)          // source_addr_npi
+	writeCString(&buf, sourceAddr)    // source_addr
+	buf.WriteByte(destTON)            // dest_addr_ton
+	buf.WriteByte(destNPI)            // dest_addr_npi
+	writeCString(&buf, destAddr)      // destination_addr
+	buf.WriteByte(esmClass)           // esm_class
+	buf.WriteByte(protocolID)         // protocol_id
+	buf.WriteByte(0x00)               // priority_flag
+	writeCString(&buf, "")            // schedule_delivery_time (immediate)
+	writeCString(&buf, "")            // validity_period (SMSC default)
 	buf.WriteByte(registeredDelivery) // registered_delivery
-	buf.WriteByte(0x00)       // replace_if_present_flag
-	buf.WriteByte(dataCoding) // data_coding
-	buf.WriteByte(0x00)       // sm_default_msg_id
+	buf.WriteByte(0x00)               // replace_if_present_flag
+	buf.WriteByte(dataCoding)         // data_coding
+	buf.WriteByte(0x00)               // sm_default_msg_id
 	// sm_length + short_message
 	if len(shortMessage) > 254 {
 		buf.WriteByte(0x00) // sm_length = 0 when using message_payload TLV
 		// Append message_payload TLV (tag=0x0424)
-		_ = binary.Write(&buf, binary.BigEndian, uint16(0x0424)) // TLV tag
+		_ = binary.Write(&buf, binary.BigEndian, uint16(0x0424))            // TLV tag
 		_ = binary.Write(&buf, binary.BigEndian, uint16(len(shortMessage))) // TLV length
 		buf.Write(shortMessage)
 	} else {

@@ -13,9 +13,9 @@ type SMSSubmitRequest struct {
 	From               string `json:"from"`
 	Body               string `json:"body"`
 	Encoding           string `json:"encoding"`               // gsm7 | ucs2 | auto (default auto)
-	CallbackURL        string `json:"callback_url,omitempty"`  // per-message DLR callback
-	Reference          string `json:"reference,omitempty"`     // client reference
-	RegisteredDelivery *bool  `json:"registered_delivery"`     // default true
+	CallbackURL        string `json:"callback_url,omitempty"` // per-message DLR callback
+	Reference          string `json:"reference,omitempty"`    // client reference
+	RegisteredDelivery *bool  `json:"registered_delivery"`    // default true
 }
 
 // SMSSubmitResponse is returned for each submitted message.
