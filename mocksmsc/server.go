@@ -28,14 +28,15 @@ type Config struct {
 
 // Server is a mock SMSC that accepts SMPP connections and simulates DLR responses.
 type Server struct {
-	config      Config
-	listener    net.Listener
-	clients     map[net.Conn]*sync.Mutex
-	store       *MessageStore
-	mu          sync.Mutex
-	logger      *zap.Logger
-	done        chan struct{}
-	seqNum      uint32
+	config   Config
+	listener net.Listener
+	clients  map[net.Conn]*sync.Mutex
+	store    *MessageStore
+	mu       sync.Mutex
+	logger   *zap.Logger
+	done     chan struct{}
+	wg       sync.WaitGroup // accept loop, connection handlers and DLR/MO senders
+	seqNum   uint32
 }
 
 // NewServer creates a new mock SMSC server with the given configuration.
@@ -50,11 +51,11 @@ func NewServer(config Config, logger *zap.Logger) *Server {
 		config.MODelayMs = 100
 	}
 	return &Server{
-		config:      config,
-		clients:     make(map[net.Conn]*sync.Mutex),
-		store:       NewMessageStore(),
-		logger:      logger,
-		done:        make(chan struct{}),
+		config:  config,
+		clients: make(map[net.Conn]*sync.Mutex),
+		store:   NewMessageStore(),
+		logger:  logger,
+		done:    make(chan struct{}),
 	}
 }
 
@@ -68,6 +69,7 @@ func (s *Server) Start() error {
 	s.listener = listener
 	s.logger.Info("mock SMSC listening", zap.String("addr", listener.Addr().String()))
 
+	s.wg.Add(1)
 	go s.acceptLoop()
 	return nil
 }
@@ -97,11 +99,16 @@ func (s *Server) Stop() {
 	s.clients = make(map[net.Conn]*sync.Mutex)
 	s.mu.Unlock()
 
+	// Wait for every goroutine the server started, so none of them logs or
+	// writes after Stop returns (a test logger must not be used after its test ends).
+	s.wg.Wait()
+
 	s.logger.Info("mock SMSC server stopped")
 }
 
 // acceptLoop accepts new TCP connections and spawns goroutines to handle them.
 func (s *Server) acceptLoop() {
+	defer s.wg.Done()
 	for {
 		conn, err := s.listener.Accept()
 		if err != nil {
@@ -122,6 +129,7 @@ func (s *Server) acceptLoop() {
 			zap.String("remote_addr", conn.RemoteAddr().String()),
 		)
 
+		s.wg.Add(1)
 		go s.handleConnection(conn)
 	}
 }
@@ -130,6 +138,7 @@ func (s *Server) acceptLoop() {
 // It reads bind_transceiver, validates it, and then loops reading PDUs
 // (submit_sm, enquire_link, unbind).
 func (s *Server) handleConnection(conn net.Conn) {
+	defer s.wg.Done()
 	defer func() {
 		s.mu.Lock()
 		delete(s.clients, conn)
@@ -284,7 +293,9 @@ func (s *Server) handleConnection(conn net.Conn) {
 
 			// Schedule DLR delivery after the configured delay.
 			success := rand.Float64() < s.config.DLRSuccessRate
+			s.wg.Add(1)
 			go func(c net.Conn, mid string, src string, dest string, ok bool) {
+				defer s.wg.Done()
 				// Add random jitter (0–100% of base delay) to prevent
 				// thundering herd when many submit_sm arrive in a burst.
 				jitter := time.Duration(rand.Int63n(int64(s.config.DLRDelayMs)+1)) * time.Millisecond
@@ -349,8 +360,8 @@ func (s *Server) handleConnection(conn net.Conn) {
 			msgID, _ := smpp.ReadCString(pdu.Body, 0)
 			var qBody bytes.Buffer
 			qBody.WriteString(msgID)
-			qBody.WriteByte(0x00) // null terminator for message_id
-			qBody.WriteByte(0x00) // final_date (empty C-string)
+			qBody.WriteByte(0x00)                   // null terminator for message_id
+			qBody.WriteByte(0x00)                   // final_date (empty C-string)
 			qBody.WriteByte(smpp.MsgStateDelivered) // message_state
 			qBody.WriteByte(0x00)                   // error_code
 			resp := &smpp.PDU{
@@ -563,4 +574,3 @@ func (s *Server) writePDU(conn net.Conn, pdu *smpp.PDU) error {
 	_, err := conn.Write(data)
 	return err
 }
-
