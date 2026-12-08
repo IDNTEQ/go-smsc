@@ -48,19 +48,21 @@ func (r *Router) awaitRejectReceipt(gwMsgID, connID, destAddr, sourceAddr string
 	r.rejected.mu.Lock()
 	defer r.rejected.mu.Unlock()
 	rs.timer = time.AfterFunc(r.rejectReceiptWait, func() {
-		if r.removeRejected(rs) {
-			// The SMSC's failure receipt came under a fresh id and is held.
-			if id, e := r.takeHeldFailure(destAddr); e != nil {
-				r.routeRefusedReceipt(e, id, rs)
-				return
-			}
-			r.logger.Info("no receipt for a refused submit, sending a synthetic one",
-				zap.String("gw_msg_id", gwMsgID),
-				zap.String("dest", destAddr),
-				zap.String("err", errCode),
-			)
-			r.sendSyntheticDLRWithErr(connID, gwMsgID, destAddr, sourceAddr, errCode)
+		id, held, ok := r.refusalExpired(rs)
+		if !ok {
+			return
 		}
+		// The SMSC's failure receipt came under a fresh id and was held.
+		if held != nil {
+			r.routeRefusedReceipt(held, id, rs)
+			return
+		}
+		r.logger.Info("no receipt for a refused submit, sending a synthetic one",
+			zap.String("gw_msg_id", gwMsgID),
+			zap.String("dest", destAddr),
+			zap.String("err", errCode),
+		)
+		r.sendSyntheticDLRWithErr(connID, gwMsgID, destAddr, sourceAddr, errCode)
 	})
 	r.rejected.byDest[destAddr] = append(r.rejected.byDest[destAddr], rs)
 }
