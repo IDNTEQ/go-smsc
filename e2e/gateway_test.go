@@ -47,9 +47,9 @@ func TestSMPPRoundTrip(t *testing.T) {
 		SubmitTimeout:    5 * time.Second,
 	}
 
-	pool := smpp.NewPool(cfg, poolCfg, func(src, dst string, esm byte, body []byte) error {
-		if smpp.IsDLR(esm) {
-			receipt := smpp.ParseDLRReceipt(string(body))
+	pool := smpp.NewPool(cfg, poolCfg, func(d *smpp.Deliver) error {
+		if smpp.IsDLR(d.ESMClass) {
+			receipt := smpp.ParseDLRReceipt(string(d.Payload))
 			if receipt != nil {
 				dlrCh <- receipt.Status
 			}
@@ -128,8 +128,8 @@ func TestSMPPBatchSubmit(t *testing.T) {
 			DeliverQueueSize: 200,
 			SubmitTimeout:    5 * time.Second,
 		},
-		func(src, dst string, esm byte, body []byte) error {
-			if smpp.IsDLR(esm) {
+		func(d *smpp.Deliver) error {
+			if smpp.IsDLR(d.ESMClass) {
 				dlrCount <- struct{}{}
 			}
 			return nil
@@ -218,9 +218,9 @@ func TestSMPPVersionNegotiation(t *testing.T) {
 		SubmitTimeout:    5 * time.Second,
 	}
 
-	pool := smpp.NewPool(cfg, poolCfg, func(src, dst string, esm byte, body []byte) error {
-		if smpp.IsDLR(esm) {
-			receipt := smpp.ParseDLRReceipt(string(body))
+	pool := smpp.NewPool(cfg, poolCfg, func(d *smpp.Deliver) error {
+		if smpp.IsDLR(d.ESMClass) {
+			receipt := smpp.ParseDLRReceipt(string(d.Payload))
 			if receipt != nil {
 				dlrCh <- receipt.Status
 			}

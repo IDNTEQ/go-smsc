@@ -14,7 +14,7 @@ import (
 
 // newTestHandler returns a no-op DeliverHandler suitable for tests.
 func newTestHandler() smpp.DeliverHandler {
-	return func(sourceAddr, destAddr string, esmClass byte, payload []byte) error {
+	return func(d *smpp.Deliver) error {
 		return nil
 	}
 }

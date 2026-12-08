@@ -56,10 +56,11 @@ type SubmitResponse struct {
 }
 
 // DeliverHandler is called when a deliver_sm PDU is received (DLR or MO).
+// The Deliver carries the parsed routing fields and the complete body.
 // Returning nil causes an ACK (deliver_sm_resp with StatusOK).
 // Returning an error causes a NACK (deliver_sm_resp with StatusSysErr),
 // which prompts the SMSC to retry delivery.
-type DeliverHandler func(sourceAddr string, destAddr string, esmClass byte, payload []byte) error
+type DeliverHandler func(d *Deliver) error
 
 // QuerySMResponse contains the SMSC's response to a query_sm.
 type QuerySMResponse struct {
@@ -71,33 +72,30 @@ type QuerySMResponse struct {
 
 // Client manages an SMPP transceiver connection over raw TCP.
 type Client struct {
-	config             Config
-	handler            DeliverHandler
-	deliverWorkers     int
-	deliverQueueSize   int
-	negotiatedVersion  byte
-	logger             *zap.Logger
-	mu                 sync.Mutex
-	conn               net.Conn
-	bound              bool
-	seqNum             uint32
-	pending            map[uint32]chan *PDU
-	pendingMu          sync.Mutex
-	done               chan struct{}
-	deliverQ           chan deliverMessage
+	config            Config
+	handler           DeliverHandler
+	deliverWorkers    int
+	deliverQueueSize  int
+	negotiatedVersion byte
+	logger            *zap.Logger
+	mu                sync.Mutex
+	conn              net.Conn
+	bound             bool
+	seqNum            uint32
+	pending           map[uint32]chan *PDU
+	pendingMu         sync.Mutex
+	done              chan struct{}
+	deliverQ          chan deliverMessage
 
-	deliverQueueDepth     metric.Int64ObservableGauge
-	deliverBackpressure   metric.Int64Counter
-	deliverQueueDrops     metric.Int64Counter
-	deliverQueueDepthReg  metric.Registration
+	deliverQueueDepth    metric.Int64ObservableGauge
+	deliverBackpressure  metric.Int64Counter
+	deliverQueueDrops    metric.Int64Counter
+	deliverQueueDepthReg metric.Registration
 }
 
 type deliverMessage struct {
-	sourceAddr string
-	destAddr   string
-	esmClass   byte
-	payload    []byte
-	seqNum     uint32 // original PDU sequence for deferred deliver_sm_resp
+	deliver *Deliver
+	seqNum  uint32 // original PDU sequence for deferred deliver_sm_resp
 }
 
 // NewClient creates a new SMPP transceiver client.
@@ -294,7 +292,7 @@ func (c *Client) Submit(req *SubmitRequest) (*SubmitResponse, error) {
 	case resp := <-respCh:
 		if resp.CommandStatus != StatusOK {
 			return &SubmitResponse{
-				Error: fmt.Errorf("submit_sm failed with status 0x%08X", resp.CommandStatus),
+				Error: &StatusError{Command: "submit_sm", Status: resp.CommandStatus},
 			}, nil
 		}
 		msgID := ParseSubmitSMResp(resp.Body)
@@ -340,7 +338,7 @@ func (c *Client) SubmitRaw(body []byte) (*SubmitResponse, error) {
 	case resp := <-respCh:
 		if resp.CommandStatus != StatusOK {
 			return &SubmitResponse{
-				Error: fmt.Errorf("submit_sm failed with status 0x%08X", resp.CommandStatus),
+				Error: &StatusError{Command: "submit_sm", Status: resp.CommandStatus},
 			}, nil
 		}
 		msgID := ParseSubmitSMResp(resp.Body)
@@ -769,15 +767,15 @@ func (c *Client) dispatchPDU(pdu *PDU) {
 	case CmdDeliverSM:
 		// Incoming deliver_sm: queue for handler. The deliver_sm_resp is sent
 		// AFTER the handler completes, so data is durable before we ACK the SMSC.
-		sourceAddr, destAddr, esmClass, shortMessage := ParseDeliverSM(pdu.Body)
-
-		c.enqueueDeliver(deliverMessage{
-			sourceAddr: sourceAddr,
-			destAddr:   destAddr,
-			esmClass:   esmClass,
-			payload:    append([]byte(nil), shortMessage...),
-			seqNum:     pdu.SequenceNumber,
-		})
+		d, err := ParseDeliver(append([]byte(nil), pdu.Body...))
+		if err != nil {
+			c.logger.Warn("malformed deliver_sm, NACKing", zap.Uint32("seq", pdu.SequenceNumber), zap.Error(err))
+			if werr := c.writePDU(EncodeDeliverSMRespWithStatus(pdu.SequenceNumber, StatusSysErr)); werr != nil {
+				c.logger.Error("failed to send deliver_sm_resp", zap.Error(werr))
+			}
+			return
+		}
+		c.enqueueDeliver(deliverMessage{deliver: d, seqNum: pdu.SequenceNumber})
 
 	case CmdEnquireLink:
 		// Respond to enquire_link from SMSC.
@@ -847,7 +845,7 @@ func (c *Client) startDeliverLoop() {
 				case msg := <-q:
 					var handlerErr error
 					if c.handler != nil {
-						handlerErr = c.handler(msg.sourceAddr, msg.destAddr, msg.esmClass, msg.payload)
+						handlerErr = c.handler(msg.deliver)
 					}
 
 					// Send deliver_sm_resp AFTER handler completes.
