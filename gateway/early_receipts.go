@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"sort"
 	"sync"
 	"time"
 
@@ -141,16 +142,32 @@ func (r *Router) expireEarlyReceipt(smscID string, e *earlyReceipt) {
 	r.dropUnknownReceipt(e.d, smscID, e.status, time.Since(e.start))
 }
 
-// refusalExpired ends the wait of a refused submit (its timer fired): it
-// takes the oldest held failure receipt (not DELIVRD; a refused submit was
-// not delivered) for its handset address, if any. ok is false if a held
-// receipt's timer took the refused submit first.
-func (r *Router) refusalExpired(rs *rejectedSubmit) (id string, held *earlyReceipt, ok bool) {
+// refusalMatch is a refused submit whose wait ended, with the held failure
+// receipt it gets (nil: none, a synthetic one is sent).
+type refusalMatch struct {
+	rs   *rejectedSubmit
+	id   string
+	held *earlyReceipt
+}
+
+// refusalExpired ends the wait of a refused submit (its timer fired). Timer
+// callbacks may run out of order, so the refused submits to the same handset
+// up to and including rs end together, oldest first, and take the held
+// failure receipts (not DELIVRD; a refused submit was not delivered) for that
+// address oldest first. Nothing is returned if a held receipt's timer or an
+// earlier refusal's timer took rs already.
+func (r *Router) refusalExpired(rs *rejectedSubmit) []refusalMatch {
 	r.early.mu.Lock()
 	defer r.early.mu.Unlock()
-	if !r.removeRejected(rs) {
-		return "", nil, false
+	due := r.takeRejectedThrough(rs)
+	if len(due) == 0 {
+		return nil
 	}
+	type heldEntry struct {
+		id string
+		e  *earlyReceipt
+	}
+	var held []heldEntry
 	for k, e := range r.early.byID {
 		if e.status == "DELIVRD" || (e.d.SourceAddr != rs.destAddr && e.d.DestAddr != rs.destAddr) {
 			continue
@@ -158,15 +175,19 @@ func (r *Router) refusalExpired(rs *rejectedSubmit) (id string, held *earlyRecei
 		if _, busy := r.early.recording[k]; busy {
 			continue // its own submit is being recorded
 		}
-		if held == nil || e.start.Before(held.start) {
-			id, held = k, e
+		held = append(held, heldEntry{k, e})
+	}
+	sort.Slice(held, func(i, j int) bool { return held[i].e.start.Before(held[j].e.start) })
+	out := make([]refusalMatch, len(due))
+	for i, x := range due {
+		out[i].rs = x
+		if i < len(held) {
+			out[i].id, out[i].held = held[i].id, held[i].e
+			delete(r.early.byID, held[i].id)
+			held[i].e.timer.Stop()
 		}
 	}
-	if held != nil {
-		delete(r.early.byID, id)
-		held.timer.Stop()
-	}
-	return id, held, true
+	return out
 }
 
 // routeRefusedReceipt sends a held failure receipt to the engine under the

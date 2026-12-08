@@ -261,3 +261,39 @@ func TestEarlyFailureNotTakenByRefusedSubmit(t *testing.T) {
 		t.Fatal("no synthetic receipt for the refused submit")
 	}
 }
+
+// TestRefusalsMatchHeldReceiptsInOrder: two refused submits to one handset,
+// two held failure receipts. Whichever refusal's timer runs first, the older
+// refusal gets the older receipt.
+func TestRefusalsMatchHeldReceiptsInOrder(t *testing.T) {
+	r := NewRouter(openTestStore(t), newTestMetrics(),
+		Config{ForwardQueueSize: 10, RejectReceiptWaitMs: 60000, EarlyReceiptWaitMs: 60000}, zaptest.NewLogger(t))
+	const dst = "99910000088"
+	r.awaitRejectReceipt("GW-A", "engine", dst, "99900060", 0x45)
+	r.awaitRejectReceipt("GW-B", "engine", dst, "99900060", 0x45)
+	for _, id := range []string{"SMSC-1", "SMSC-2"} {
+		d, err := smpp.ParseDeliver(receipt(dst, "99900060", id, "UNDELIV", nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := r.HandleDeliver(d); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(2 * time.Millisecond) // distinct hold times
+	}
+	r.rejected.mu.Lock()
+	b := r.rejected.byDest[dst][1]
+	a := r.rejected.byDest[dst][0]
+	r.rejected.mu.Unlock()
+
+	got := r.refusalExpired(b) // B's timer runs first
+	if len(got) != 2 || got[0].rs != a || got[1].rs != b {
+		t.Fatalf("refusals not ended oldest first: %+v", got)
+	}
+	if got[0].id != "SMSC-1" || got[1].id != "SMSC-2" {
+		t.Fatalf("receipts matched %s->%s, %s->%s", got[0].rs.gwMsgID, got[0].id, got[1].rs.gwMsgID, got[1].id)
+	}
+	if again := r.refusalExpired(a); again != nil {
+		t.Fatalf("refusal A ended twice: %+v", again)
+	}
+}
