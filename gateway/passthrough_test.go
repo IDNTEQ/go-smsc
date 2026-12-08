@@ -30,6 +30,9 @@ type fakeSMSC struct {
 	seq      uint32
 	nextID   int
 	received [][]byte // submit_sm bodies
+	// backToBack: write a receipt in the same TCP write as its
+	// submit_sm_resp, as ss7-gateway's GW-22 does (resp, then receipt).
+	backToBack bool
 }
 
 func startFakeSMSC(t *testing.T) *fakeSMSC {
@@ -95,6 +98,10 @@ func (f *fakeSMSC) serve(c net.Conn) {
 				fresh := fmt.Sprintf("SMSC-%d", f.nextID)
 				f.mu.Unlock()
 				f.write(c, smpp.CmdDeliverSM, 0, dseq, receipt(dst, src, fresh, "UNDELIV", f.errRep))
+			} else if f.backToBack {
+				resp := smpp.EncodePDU(&smpp.PDU{CommandID: smpp.CmdSubmitSMResp, SequenceNumber: seq, Body: append([]byte(id), 0)})
+				dlr := smpp.EncodePDU(&smpp.PDU{CommandID: smpp.CmdDeliverSM, SequenceNumber: dseq, Body: receipt(dst, src, id, "DELIVRD", f.report)})
+				_, _ = c.Write(append(resp, dlr...))
 			} else {
 				f.write(c, smpp.CmdSubmitSMResp, 0, seq, append([]byte(id), 0))
 				time.Sleep(50 * time.Millisecond)

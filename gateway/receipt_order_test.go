@@ -1,0 +1,237 @@
+package gateway
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"sync"
+	"testing"
+	"time"
+
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest"
+	"go.uber.org/zap/zaptest/observer"
+
+	"github.com/idnteq/go-smsc/smpp"
+)
+
+// receiptGateway is a router, server and bound engine for receipt tests.
+type receiptGateway struct {
+	router *Router
+	got    chan *smpp.Deliver
+	engine *smpp.Client
+}
+
+// startReceiptGateway starts a gateway; south installs the southbound side.
+func startReceiptGateway(t *testing.T, ctx context.Context, cfg Config, south func(r *Router)) *receiptGateway {
+	t.Helper()
+	logger := zaptest.NewLogger(t, zaptest.Level(zap.InfoLevel))
+	store := openTestStore(t)
+	cfg.ListenAddr = fmt.Sprintf("127.0.0.1:%d", freePort(t))
+	if cfg.ForwardQueueSize == 0 {
+		cfg.ForwardQueueSize = 1000
+	}
+	cfg.ReconnectGraceSec = 5
+	router := NewRouter(store, newTestMetrics(), cfg, logger)
+	south(router)
+	router.StartForwardWorkers(8)
+
+	srv := NewServer(cfg, newTestMetrics(), logger)
+	srv.SetRouter(router)
+	router.SetServer(srv)
+	ccs := NewConnectionConfigStore(store)
+	srv.SetConnConfigStore(ccs)
+	if _, err := BootstrapClients(ccs, []string{"engine:secret"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(srv.Stop)
+
+	g := &receiptGateway{router: router, got: make(chan *smpp.Deliver, 4096)}
+	host, portStr, _ := net.SplitHostPort(cfg.ListenAddr)
+	var port int
+	if _, err := fmt.Sscan(portStr, &port); err != nil {
+		t.Fatal(err)
+	}
+	g.engine = smpp.NewClient(smpp.Config{Host: host, Port: port, SystemID: "engine", Password: "secret",
+		SourceAddr: "99900060", EnquireLinkSec: 30}, func(d *smpp.Deliver) error { g.got <- d; return nil }, logger)
+	if err := g.engine.Connect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = g.engine.Close() })
+	// Before the engine closes: let the last deliver_sm_resp reach the
+	// router, which forgets a correlation once its receipt is acknowledged.
+	t.Cleanup(func() {
+		deadline := time.Now().Add(5 * time.Second)
+		for router.smscCorrelation.Len() > 0 && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+	})
+	return g
+}
+
+func (g *receiptGateway) submit(t *testing.T, dst string) string {
+	t.Helper()
+	resp, err := g.engine.Submit(&smpp.SubmitRequest{MSISDN: dst, DestTON: 1, DestNPI: 1,
+		Payload: []byte("hello"), RegisterDLR: true})
+	if err != nil || resp.Error != nil {
+		t.Fatalf("submit: %v %v", err, resp)
+	}
+	return resp.MessageID
+}
+
+// collect waits for want receipts and returns them by message id.
+func (g *receiptGateway) collect(want int, wait time.Duration) map[string]*smpp.Deliver {
+	byID := map[string]*smpp.Deliver{}
+	deadline := time.After(wait)
+	for len(byID) < want {
+		select {
+		case d := <-g.got:
+			byID[d.ReceiptMessageID()] = d
+		case <-deadline:
+			return byID
+		}
+	}
+	return byID
+}
+
+// overtakingSubmitter hands the router the receipt of a message before
+// SubmitRaw returns its id: the receipt always overtakes the correlation.
+type overtakingSubmitter struct {
+	router *Router
+	mu     sync.Mutex
+	n      int
+	status string
+}
+
+func (s *overtakingSubmitter) SubmitRaw(body []byte) (*smpp.SubmitResponse, error) {
+	src, dst, _, _ := smpp.ParseDeliverSM(body)
+	s.mu.Lock()
+	s.n++
+	id := fmt.Sprintf("SMSC-%d", s.n)
+	s.mu.Unlock()
+	d, err := smpp.ParseDeliver(receipt(dst, src, id, s.status, nil))
+	if err != nil {
+		return nil, err
+	}
+	if err := s.router.HandleDeliver(d); err != nil {
+		return nil, err
+	}
+	return &smpp.SubmitResponse{MessageID: id}, nil
+}
+func (s *overtakingSubmitter) ActiveConnections() int { return 1 }
+func (s *overtakingSubmitter) IsHealthy() bool        { return true }
+func (s *overtakingSubmitter) Close() error           { return nil }
+
+// TestReceiptBeforeCorrelation: a receipt that reaches the router before the
+// router stored its submit's SMSC id still reaches the engine, under the
+// gateway id. Seen in the lab: ss7-gateway writes submit_sm_resp and the
+// receipt back to back; the receipt's deliver worker ran before the forward
+// goroutine stored the id, and the receipt was dropped as unknown.
+func TestReceiptBeforeCorrelation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sub := &overtakingSubmitter{status: "DELIVRD"}
+	g := startReceiptGateway(t, ctx, Config{}, func(r *Router) {
+		sub.router = r
+		r.SetSouthboundSubmitter(sub)
+	})
+	ids := map[string]bool{}
+	for i := 0; i < 5; i++ {
+		ids[g.submit(t, fmt.Sprintf("9991000%04d", i))] = true
+	}
+	got := g.collect(len(ids), 5*time.Second)
+	for id := range ids {
+		d := got[id]
+		if d == nil {
+			t.Fatalf("no receipt for %s (got %d of %d)", id, len(got), len(ids))
+		}
+		if r := smpp.ParseDLRReceipt(string(d.Payload)); r == nil || r.MessageID != id || r.Status != "DELIVRD" {
+			t.Fatalf("receipt text %q", d.Payload)
+		}
+	}
+}
+
+// TestReceiptBackToBack: an SMSC that writes each receipt right behind its
+// submit_sm_resp (one TCP write). Every receipt reaches the engine.
+func TestReceiptBackToBack(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sc := startFakeSMSC(t)
+	sc.backToBack = true
+	g := startReceiptGateway(t, ctx, Config{}, func(r *Router) {
+		pm := NewPoolManager(r.HandleDeliver, zap.NewNop())
+		r.SetPoolManager(pm)
+		if err := pm.Add(ctx, &SouthboundPoolConfig{Name: "sb", Host: "127.0.0.1", Port: sc.port(),
+			SystemID: "gw", Password: "pw", Connections: 1, WindowSize: 50}); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(pm.Close)
+		r.SetMTRoutes([]*MTRoute{{Prefix: "*", Strategy: "failover", Pools: []RoutePool{{Name: "sb"}}}})
+	})
+
+	const n = 400
+	ids := make(chan string, n)
+	var wg sync.WaitGroup
+	for w := 0; w < 8; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for i := w; i < n; i += 8 {
+				ids <- g.submit(t, fmt.Sprintf("9992%07d", i))
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(ids)
+	got := g.collect(n, 20*time.Second)
+	missing := 0
+	for id := range ids {
+		if got[id] == nil {
+			missing++
+		}
+	}
+	if missing > 0 {
+		t.Fatalf("%d of %d receipts lost", missing, n)
+	}
+}
+
+// TestUnknownReceiptDropped: a receipt whose id never gets correlated is
+// held for the wait, then dropped with a warning.
+func TestUnknownReceiptDropped(t *testing.T) {
+	core, logs := observer.New(zapcore.InfoLevel)
+	r := NewRouter(openTestStore(t), newTestMetrics(), Config{ForwardQueueSize: 10, EarlyReceiptWaitMs: 50}, zap.New(core))
+	d, err := smpp.ParseDeliver(receipt("99910000001", "99900060", "SMSC-X", "DELIVRD", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.HandleDeliver(d); err != nil {
+		t.Fatal(err)
+	}
+	held := func() int {
+		r.early.mu.Lock()
+		defer r.early.mu.Unlock()
+		return len(r.early.byID)
+	}
+	if held() != 1 {
+		t.Fatal("receipt not held")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for logs.FilterMessage("receipt for an unknown message id, dropped").Len() != 1 {
+		if time.Now().After(deadline) {
+			t.Fatal("unknown receipt not dropped after the wait")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if held() != 0 {
+		t.Fatal("receipt still held after the wait")
+	}
+	// Correlating the id later finds nothing to release.
+	r.correlate("SMSC-X", &correlation{GwMsgID: "GW-X", NorthConnID: "engine"})
+	if logs.FilterMessage("held receipt released").Len() != 0 {
+		t.Fatal("expired receipt released")
+	}
+}
