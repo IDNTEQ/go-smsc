@@ -25,6 +25,10 @@ import (
 // wait ends first). Matching only then keeps an early failure receipt of an
 // accepted submit from being taken for a refused submit to the same address.
 
+// maxSubmitInProgress bounds how long a held receipt waits on for a submit
+// in progress (SubmitRaw waits 30 s for the SMSC's response at most).
+const maxSubmitInProgress = 35 * time.Second
+
 // maxEarlyReceipts bounds the receipts held at once; beyond it a receipt with
 // an unknown id is dropped at once.
 const maxEarlyReceipts = 10000
@@ -54,26 +58,31 @@ func newEarlyReceipts() *earlyReceipts {
 		inflight: make(map[string]int)}
 }
 
-// submitSouth sends a submit south. While it runs, the handset address counts
-// as in flight; once the SMSC accepted it, its SMSC id counts as recording
-// until correlate. Either way a receipt that overtakes the response is not
-// taken for a refused submit to the same handset.
-func (r *Router) submitSouth(sub Submitter, dest string, body []byte) (*smpp.SubmitResponse, error) {
+// submitSouth sends a submit south. Until the caller calls release (after it
+// recorded the outcome: forwarded, or the refusal registered), the handset
+// address counts as in flight; once the SMSC accepted the submit, its SMSC id
+// counts as recording until correlate. Either way a receipt that overtakes
+// the response is not taken for a refused submit to the same handset.
+func (r *Router) submitSouth(sub Submitter, dest string, body []byte) (*smpp.SubmitResponse, func(), error) {
 	r.early.mu.Lock()
 	r.early.inflight[dest]++
 	r.early.mu.Unlock()
+	release := func() {
+		r.early.mu.Lock()
+		if n := r.early.inflight[dest]; n <= 1 {
+			delete(r.early.inflight, dest)
+		} else {
+			r.early.inflight[dest] = n - 1
+		}
+		r.early.mu.Unlock()
+	}
 	resp, err := sub.SubmitRaw(body)
-	r.early.mu.Lock()
-	if n := r.early.inflight[dest]; n <= 1 {
-		delete(r.early.inflight, dest)
-	} else {
-		r.early.inflight[dest] = n - 1
-	}
 	if err == nil && resp.Error == nil {
+		r.early.mu.Lock()
 		r.early.recording[resp.MessageID] = struct{}{}
+		r.early.mu.Unlock()
 	}
-	r.early.mu.Unlock()
-	return resp, err
+	return resp, release, err
 }
 
 // unknownReceipt is called for a receipt whose SMSC id has no in-memory
@@ -183,6 +192,9 @@ func (r *Router) expireEarlyReceipt(smscID string, e *earlyReceipt) {
 // the router is handling: its SMSC id is being recorded, or a submit to its
 // handset is on its way south. Such a receipt waits on. Needs early.mu.
 func (r *Router) mayBeOwnLocked(smscID string, e *earlyReceipt) bool {
+	if time.Since(e.start) > r.earlyReceiptWait+maxSubmitInProgress {
+		return false // no submit takes that long: other traffic, not its own
+	}
 	if _, busy := r.early.recording[smscID]; busy {
 		return true
 	}
@@ -206,8 +218,8 @@ type refusalMatch struct {
 // callbacks may run out of order, so the refused submits to the same handset
 // up to and including rs end together, oldest first, and take the held
 // failure receipts (not DELIVRD; a refused submit was not delivered) for that
-// address oldest first; none while a submit to that address is on its way
-// south. Nothing is returned if a held receipt's timer or an earlier
+// address oldest first, except receipts that may still belong to a submit
+// in progress. Nothing is returned if a held receipt's timer or an earlier
 // refusal's timer took rs already.
 func (r *Router) refusalExpired(rs *rejectedSubmit) []refusalMatch {
 	r.early.mu.Lock()
@@ -218,14 +230,11 @@ func (r *Router) refusalExpired(rs *rejectedSubmit) []refusalMatch {
 	}
 	var held []heldReceipt
 	for k, e := range r.early.byID {
-		if r.early.inflight[rs.destAddr] > 0 {
-			break // a held receipt may belong to a submit on its way south
-		}
 		if e.status == "DELIVRD" || (e.d.SourceAddr != rs.destAddr && e.d.DestAddr != rs.destAddr) {
 			continue
 		}
-		if _, busy := r.early.recording[k]; busy {
-			continue // its own submit is being recorded
+		if r.mayBeOwnLocked(k, e) {
+			continue
 		}
 		held = append(held, heldReceipt{k, e})
 	}

@@ -533,7 +533,8 @@ func (r *Router) forwardSubmitRaw(c *Connection, gwMsgID, destAddr, sourceAddr s
 		return
 	}
 
-	resp, err := r.submitSouth(sub, destAddr, rawBody)
+	resp, release, err := r.submitSouth(sub, destAddr, rawBody)
+	defer release()
 	if err != nil {
 		r.logger.Warn("southbound submit failed",
 			zap.String("conn_id", connID),
@@ -1179,48 +1180,54 @@ func (r *Router) drainSubmitRetries() {
 	}
 
 	for _, p := range pending {
-		r.metrics.SubmitRetryTotal.Inc()
-
-		// Try route table first, fall back to single pool.
-		var sub Submitter
-		if r.poolManager != nil && r.mtRoutes != nil {
-			rs, _, resolveErr := r.mtRoutes.Resolve(p.MSISDN, r.poolManager)
-			if resolveErr == nil && rs != nil {
-				sub = rs
-			}
-		}
-		if sub == nil && r.southbound != nil {
-			sub = r.southbound
-		}
-		if sub == nil {
-			r.enqueueSubmitRetryOrFail(p.GwMsgID, p.ConnID, p.MSISDN, p.SourceAddr, p.RawBody, p.RetryCount)
-			continue
-		}
-
-		resp, err := r.submitSouth(sub, p.MSISDN, p.RawBody)
-		if err == nil && resp.Error != nil {
-			if se, ok := resp.Error.(*smpp.StatusError); ok && !se.Transient() {
-				r.awaitRejectReceipt(p.GwMsgID, p.ConnID, p.MSISDN, p.SourceAddr, se.Status)
-				continue
-			}
-		}
-		if err != nil || resp.Error != nil {
-			// Still failing: retry or give up.
-			r.enqueueSubmitRetryOrFail(p.GwMsgID, p.ConnID, p.MSISDN, p.SourceAddr, p.RawBody, p.RetryCount)
-			continue
-		}
-
-		r.forwarded(&correlation{
-			GwMsgID:     p.GwMsgID,
-			NorthConnID: p.ConnID,
-			MSISDN:      p.MSISDN,
-			SubmittedAt: time.Now(),
-		}, resp.MessageID, p.SourceAddr, p.RawBody)
-
-		r.logger.Debug("submit retry succeeded",
-			zap.String("gw_msg_id", p.GwMsgID),
-			zap.String("smsc_msg_id", resp.MessageID),
-			zap.Int("retry", p.RetryCount),
-		)
+		r.retrySubmit(p)
 	}
+}
+
+// retrySubmit sends one queued submit south again.
+func (r *Router) retrySubmit(p *PendingSubmit) {
+	r.metrics.SubmitRetryTotal.Inc()
+
+	// Try route table first, fall back to single pool.
+	var sub Submitter
+	if r.poolManager != nil && r.mtRoutes != nil {
+		rs, _, resolveErr := r.mtRoutes.Resolve(p.MSISDN, r.poolManager)
+		if resolveErr == nil && rs != nil {
+			sub = rs
+		}
+	}
+	if sub == nil && r.southbound != nil {
+		sub = r.southbound
+	}
+	if sub == nil {
+		r.enqueueSubmitRetryOrFail(p.GwMsgID, p.ConnID, p.MSISDN, p.SourceAddr, p.RawBody, p.RetryCount)
+		return
+	}
+
+	resp, release, err := r.submitSouth(sub, p.MSISDN, p.RawBody)
+	defer release()
+	if err == nil && resp.Error != nil {
+		if se, ok := resp.Error.(*smpp.StatusError); ok && !se.Transient() {
+			r.awaitRejectReceipt(p.GwMsgID, p.ConnID, p.MSISDN, p.SourceAddr, se.Status)
+			return
+		}
+	}
+	if err != nil || resp.Error != nil {
+		// Still failing: retry or give up.
+		r.enqueueSubmitRetryOrFail(p.GwMsgID, p.ConnID, p.MSISDN, p.SourceAddr, p.RawBody, p.RetryCount)
+		return
+	}
+
+	r.forwarded(&correlation{
+		GwMsgID:     p.GwMsgID,
+		NorthConnID: p.ConnID,
+		MSISDN:      p.MSISDN,
+		SubmittedAt: time.Now(),
+	}, resp.MessageID, p.SourceAddr, p.RawBody)
+
+	r.logger.Debug("submit retry succeeded",
+		zap.String("gw_msg_id", p.GwMsgID),
+		zap.String("smsc_msg_id", resp.MessageID),
+		zap.Int("retry", p.RetryCount),
+	)
 }

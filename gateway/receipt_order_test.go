@@ -75,6 +75,10 @@ func startReceiptGateway(t *testing.T, ctx context.Context, cfg Config, south fu
 			}
 			srv.connMu.RUnlock()
 			if !pending {
+				// The forward worker finishes the route (callback lookup)
+				// after the acknowledgement; give it a moment before the
+				// store closes.
+				time.Sleep(100 * time.Millisecond)
 				return
 			}
 			time.Sleep(10 * time.Millisecond)
@@ -423,6 +427,7 @@ func TestExpiryDoesNotTakeInflightReceipt(t *testing.T) {
 		r.SetSouthboundSubmitter(sub)
 	})
 	g.router.awaitRejectReceipt("GW-R", "engine", dst, "99900060", 0x45)
+	t.Cleanup(func() { g.router.takeRejected(dst, "") }) // stops its timer
 	id := g.submit(t, dst)
 	got := g.collect(1, 5*time.Second)
 	if got[id] == nil {
