@@ -116,12 +116,10 @@ func NewMessageStore(dataDir string, logger *zap.Logger) (*MessageStore, error) 
 	return s, nil
 }
 
-// StoreSubmit persists a submit record asynchronously via the batch writer.
-// The write is buffered in a channel and flushed in batches by the background
-// goroutine, removing Pebble WAL writes from the submit hot path.
-//
-// If the store is shutting down (closed flag set), the write falls back to a
-// synchronous Pebble Set to avoid sending on the closed writeCh.
+// StoreSubmit persists a submit record. A record keyed by the gateway id
+// (written on the submit hot path) goes through the batch writer: buffered in
+// a channel and flushed in batches by the background goroutine. A record
+// keyed by the SMSC id is written synchronously (see below).
 func (s *MessageStore) StoreSubmit(record *SubmitRecord) error {
 	data, err := json.Marshal(record)
 	if err != nil {
@@ -136,9 +134,11 @@ func (s *MessageStore) StoreSubmit(record *SubmitRecord) error {
 		key = []byte("gw:" + record.GwMsgID)
 	}
 
-	// If the store is shutting down, write synchronously to avoid sending
-	// on the (possibly closed) writeCh.
-	if s.closed.Load() {
+	// A record keyed by the SMSC id is written at once: the router publishes
+	// the correlation after it, and the receipt's DeleteSubmit (synchronous)
+	// must not be overtaken by a queued write. If the store is shutting down,
+	// write synchronously to avoid sending on the (possibly closed) writeCh.
+	if record.SmscMsgID != "" || s.closed.Load() {
 		if err := s.db.Set(key, data, pebble.NoSync); err != nil {
 			return err
 		}
@@ -641,6 +641,21 @@ type MessageStatus struct {
 // SetMessageStatus persists a message lifecycle status record.
 func (s *MessageStore) SetMessageStatus(st *MessageStatus) error {
 	return s.SetJSON("status:"+st.GwMsgID, st)
+}
+
+// UpdateMessageStatus changes the lifecycle fields of a status record and
+// keeps the rest (from, reference). A missing record is created.
+func (s *MessageStore) UpdateMessageStatus(gwMsgID string, update func(*MessageStatus)) error {
+	st, err := s.GetMessageStatus(gwMsgID)
+	if err != nil {
+		return err
+	}
+	if st == nil {
+		st = &MessageStatus{GwMsgID: gwMsgID}
+	}
+	update(st)
+	st.UpdatedAt = time.Now()
+	return s.SetMessageStatus(st)
 }
 
 // GetMessageStatus retrieves a message lifecycle status record.
