@@ -60,13 +60,6 @@ type forwardTask struct {
 	rawBody    []byte
 }
 
-// submitCorrelator is implemented by submitters whose receipts may follow
-// SubmitRaw at once (the device gateway): the router calls Correlated after it
-// stored the SMSC id -> gateway id mapping, so a receipt never overtakes it.
-type submitCorrelator interface {
-	Correlated(smscMsgID string)
-}
-
 type Router struct {
 	rejected        *rejectedSubmits // permanent refusals waiting for the SMSC's failure receipt
 	server          *Server
@@ -86,6 +79,10 @@ type Router struct {
 
 	// How long a permanently refused submit waits for the SMSC failure receipt.
 	rejectReceiptWait time.Duration
+
+	// Receipts that came before their submit's SMSC id was stored.
+	early            *earlyReceipts
+	earlyReceiptWait time.Duration
 
 	// Bounded worker pool for southbound forwarding.
 	forwardCh chan forwardTask
@@ -134,6 +131,8 @@ func NewRouter(store *MessageStore, metrics *Metrics, cfg Config, logger *zap.Lo
 		reconnectGrace:        time.Duration(cfg.ReconnectGraceSec) * time.Second,
 		rejectReceiptWait:     time.Duration(cfg.RejectReceiptWaitMs) * time.Millisecond,
 		rejected:              newRejectedSubmits(),
+		early:                 newEarlyReceipts(),
+		earlyReceiptWait:      time.Duration(cfg.EarlyReceiptWaitMs) * time.Millisecond,
 		rateLimitTPS:          cfg.RateLimitTPS,
 		maxSubmitRetries:      cfg.MaxSubmitRetries,
 		forwardCh:             make(chan forwardTask, queueSize),
@@ -145,6 +144,9 @@ func NewRouter(store *MessageStore, metrics *Metrics, cfg Config, logger *zap.Lo
 	}
 	if r.submitRetryDrainLimit <= 0 {
 		r.submitRetryDrainLimit = 100
+	}
+	if r.earlyReceiptWait <= 0 {
+		r.earlyReceiptWait = 5 * time.Second
 	}
 
 	// Load blacklist file if configured.
@@ -560,7 +562,6 @@ func (r *Router) forwardSubmitRaw(c *Connection, gwMsgID, destAddr, sourceAddr s
 		return
 	}
 
-	// Store smscMsgID → correlation for DLR routing.
 	corr, ok := r.gwCorrelation.Get(gwMsgID)
 	if !ok {
 		corr = &correlation{
@@ -570,56 +571,56 @@ func (r *Router) forwardSubmitRaw(c *Connection, gwMsgID, destAddr, sourceAddr s
 			SubmittedAt: time.Now(),
 		}
 	}
-	r.smscCorrelation.Set(resp.MessageID, corr)
-	if sc, ok := sub.(submitCorrelator); ok {
-		defer sc.Correlated(resp.MessageID)
-	}
+	r.forwarded(corr, resp.MessageID, sourceAddr, rawBody)
+}
 
-	// Store the definitive Pebble record keyed by msg:{smscMsgID} with both
-	// the gateway and downstream SMSC message IDs. Then clean up the initial
-	// gw:{gwMsgID} key that was written before we knew the SMSC ID.
+// forwarded records a submit the SMSC accepted: the Pebble record keyed by
+// the SMSC id (replacing the gw:{gwMsgID} key written before the id was
+// known), the REST status and the message log. Only then is the SMSC id ->
+// gateway id correlation published, so a receipt that follows at once finds
+// everything in place; a receipt that came even earlier is routed now.
+func (r *Router) forwarded(corr *correlation, smscMsgID, sourceAddr string, rawBody []byte) {
 	if r.store != nil {
 		_ = r.store.StoreSubmit(&SubmitRecord{
-			GwMsgID:     gwMsgID,
-			SmscMsgID:   resp.MessageID,
-			NorthConnID: connID,
-			OrigSeqNum:  0,
-			MSISDN:      destAddr,
+			GwMsgID:     corr.GwMsgID,
+			SmscMsgID:   smscMsgID,
+			NorthConnID: corr.NorthConnID,
+			MSISDN:      corr.MSISDN,
 			SourceAddr:  sourceAddr,
 			Payload:     rawBody,
 			SubmittedAt: corr.SubmittedAt,
 		})
-		_ = r.store.DeleteSubmitByGwID(gwMsgID)
+		_ = r.store.DeleteSubmitByGwID(corr.GwMsgID)
 
 		// Update durable status for REST query.
-		if connID == "rest-api" {
+		if corr.NorthConnID == "rest-api" {
 			_ = r.store.SetMessageStatus(&MessageStatus{
-				GwMsgID:   gwMsgID,
-				To:        destAddr,
+				GwMsgID:   corr.GwMsgID,
+				To:        corr.MSISDN,
 				From:      sourceAddr,
 				Status:    "forwarded",
-				SmscMsgID: resp.MessageID,
+				SmscMsgID: smscMsgID,
 				UpdatedAt: time.Now(),
 			})
 		}
-	}
 
-	// Update message log to forwarded.
-	if r.store != nil {
-		_ = r.store.UpdateMessageLog(gwMsgID, func(e *MessageLogEntry) {
+		_ = r.store.UpdateMessageLog(corr.GwMsgID, func(e *MessageLogEntry) {
 			e.Status = "forwarded"
-			e.SmscMsgID = resp.MessageID
+			e.SmscMsgID = smscMsgID
 		})
 	}
 
 	r.metrics.SubmitTotal.WithLabelValues("forwarded").Inc()
 	r.totalForwarded.Add(1)
 
-	r.logger.Debug("submit forwarded",
-		zap.String("gw_msg_id", gwMsgID),
-		zap.String("smsc_msg_id", resp.MessageID),
-		zap.String("dest", destAddr),
+	r.logger.Info("submit forwarded",
+		zap.String("conn_id", corr.NorthConnID),
+		zap.String("gw_msg_id", corr.GwMsgID),
+		zap.String("smsc_msg_id", smscMsgID),
+		zap.String("dest", corr.MSISDN),
 	)
+
+	r.correlate(smscMsgID, corr)
 }
 
 // HandleDeliver is the DeliverHandler for the southbound SMPP pool.
@@ -648,7 +649,6 @@ func (r *Router) HandleDeliver(d *smpp.Deliver) error {
 // engine knows about.
 func (r *Router) handleDLR(d *smpp.Deliver, start time.Time) {
 	r.totalDLRs.Add(1)
-	sourceAddr, destAddr, esmClass := d.SourceAddr, d.DestAddr, d.ESMClass
 
 	// The downstream SMSC's message_id: receipted_message_id TLV, else the text.
 	smscID := d.ReceiptMessageID()
@@ -659,50 +659,59 @@ func (r *Router) handleDLR(d *smpp.Deliver, start time.Time) {
 		return
 	}
 
+	corr := r.receiptCorrelation(d, smscID, receipt.Status, start)
+	if corr == nil {
+		return // held until its submit is correlated, or dropped
+	}
+	r.routeReceipt(d, start, smscID, receipt.Status, corr)
+}
+
+// receiptCorrelation finds the submit a receipt belongs to. A receipt with
+// an id the router does not know yet is held (see earlyReceipts); nil is
+// returned then.
+func (r *Router) receiptCorrelation(d *smpp.Deliver, smscID, status string, start time.Time) *correlation {
 	// Lookup correlation: smscMsgID -> {gwMsgID, connID}.
-	corr, ok := r.smscCorrelation.Get(smscID)
-	if !ok {
-		// Try Pebble store as fallback (crash recovery path).
-		if r.store != nil {
-			if record, _ := r.store.GetSubmit(smscID); record != nil {
-				corr = &correlation{
-					GwMsgID:     record.GwMsgID,
-					NorthConnID: record.NorthConnID,
-					MSISDN:      record.MSISDN,
-				}
-				ok = true
+	if corr, ok := r.smscCorrelation.Get(smscID); ok {
+		return corr
+	}
+	// Pebble store as fallback (crash recovery path).
+	if r.store != nil {
+		if record, _ := r.store.GetSubmit(smscID); record != nil {
+			return &correlation{
+				GwMsgID:     record.GwMsgID,
+				NorthConnID: record.NorthConnID,
+				MSISDN:      record.MSISDN,
 			}
 		}
 	}
-	if !ok {
-		// A receipt for a submit the SMSC refused: the engine got no SMSC id,
-		// so the SMSC sends the failure (e.g. with the handset's report) under
-		// a fresh id. Match it to the refused submit by address.
-		if rs := r.takeRejected(sourceAddr, destAddr); rs != nil {
+	// A receipt for a submit the SMSC refused: the engine got no SMSC id,
+	// so the SMSC sends the failure (e.g. with the handset's report) under
+	// a fresh id. Match it to the refused submit by address. A refused
+	// submit was not delivered, so a DELIVRD receipt is never its own.
+	if status != "DELIVRD" {
+		if rs := r.takeRejected(d.SourceAddr, d.DestAddr); rs != nil {
 			r.logger.Info("receipt for a refused submit",
 				zap.String("gw_msg_id", rs.gwMsgID),
 				zap.String("smsc_msg_id", smscID),
-				zap.String("status", receipt.Status),
+				zap.String("status", status),
 			)
-			corr = &correlation{GwMsgID: rs.gwMsgID, NorthConnID: rs.connID, MSISDN: rs.destAddr}
-			ok = true
+			return &correlation{GwMsgID: rs.gwMsgID, NorthConnID: rs.connID, MSISDN: rs.destAddr}
 		}
 	}
+	return r.holdReceipt(d, smscID, status, start)
+}
 
-	if !ok {
-		r.logger.Debug("DLR for unknown message_id",
-			zap.String("smsc_msg_id", smscID),
-		)
-		r.metrics.DLRTotal.WithLabelValues(receipt.Status, "false").Inc()
-		return
-	}
+// routeReceipt sends a receipt to the engine that submitted its message,
+// with the SMSC id replaced by the gateway id.
+func (r *Router) routeReceipt(d *smpp.Deliver, start time.Time, smscID, status string, corr *correlation) {
+	sourceAddr, destAddr, esmClass := d.SourceAddr, d.DestAddr, d.ESMClass
 
 	// Translate the message ID in the receipt from SMSC ID to gateway ID.
 	// The engine expects the same message ID it received in submit_sm_resp.
 	body, err := smpp.RewriteReceiptID(d.Body, smscID, corr.GwMsgID)
 	if err != nil {
 		r.logger.Warn("cannot rewrite DLR receipt id", zap.String("smsc_msg_id", smscID), zap.Error(err))
-		r.metrics.DLRTotal.WithLabelValues(receipt.Status, "false").Inc()
+		r.metrics.DLRTotal.WithLabelValues(status, "false").Inc()
 		return
 	}
 
@@ -712,8 +721,8 @@ func (r *Router) handleDLR(d *smpp.Deliver, start time.Time) {
 	if r.store != nil {
 		_ = r.store.UpdateMessageLog(corr.GwMsgID, func(e *MessageLogEntry) {
 			e.Status = "delivered"
-			e.DLRStatus = receipt.Status
-			if receipt.Status != "DELIVRD" {
+			e.DLRStatus = status
+			if status != "DELIVRD" {
 				e.Status = "failed"
 			}
 		})
@@ -722,7 +731,7 @@ func (r *Router) handleDLR(d *smpp.Deliver, start time.Time) {
 	// REST-originated submissions: there is no SMPP connection to deliver to.
 	// The DLR callback IS the terminal delivery path.
 	if connID == "rest-api" {
-		r.deliverDLRCallback(corr.GwMsgID, receipt.Status, destAddr, sourceAddr)
+		r.deliverDLRCallback(corr.GwMsgID, status, destAddr, sourceAddr)
 
 		// Update durable status for REST query.
 		if r.store != nil {
@@ -730,7 +739,7 @@ func (r *Router) handleDLR(d *smpp.Deliver, start time.Time) {
 				GwMsgID:   corr.GwMsgID,
 				To:        corr.MSISDN,
 				Status:    "delivered",
-				DLRStatus: receipt.Status,
+				DLRStatus: status,
 				UpdatedAt: time.Now(),
 			})
 		}
@@ -741,8 +750,9 @@ func (r *Router) handleDLR(d *smpp.Deliver, start time.Time) {
 		if r.store != nil {
 			_ = r.store.DeleteSubmit(smscID)
 		}
-		r.metrics.DLRTotal.WithLabelValues(receipt.Status, "true").Inc()
+		r.metrics.DLRTotal.WithLabelValues(status, "true").Inc()
 		r.metrics.DeliverLatency.Observe(time.Since(start).Seconds())
+		r.logReceipt(smscID, status, corr, "callback")
 		return
 	}
 
@@ -756,15 +766,27 @@ func (r *Router) handleDLR(d *smpp.Deliver, start time.Time) {
 		if r.store != nil {
 			_ = r.store.DeleteSubmit(smscID)
 		}
-		r.metrics.DLRTotal.WithLabelValues(receipt.Status, "true").Inc()
+		r.metrics.DLRTotal.WithLabelValues(status, "true").Inc()
 		r.metrics.DeliverLatency.Observe(time.Since(start).Seconds())
+		r.logReceipt(smscID, status, corr, "delivered")
 
 		// Also deliver DLR via REST callback if registered (SMPP submit
 		// with callback_url set via a future hybrid path).
-		r.deliverDLRCallback(corr.GwMsgID, receipt.Status, destAddr, sourceAddr)
+		r.deliverDLRCallback(corr.GwMsgID, status, destAddr, sourceAddr)
 	} else {
-		r.metrics.DLRTotal.WithLabelValues(receipt.Status, "buffered").Inc()
+		r.metrics.DLRTotal.WithLabelValues(status, "buffered").Inc()
+		r.logReceipt(smscID, status, corr, "buffered")
 	}
+}
+
+func (r *Router) logReceipt(smscID, status string, corr *correlation, outcome string) {
+	r.logger.Info("receipt routed",
+		zap.String("conn_id", corr.NorthConnID),
+		zap.String("gw_msg_id", corr.GwMsgID),
+		zap.String("smsc_msg_id", smscID),
+		zap.String("status", status),
+		zap.String("outcome", outcome),
+	)
 }
 
 // handleMO routes an MO deliver_sm to the engine based on MO route table
@@ -1224,54 +1246,12 @@ func (r *Router) drainSubmitRetries() {
 			continue
 		}
 
-		// Success — store the correlation for DLR routing.
-		corr := &correlation{
+		r.forwarded(&correlation{
 			GwMsgID:     p.GwMsgID,
 			NorthConnID: p.ConnID,
 			MSISDN:      p.MSISDN,
 			SubmittedAt: time.Now(),
-		}
-		r.smscCorrelation.Set(resp.MessageID, corr)
-
-		// Persist to Pebble for crash recovery (mirrors forwardSubmitRaw).
-		if r.store != nil {
-			_ = r.store.StoreSubmit(&SubmitRecord{
-				GwMsgID:     p.GwMsgID,
-				SmscMsgID:   resp.MessageID,
-				NorthConnID: p.ConnID,
-				MSISDN:      p.MSISDN,
-				SourceAddr:  p.SourceAddr,
-				Payload:     p.RawBody,
-				SubmittedAt: corr.SubmittedAt,
-			})
-			_ = r.store.DeleteSubmitByGwID(p.GwMsgID)
-
-			// Update durable status for REST query.
-			if p.ConnID == "rest-api" {
-				_ = r.store.SetMessageStatus(&MessageStatus{
-					GwMsgID:   p.GwMsgID,
-					To:        p.MSISDN,
-					From:      p.SourceAddr,
-					Status:    "forwarded",
-					SmscMsgID: resp.MessageID,
-					UpdatedAt: time.Now(),
-				})
-			}
-		}
-
-		// Update message log to forwarded.
-		if r.store != nil {
-			_ = r.store.UpdateMessageLog(p.GwMsgID, func(e *MessageLogEntry) {
-				e.Status = "forwarded"
-				e.SmscMsgID = resp.MessageID
-			})
-		}
-
-		r.metrics.SubmitTotal.WithLabelValues("forwarded").Inc()
-		r.totalForwarded.Add(1)
-		if sc, ok := sub.(submitCorrelator); ok {
-			sc.Correlated(resp.MessageID)
-		}
+		}, resp.MessageID, p.SourceAddr, p.RawBody)
 
 		r.logger.Debug("submit retry succeeded",
 			zap.String("gw_msg_id", p.GwMsgID),

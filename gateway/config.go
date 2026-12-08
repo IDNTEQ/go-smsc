@@ -48,6 +48,9 @@ type Config struct {
 	// RejectReceiptWaitMs: after a permanent submit refusal, how long to wait
 	// for the SMSC failure receipt (with its details) before a synthetic one.
 	RejectReceiptWaitMs int
+	// EarlyReceiptWaitMs: how long a receipt whose SMSC message id is not
+	// stored yet (it overtook its submit_sm_resp) waits for it.
+	EarlyReceiptWaitMs int
 
 	// Southbound submit retries
 	MaxSubmitRetries    int           // max retries before synthetic failure DLR (0 = no retries)
@@ -130,6 +133,7 @@ func LoadConfig() Config {
 		MaxRetryAge:         time.Duration(getEnvInt("GW_MAX_RETRY_AGE_MIN", 60)) * time.Minute,
 		ReconnectGraceSec:   getEnvInt("GW_RECONNECT_GRACE_SEC", 60),
 		RejectReceiptWaitMs: getEnvInt("GW_REJECT_RECEIPT_WAIT_MS", 3000),
+		EarlyReceiptWaitMs:  getEnvInt("GW_EARLY_RECEIPT_WAIT_MS", 5000),
 
 		MaxSubmitRetries:    getEnvInt("GW_MAX_SUBMIT_RETRIES", 3),
 		SubmitRetryInterval: time.Duration(getEnvInt("GW_SUBMIT_RETRY_INTERVAL_SEC", 10)) * time.Second,

@@ -68,7 +68,6 @@ type DeviceConfig struct {
 	AuthFailures      int           // failed authentications per minute and address
 	DialTimeout       time.Duration
 	ExpiryCheck       time.Duration // how often live tokens are checked for expiry
-	ReceiptWait       time.Duration // max wait for the router to store a correlation
 }
 
 // withDefaults fills unset values with the protocol defaults.
@@ -100,7 +99,6 @@ func (c DeviceConfig) withDefaults() DeviceConfig {
 	setI(&c.AuthFailures, 10)
 	setD(&c.DialTimeout, 10*time.Second)
 	setD(&c.ExpiryCheck, 30*time.Second)
-	setD(&c.ReceiptWait, 5*time.Second)
 	if c.BIPChannels > 7 {
 		c.BIPChannels = 7
 	}
@@ -122,7 +120,6 @@ type DeviceGateway struct {
 
 	mu       sync.Mutex
 	sessions map[string]*deviceSession // by device id
-	pending  map[string]*mtEntry       // by SMSC message id, until settled
 	conns    map[*deviceConn]struct{}  // every upgraded connection, before and after hello
 	connWG   sync.WaitGroup
 
@@ -153,7 +150,6 @@ func NewDeviceGateway(cfg DeviceConfig, store *DeviceStore, handler smpp.Deliver
 		metrics:  metrics,
 		logger:   logger,
 		sessions: map[string]*deviceSession{},
-		pending:  map[string]*mtEntry{},
 		conns:    map[*deviceConn]struct{}{},
 		auth:     newAuthLimiter(cfg.AuthFailures, authGlobalFactor*cfg.AuthFailures, time.Minute),
 	}
@@ -553,7 +549,3 @@ func (s deviceSubmitter) IsHealthy() bool { return true }
 
 // Close is a no-op; the gateway is stopped with DeviceGateway.Stop.
 func (s deviceSubmitter) Close() error { return nil }
-
-// Correlated is called by the router once it stored the SMSC id -> gateway
-// id mapping; a receipt for the MT waits for it.
-func (s deviceSubmitter) Correlated(smscMsgID string) { s.g.correlated(smscMsgID) }

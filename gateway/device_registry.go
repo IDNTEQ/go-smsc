@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/coder/websocket"
@@ -29,9 +28,6 @@ type mtEntry struct {
 	tpdu      []byte
 	submitted time.Time
 	timer     *time.Timer // result timeout while sent on a live connection
-
-	corrOnce sync.Once
-	corr     chan struct{} // closed once the router stored the correlation
 }
 
 // deviceSession is the gateway's state for one device: its live connection
@@ -101,7 +97,7 @@ func (g *DeviceGateway) submit(body []byte) *smpp.SubmitResponse {
 		}
 		return refuse(smpp.StatusSubmitFail)
 	}
-	e := &mtEntry{smscID: g.newMsgID(), sm: sm, tpdu: tpdu, submitted: now, corr: make(chan struct{})}
+	e := &mtEntry{smscID: g.newMsgID(), sm: sm, tpdu: tpdu, submitted: now}
 
 	g.mu.Lock()
 	s := g.sessionLocked(dev)
@@ -111,7 +107,6 @@ func (g *DeviceGateway) submit(body []byte) *smpp.SubmitResponse {
 		return refuse(smpp.StatusMsgQFull)
 	}
 	s.queue = append(s.queue, e)
-	g.pending[e.smscID] = e
 	g.pumpLocked(s)
 	g.mu.Unlock()
 	g.logger.Debug("device MT queued", zap.String("device", dev.String()), zap.String("smsc_msg_id", e.smscID))
@@ -182,7 +177,6 @@ func (g *DeviceGateway) settleLocked(s *deviceSession, e *mtEntry, o receiptOutc
 	}
 	g.countMT(outcome)
 	if !wantsReceipt(e.sm.RegisteredDelivery, o.Delivered) || g.stopped {
-		delete(g.pending, e.smscID)
 		return
 	}
 	g.receipts.Add(1)
@@ -192,18 +186,9 @@ func (g *DeviceGateway) settleLocked(s *deviceSession, e *mtEntry, o receiptOutc
 	}()
 }
 
-// emitReceipt sends an MT's receipt to the router, after the router stored
-// the SMSC id -> gateway id correlation (or ReceiptWait at most).
+// emitReceipt sends an MT's receipt to the router. It may get there before
+// the router stored the MT's SMSC id; the router holds it until then.
 func (g *DeviceGateway) emitReceipt(e *mtEntry, msisdn string, o receiptOutcome, done time.Time) {
-	select {
-	case <-e.corr:
-	case <-g.ctx.Done():
-	case <-time.After(g.cfg.ReceiptWait):
-		g.logger.Warn("device receipt: no correlation from the router, sending anyway", zap.String("smsc_msg_id", e.smscID))
-	}
-	g.mu.Lock()
-	delete(g.pending, e.smscID)
-	g.mu.Unlock()
 	body := buildDeviceReceipt(e.smscID, msisdn, e.sm, e.submitted, done, o)
 	d, err := smpp.ParseDeliver(body)
 	if err != nil {
@@ -214,16 +199,6 @@ func (g *DeviceGateway) emitReceipt(e *mtEntry, msisdn string, o receiptOutcome,
 		if err := g.handler(d); err != nil {
 			g.logger.Warn("device receipt not taken", zap.String("smsc_msg_id", e.smscID), zap.Error(err))
 		}
-	}
-}
-
-// correlated releases the receipt of an MT once the router knows its id.
-func (g *DeviceGateway) correlated(smscID string) {
-	g.mu.Lock()
-	e := g.pending[smscID]
-	g.mu.Unlock()
-	if e != nil {
-		e.corrOnce.Do(func() { close(e.corr) })
 	}
 }
 

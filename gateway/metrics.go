@@ -17,6 +17,7 @@ type Metrics struct {
 	ThrottledTotal        prometheus.Counter
 	BlacklistedTotal      prometheus.Counter
 	SyntheticDLRTotal     prometheus.Counter
+	DLRHeldTotal          prometheus.Counter
 	SubmitRetryTotal      prometheus.Counter
 
 	// REST API callbacks
@@ -96,6 +97,10 @@ func NewMetrics() *Metrics {
 			Name: "smscgw_synthetic_dlr_total",
 			Help: "Total synthetic failure DLRs generated after exhausting retries",
 		}),
+		DLRHeldTotal: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "smscgw_dlr_held_total",
+			Help: "DLRs that arrived before their submit's SMSC message id was stored, held until it was",
+		}),
 		SubmitRetryTotal: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "smscgw_submit_retry_total",
 			Help: "Total southbound submit retries attempted",
@@ -152,6 +157,7 @@ func NewMetrics() *Metrics {
 		m.ThrottledTotal,
 		m.BlacklistedTotal,
 		m.SyntheticDLRTotal,
+		m.DLRHeldTotal,
 		m.SubmitRetryTotal,
 		m.CallbackTotal,
 		m.RouteResolutions,
