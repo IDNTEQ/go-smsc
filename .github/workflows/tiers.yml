@@ -1,0 +1,280 @@
+# Alpha, beta and release tiers (test-tiers plan, 2026-12-08):
+#
+#   tag vX.Y.Z-alpha.N  alpha    fast tier + lab smoke
+#   tag vX.Y.Z-beta.N   beta     alpha + fuzzing 5 min per target + lab suites
+#   tag vX.Y.Z          release  beta + fuzzing 1 h per target + full lab run
+#   nightly on main     beta     (never blocks merging; opens an issue on failure)
+#
+# GitHub runs the parts that need no lab. The lab parts run on the lab box
+# from a poller (telco-lab docs/ci-lab-runs.md), which posts the commit status
+# lab/<tier>. For a tag, the gate job passes only when the GitHub jobs and
+# that status are green. Publishing (GitHub release with binaries, signed
+# multi-arch image on GHCR) runs only after the gate; alpha and beta tags are
+# published as prereleases and do not move the image tag "latest".
+name: Tiers
+
+on:
+  push:
+    tags: ['v*']
+  schedule:
+    - cron: '17 2 * * *'
+  workflow_dispatch:
+    inputs:
+      tier:
+        description: Tier to run on the selected branch (GitHub side only, no lab gate)
+        type: choice
+        options: [alpha, beta, release]
+        default: beta
+
+permissions:
+  contents: read
+
+jobs:
+  tier:
+    name: Select tier
+    runs-on: ubuntu-latest
+    outputs:
+      tier: ${{ steps.t.outputs.tier }}
+      gated: ${{ steps.t.outputs.gated }}
+      fuzztime: ${{ steps.t.outputs.fuzztime }}
+      labwait: ${{ steps.t.outputs.labwait }}
+    steps:
+      - id: t
+        env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          INPUT_TIER: ${{ inputs.tier }}
+        run: |
+          gated=false
+          case "$EVENT" in
+            schedule) tier=beta ;;
+            workflow_dispatch) tier=$INPUT_TIER ;;
+            push)
+              tag=${REF#refs/tags/}
+              gated=true
+              if [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+-alpha\.[0-9]+$ ]]; then tier=alpha
+              elif [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+-beta\.[0-9]+$ ]]; then tier=beta
+              elif [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then tier=release
+              else
+                echo "::error::tag $tag is not vX.Y.Z, vX.Y.Z-alpha.N or vX.Y.Z-beta.N"
+                exit 1
+              fi ;;
+            *) echo "::error::unexpected event $EVENT"; exit 1 ;;
+          esac
+          case $tier in
+            alpha)   fuzztime=0;  labwait=90 ;;
+            beta)    fuzztime=5m; labwait=180 ;;
+            release) fuzztime=1h; labwait=350 ;;
+          esac
+          echo "tier $tier (gated by lab/$tier: $gated)"
+          { echo "tier=$tier"; echo "gated=$gated"; echo "fuzztime=$fuzztime"; echo "labwait=$labwait"; } >> "$GITHUB_OUTPUT"
+
+  fast:
+    name: Fast tier
+    needs: tier
+    uses: ./.github/workflows/ci.yml
+    secrets: inherit
+
+  fuzz-targets:
+    name: Fuzz targets
+    needs: tier
+    if: needs.tier.outputs.tier != 'alpha'
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.m.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: m
+        run: |
+          m=$(.github/scripts/fuzz-targets.sh)
+          echo "$m"
+          echo "matrix=$m" >> "$GITHUB_OUTPUT"
+
+  fuzz:
+    name: Fuzz ${{ matrix.target.name }}
+    needs: [tier, fuzz-targets]
+    if: needs.fuzz-targets.outputs.matrix != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.fuzz-targets.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+      - name: go test -fuzz (${{ needs.tier.outputs.fuzztime }})
+        env:
+          PKG: ${{ matrix.target.pkg }}
+          NAME: ${{ matrix.target.name }}
+          FUZZTIME: ${{ needs.tier.outputs.fuzztime }}
+        run: go test -run '^$' -fuzz "^${NAME}\$" -fuzztime "$FUZZTIME" "$PKG"
+      - name: Keep the failing input
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-${{ matrix.target.name }}
+          path: ${{ matrix.target.pkg }}/testdata/fuzz
+
+  docker-multiarch:
+    name: Docker build (amd64 + arm64)
+    needs: tier
+    if: needs.tier.outputs.tier != 'alpha'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: cmd/smsc-gateway/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: false
+
+  lab:
+    name: Lab (lab/${{ needs.tier.outputs.tier }})
+    needs: tier
+    if: needs.tier.outputs.gated == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    permissions:
+      statuses: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Wait for the lab poller's status
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/wait-lab-status.sh "lab/${{ needs.tier.outputs.tier }}" "${{ needs.tier.outputs.labwait }}"
+
+  gate:
+    name: Tier passed
+    needs: [tier, fast, fuzz-targets, fuzz, docker-multiarch, lab]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: All tier jobs green
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          # Skipped is fine only where the tier does not use the job (fuzzing
+          # in alpha, the lab wait outside tag runs); then nothing upstream failed.
+          bad=$(echo "$NEEDS" | jq -r '[to_entries[] | select(.value.result != "success" and .value.result != "skipped") | .key] | join(" ")')
+          if [[ -n $bad ]]; then
+            echo "::error::failed: $bad"
+            exit 1
+          fi
+
+  release:
+    name: Release
+    needs: [tier, gate]
+    if: always() && needs.gate.result == 'success' && needs.tier.outputs.gated == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+      - name: Build binaries
+        run: |
+          mkdir -p dist
+          # Linux
+          GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -ldflags="-s -w" -o dist/smsc-gateway-linux-amd64 ./cmd/smsc-gateway
+          GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -ldflags="-s -w" -o dist/smsc-gateway-linux-arm64 ./cmd/smsc-gateway
+          # macOS
+          GOOS=darwin GOARCH=amd64 CGO_ENABLED=0 go build -ldflags="-s -w" -o dist/smsc-gateway-darwin-amd64 ./cmd/smsc-gateway
+          GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build -ldflags="-s -w" -o dist/smsc-gateway-darwin-arm64 ./cmd/smsc-gateway
+          # Windows
+          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -ldflags="-s -w" -o dist/smsc-gateway-windows-amd64.exe ./cmd/smsc-gateway
+      - name: Generate checksums
+        run: |
+          cd dist
+          sha256sum * > checksums.txt
+          cat checksums.txt
+      - name: Create Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          prerelease: ${{ needs.tier.outputs.tier != 'release' }}
+          files: dist/*
+
+  docker:
+    name: Docker
+    needs: [tier, gate]
+    if: always() && needs.gate.result == 'success' && needs.tier.outputs.gated == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write  # cosign keyless signing
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Image tags
+        id: tags
+        env:
+          IMAGE: ghcr.io/${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          TIER: ${{ needs.tier.outputs.tier }}
+        run: |
+          tags="$IMAGE:$TAG"
+          if [[ $TIER == release ]]; then tags="$tags,$IMAGE:latest"; fi
+          echo "tags=$tags" >> "$GITHUB_OUTPUT"
+      - name: Build and push (multi-arch)
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: cmd/smsc-gateway/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.tags.outputs.tags }}
+      - uses: sigstore/cosign-installer@v3
+      - name: Sign Docker image
+        run: cosign sign --yes ghcr.io/${{ github.repository }}@${{ steps.build.outputs.digest }}
+
+  report:
+    name: Open an issue on failure
+    needs: [tier, gate, release, docker]
+    if: >-
+      always() && github.event_name != 'workflow_dispatch' &&
+      (needs.gate.result == 'failure' || needs.release.result == 'failure' || needs.docker.result == 'failure')
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TIER: ${{ needs.tier.outputs.tier }}
+          EVENT: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [[ $EVENT == schedule ]]; then
+            title="Nightly beta tier failing on main"
+          else
+            title="Tier $TIER failed for $REF_NAME"
+          fi
+          body="$RUN_URL (commit $GITHUB_SHA)"
+          n=$(gh issue list --state open --search "\"$title\" in:title" --json number,title --jq ".[] | select(.title == \"$title\") | .number" | head -1)
+          if [[ -n $n ]]; then
+            gh issue comment "$n" --body "Failed again: $body"
+          else
+            gh issue create --title "$title" --body "The $TIER tier failed: $body"
+          fi
