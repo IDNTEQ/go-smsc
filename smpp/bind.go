@@ -6,7 +6,7 @@ import "bytes"
 type BindMode uint8
 
 const (
-	BindTransceiver  BindMode = iota // default
+	BindTransceiver BindMode = iota // default
 	BindTransmitter
 	BindReceiver
 )

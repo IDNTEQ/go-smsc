@@ -154,7 +154,7 @@ func TestParseQueryBroadcastSMResp(t *testing.T) {
 	// Build a query_broadcast_sm_resp body.
 	var body []byte
 	body = append(body, []byte("BCAST-42\x00")...) // message_id
-	body = append(body, MsgStateDelivered)          // message_state
+	body = append(body, MsgStateDelivered)         // message_state
 
 	msgID, msgState := ParseQueryBroadcastSMResp(body)
 	if msgID != "BCAST-42" {
