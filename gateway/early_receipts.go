@@ -113,7 +113,10 @@ func (r *Router) correlate(smscID string, corr *correlation) {
 
 // expireEarlyReceipt ends the wait of a held receipt: it goes to a refused
 // submit to its address, if one waits, or is dropped. A receipt whose submit
-// is being recorded right now waits on; correlate releases it.
+// is being recorded right now waits on; correlate releases it. Timer
+// callbacks may run out of order, so a failure receipt ends together with the
+// older held failure receipts for the same addresses, oldest first, and they
+// take the refused submits oldest first.
 //
 // Lock order: early.mu, then rejected.mu (here and in the refusal's timer),
 // so a held receipt and a refused submit are matched by one of the two
@@ -129,17 +132,41 @@ func (r *Router) expireEarlyReceipt(smscID string, e *earlyReceipt) {
 		r.early.mu.Unlock()
 		return
 	}
-	delete(r.early.byID, smscID)
-	var rs *rejectedSubmit
+	due := []heldReceipt{{smscID, e}}
 	if e.status != "DELIVRD" {
-		rs = r.takeRejected(e.d.SourceAddr, e.d.DestAddr)
+		for k, h := range r.early.byID {
+			if h == e || h.status == "DELIVRD" || h.start.After(e.start) ||
+				h.d.SourceAddr != e.d.SourceAddr || h.d.DestAddr != e.d.DestAddr {
+				continue
+			}
+			if _, busy := r.early.recording[k]; busy {
+				continue
+			}
+			due = append(due, heldReceipt{k, h})
+		}
+		sort.Slice(due, func(i, j int) bool { return due[i].e.start.Before(due[j].e.start) })
+	}
+	refused := make([]*rejectedSubmit, len(due))
+	for i, h := range due {
+		delete(r.early.byID, h.id)
+		h.e.timer.Stop()
+		if h.e.status != "DELIVRD" {
+			refused[i] = r.takeRejected(h.e.d.SourceAddr, h.e.d.DestAddr)
+		}
 	}
 	r.early.mu.Unlock()
-	if rs != nil {
-		r.routeRefusedReceipt(e, smscID, rs)
-		return
+	for i, h := range due {
+		if refused[i] != nil {
+			r.routeRefusedReceipt(h.e, h.id, refused[i])
+		} else {
+			r.dropUnknownReceipt(h.e.d, h.id, h.e.status, time.Since(h.e.start))
+		}
 	}
-	r.dropUnknownReceipt(e.d, smscID, e.status, time.Since(e.start))
+}
+
+type heldReceipt struct {
+	id string
+	e  *earlyReceipt
 }
 
 // refusalMatch is a refused submit whose wait ended, with the held failure
@@ -163,11 +190,7 @@ func (r *Router) refusalExpired(rs *rejectedSubmit) []refusalMatch {
 	if len(due) == 0 {
 		return nil
 	}
-	type heldEntry struct {
-		id string
-		e  *earlyReceipt
-	}
-	var held []heldEntry
+	var held []heldReceipt
 	for k, e := range r.early.byID {
 		if e.status == "DELIVRD" || (e.d.SourceAddr != rs.destAddr && e.d.DestAddr != rs.destAddr) {
 			continue
@@ -175,7 +198,7 @@ func (r *Router) refusalExpired(rs *rejectedSubmit) []refusalMatch {
 		if _, busy := r.early.recording[k]; busy {
 			continue // its own submit is being recorded
 		}
-		held = append(held, heldEntry{k, e})
+		held = append(held, heldReceipt{k, e})
 	}
 	sort.Slice(held, func(i, j int) bool { return held[i].e.start.Before(held[j].e.start) })
 	out := make([]refusalMatch, len(due))
