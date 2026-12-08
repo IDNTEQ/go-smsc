@@ -304,3 +304,32 @@ func TestConnectionConfig_CreateDuplicate(t *testing.T) {
 		t.Fatal("expected error for duplicate system_id")
 	}
 }
+
+func TestBootstrapClients(t *testing.T) {
+	store := openTestStore(t)
+	cs := NewConnectionConfigStore(store)
+
+	created, err := BootstrapClients(cs, []string{"ota:pw1", " lab:pw2 ", ""})
+	if err != nil {
+		t.Fatalf("BootstrapClients: %v", err)
+	}
+	if len(created) != 2 {
+		t.Fatalf("created %v, want 2 accounts", created)
+	}
+	if cfg, err := cs.Authenticate("ota", "pw1"); err != nil || cfg == nil {
+		t.Fatalf("Authenticate ota: %v %v", cfg, err)
+	}
+
+	// Existing accounts are not touched (password stays pw1).
+	created, err = BootstrapClients(cs, []string{"ota:changed"})
+	if err != nil || len(created) != 0 {
+		t.Fatalf("second bootstrap: %v %v", created, err)
+	}
+	if cfg, _ := cs.Authenticate("ota", "pw1"); cfg == nil {
+		t.Fatal("existing account was modified")
+	}
+
+	if _, err := BootstrapClients(cs, []string{"nopassword"}); err == nil {
+		t.Fatal("expected error for entry without password")
+	}
+}
