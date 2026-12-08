@@ -59,7 +59,7 @@ func (f *fakeSMSC) write(c net.Conn, cmd, status, seq uint32, body []byte) {
 }
 
 func (f *fakeSMSC) serve(c net.Conn) {
-	defer c.Close()
+	defer func() { _ = c.Close() }()
 	hdr := make([]byte, 16)
 	for {
 		if _, err := io.ReadFull(c, hdr); err != nil {
@@ -128,7 +128,7 @@ func freePort(t *testing.T) int {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ln.Close()
+	defer func() { _ = ln.Close() }()
 	return ln.Addr().(*net.TCPAddr).Port
 }
 
@@ -181,13 +181,15 @@ func TestOTAReceiptPassthrough(t *testing.T) {
 	got := make(chan *smpp.Deliver, 4)
 	host, portStr, _ := net.SplitHostPort(cfg.ListenAddr)
 	var port int
-	fmt.Sscan(portStr, &port)
+	if _, err := fmt.Sscan(portStr, &port); err != nil {
+		t.Fatalf("parse port %q: %v", portStr, err)
+	}
 	engine := smpp.NewClient(smpp.Config{Host: host, Port: port, SystemID: "engine", Password: "secret",
 		SourceAddr: "99900050", EnquireLinkSec: 30}, func(d *smpp.Deliver) error { got <- d; return nil }, logger)
 	if err := engine.Connect(ctx); err != nil {
 		t.Fatal(err)
 	}
-	defer engine.Close()
+	defer func() { _ = engine.Close() }()
 
 	packet, _ := hex.DecodeString("027000002815060303b00011")
 	submit := func(dst string) string {
