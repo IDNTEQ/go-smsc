@@ -54,6 +54,23 @@ func (t *MTRouteTable) Resolve(msisdn string, pm *PoolManager) (Submitter, strin
 	return nil, "", fmt.Errorf("no route for MSISDN %q", msisdn)
 }
 
+// PoolsFor returns the pool names of the route for a destination, healthy or not.
+func (t *MTRouteTable) PoolsFor(msisdn string) []string {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	for _, route := range t.routes {
+		if route.Prefix != "*" && !strings.HasPrefix(msisdn, route.Prefix) {
+			continue
+		}
+		var names []string
+		for _, p := range route.Pools {
+			names = append(names, p.Name)
+		}
+		return names
+	}
+	return nil
+}
+
 // applyStrategy selects a healthy submitter from the route according to its strategy.
 func (t *MTRouteTable) applyStrategy(route *MTRoute, pm *PoolManager) (Submitter, string, error) {
 	switch route.Strategy {

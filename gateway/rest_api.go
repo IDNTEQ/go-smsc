@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"net/http"
 	"time"
+
+	"github.com/idnteq/go-smsc/smpp"
 )
 
 // SMSSubmitRequest is the JSON body for POST /api/v1/sms.
@@ -16,6 +18,7 @@ type SMSSubmitRequest struct {
 	CallbackURL        string `json:"callback_url,omitempty"` // per-message DLR callback
 	Reference          string `json:"reference,omitempty"`    // client reference
 	RegisteredDelivery *bool  `json:"registered_delivery"`    // default true
+	RequestAlert       *bool  `json:"request_alert"`          // ask for an alert when an absent handset is back (default: the pool's setting)
 }
 
 // SMSSubmitResponse is returned for each submitted message.
@@ -31,6 +34,19 @@ type SMSBatchRequest struct {
 	Messages        []SMSSubmitRequest `json:"messages"`
 	CallbackURL     string             `json:"callback_url,omitempty"`
 	ReferencePrefix string             `json:"reference_prefix,omitempty"`
+}
+
+// submitBody builds the submit_sm body.
+func (m *SMSSubmitRequest) submitBody() []byte {
+	b := BuildSubmitSMBody(m.From, m.To, []byte(m.Body))
+	if m.RequestAlert != nil {
+		var v byte
+		if *m.RequestAlert {
+			v = 1
+		}
+		b = smpp.AppendTLV(b, smpp.TagSetDPF, []byte{v})
+	}
+	return b
 }
 
 // HandleHTTPSubmit handles POST /api/v1/sms
@@ -49,7 +65,7 @@ func (r *Router) HandleHTTPSubmit(w http.ResponseWriter, req *http.Request) {
 	gwMsgID := r.nextMsgID()
 
 	// Build submit_sm PDU body
-	rawBody := BuildSubmitSMBody(body.From, body.To, []byte(body.Body))
+	rawBody := body.submitBody()
 
 	// Store correlation
 	corr := &correlation{
@@ -138,7 +154,7 @@ func (r *Router) HandleHTTPBatchSubmit(w http.ResponseWriter, req *http.Request)
 		}
 
 		gwMsgID := r.nextMsgID()
-		rawBody := BuildSubmitSMBody(msg.From, msg.To, []byte(msg.Body))
+		rawBody := msg.submitBody()
 
 		corr := &correlation{
 			GwMsgID: gwMsgID, NorthConnID: "rest-api",
@@ -211,6 +227,9 @@ func (r *Router) HandleHTTPQuery(w http.ResponseWriter, req *http.Request) {
 			}
 			if st.DLRStatus != "" {
 				resp["dlr_status"] = st.DLRStatus
+			}
+			if st.Reason != "" {
+				resp["reason"] = st.Reason
 			}
 			if st.SmscMsgID != "" {
 				resp["smsc_msg_id"] = st.SmscMsgID

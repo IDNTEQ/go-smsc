@@ -1,9 +1,12 @@
 package smpp
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
+	"strconv"
 	"strings"
+	"time"
 )
 
 // Deliver is a deliver_sm PDU received from an SMSC: the fields a handler
@@ -193,10 +196,22 @@ func (d *Deliver) ReceiptMessageID() string {
 type StatusError struct {
 	Command string
 	Status  uint32
+	// TLVs are the optional parameters of the response (SMPP 5.0).
+	TLVs TLVSet
+	// ConnectionLost: the connection broke before the response came. Status is
+	// StatusSysErr then.
+	ConnectionLost bool
 }
 
 func (e *StatusError) Error() string {
-	return fmt.Sprintf("%s failed with status 0x%08X", e.Command, e.Status)
+	if e.ConnectionLost {
+		return e.Command + ": connection lost before the response"
+	}
+	msg := fmt.Sprintf("%s failed with status 0x%08X", e.Command, e.Status)
+	if text, ok := e.TLVs.GetString(TagAdditionalStatusInfoText); ok && text != "" {
+		msg += ": " + text
+	}
+	return msg
 }
 
 // Transient reports whether the SMSC is likely to accept the same PDU later:
@@ -207,4 +222,118 @@ func (e *StatusError) Transient() bool {
 		return true
 	}
 	return false
+}
+
+// Alert is an alert_notification: a handset can be reached again.
+type Alert struct {
+	SourceAddr string // the handset
+	ESMEAddr   string
+	// Available is false if ms_availability_status says denied or unavailable.
+	Available bool
+}
+
+// ParseAlert parses an alert_notification body and its availability status.
+func ParseAlert(body []byte) (*Alert, error) {
+	off := 0
+	addr := func() (string, error) {
+		off += 2 // TON, NPI
+		if off >= len(body) {
+			return "", fmt.Errorf("alert_notification: truncated")
+		}
+		n := bytes.IndexByte(body[off:], 0)
+		if n < 0 {
+			return "", fmt.Errorf("alert_notification: address not terminated")
+		}
+		v := string(body[off : off+n])
+		off += n + 1
+		return v, nil
+	}
+	src, err := addr()
+	if err != nil {
+		return nil, err
+	}
+	esme, err := addr()
+	if err != nil {
+		return nil, err
+	}
+	tlvs, err := DecodeTLVs(body[off:])
+	if err != nil {
+		return nil, fmt.Errorf("alert_notification TLVs: %w", err)
+	}
+	st, given := tlvs.GetUint8(TagMSAvailabilityStatus)
+	return &Alert{SourceAddr: src, ESMEAddr: esme, Available: !given || st == 0}, nil
+}
+
+// SubmitTLVs returns the optional parameters of a submit_sm body.
+func SubmitTLVs(body []byte) (TLVSet, error) {
+	l, err := parseDeliverLayout(body) // same layout as deliver_sm
+	if err != nil {
+		return nil, err
+	}
+	return DecodeTLVs(body[l.tlvStart:])
+}
+
+// AppendTLV returns a copy of a submit_sm or deliver_sm body with one more
+// optional parameter at its end.
+func AppendTLV(body []byte, tag Tag, value []byte) []byte {
+	out := make([]byte, 0, len(body)+tlvHeaderLen+len(value))
+	out = append(out, body...)
+	out = binary.BigEndian.AppendUint16(out, uint16(tag))
+	out = binary.BigEndian.AppendUint16(out, uint16(len(value)))
+	return append(out, value...)
+}
+
+// parseSubmitRespTLVs returns the optional parameters of a submit_sm_resp
+// (nil if there are none or the body is malformed).
+func parseSubmitRespTLVs(body []byte) TLVSet {
+	n := bytes.IndexByte(body, 0) // message_id
+	if n < 0 || n+1 == len(body) {
+		return nil
+	}
+	tlvs, err := DecodeTLVs(body[n+1:])
+	if err != nil {
+		return nil
+	}
+	return tlvs
+}
+
+// ValidityEnd returns when the validity_period of a submit_sm body ends. The
+// second value is false if there is none or it cannot be read.
+func ValidityEnd(body []byte, now time.Time) (time.Time, bool) {
+	l, err := parseDeliverLayout(body)
+	if err != nil {
+		return time.Time{}, false
+	}
+	_, off := ReadCString(body, l.esmClass+3) // schedule_delivery_time
+	v, _ := ReadCString(body, off)
+	return parseTime(v, now)
+}
+
+// parseTime reads an SMPP time "YYMMDDhhmmsstnnp" (3.4 section 7.1.1): relative
+// to now if p is R, else absolute at nn quarter hours from UTC.
+func parseTime(v string, now time.Time) (time.Time, bool) {
+	if len(v) != 16 {
+		return time.Time{}, false
+	}
+	var n [6]int
+	for i := range 6 {
+		d, err := strconv.ParseUint(v[2*i:2*i+2], 10, 8)
+		if err != nil {
+			return time.Time{}, false
+		}
+		n[i] = int(d)
+	}
+	if v[15] == 'R' {
+		return now.AddDate(n[0], n[1], n[2]).Add(time.Duration(n[3])*time.Hour +
+			time.Duration(n[4])*time.Minute + time.Duration(n[5])*time.Second), true
+	}
+	quarters, err := strconv.ParseUint(v[13:15], 10, 8)
+	if err != nil || (v[15] != '+' && v[15] != '-') {
+		return time.Time{}, false
+	}
+	offset := time.Duration(quarters) * 15 * time.Minute
+	if v[15] == '-' {
+		offset = -offset
+	}
+	return time.Date(2000+n[0], time.Month(n[1]), n[2], n[3], n[4], n[5], 0, time.UTC).Add(-offset), true
 }

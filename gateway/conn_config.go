@@ -45,8 +45,11 @@ type ConnectionConfig struct {
 	AllowedSourceAddrs []string       `json:"allowed_source_addrs"` // used when mode=whitelist
 	MaxBinds           int            `json:"max_binds"`            // 0 = unlimited
 	AllowedBindModes   []string       `json:"allowed_bind_modes"`   // empty = all
-	CreatedAt          time.Time      `json:"created_at"`
-	UpdatedAt          time.Time      `json:"updated_at"`
+	// RequestAlert asks for an alert when an absent handset is back, on pools
+	// with response_after_delivery. Not set: the pool decides.
+	RequestAlert *bool     `json:"request_alert,omitempty"`
+	CreatedAt    time.Time `json:"created_at"`
+	UpdatedAt    time.Time `json:"updated_at"`
 }
 
 // ConnectionConfigStore manages per-connection SMPP configurations in Pebble.
@@ -148,6 +151,7 @@ func (cs *ConnectionConfigStore) Update(cfg *ConnectionConfig) error {
 	existing.AllowedSourceAddrs = cfg.AllowedSourceAddrs
 	existing.MaxBinds = cfg.MaxBinds
 	existing.AllowedBindModes = cfg.AllowedBindModes
+	existing.RequestAlert = cfg.RequestAlert
 	existing.UpdatedAt = time.Now()
 
 	return cs.store.SetJSON(connConfigKey(cfg.SystemID), existing)

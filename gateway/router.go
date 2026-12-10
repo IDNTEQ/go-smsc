@@ -61,6 +61,7 @@ type forwardTask struct {
 }
 
 type Router struct {
+	deliveryState
 	rejected        *rejectedSubmits // permanent refusals waiting for the SMSC's failure receipt
 	server          *Server
 	southbound      Submitter
@@ -149,6 +150,10 @@ func NewRouter(store *MessageStore, metrics *Metrics, cfg Config, logger *zap.Lo
 		r.earlyReceiptWait = 5 * time.Second
 	}
 
+	// Messages can wait for days in the store, so their ids must not come
+	// again after a restart.
+	r.msgSeq.Store(uint64(time.Now().UnixMicro()))
+
 	// Load blacklist file if configured.
 	if cfg.BlacklistFile != "" {
 		count, err := r.LoadBlacklist(cfg.BlacklistFile)
@@ -210,6 +215,11 @@ func (r *Router) SetSouthboundSubmitter(s Submitter) {
 // SetPoolManager sets the multi-pool manager for route-based pool selection.
 func (r *Router) SetPoolManager(pm *PoolManager) {
 	r.poolManager = pm
+	pm.onAlert = r.HandleAlert
+	pm.onDeliveryPool = func(slots int, pol *DeliveryPolicy) {
+		r.addForwardWorkers(slots)
+		r.early.allowSubmitTime(pol.Timeout)
+	}
 }
 
 // SetMTRoutes adds MT routes to the route table.
@@ -510,17 +520,22 @@ func (r *Router) forwardSubmitRaw(c *Connection, gwMsgID, destAddr, sourceAddr s
 	}
 
 	// Try route table first, fall back to single pool.
-	var sub Submitter
-	if r.poolManager != nil && r.mtRoutes != nil {
-		s, _, resolveErr := r.mtRoutes.Resolve(destAddr, r.poolManager)
-		if resolveErr == nil && s != nil {
-			sub = s
-			r.metrics.RouteResolutions.WithLabelValues("mt", "routed").Inc()
-		}
-	}
-	if sub == nil && r.southbound != nil {
-		sub = r.southbound
+	sub, pol := r.resolveSouth(destAddr)
+	switch {
+	case sub == nil:
+	case sub == r.southbound:
 		r.metrics.RouteResolutions.WithLabelValues("mt", "fallback").Inc()
+	default:
+		r.metrics.RouteResolutions.WithLabelValues("mt", "routed").Inc()
+	}
+	if pol != nil {
+		p := &PendingSubmit{GwMsgID: gwMsgID, ConnID: connID, MSISDN: destAddr, SourceAddr: sourceAddr,
+			RawBody: rawBody, EnqueuedAt: time.Now()}
+		if r.beginDelivery() {
+			defer r.deliveries.Done()
+			r.sendHeld(sub, pol, p)
+		}
+		return
 	}
 	if sub == nil {
 		r.logger.Error("no southbound pool available",
@@ -1098,7 +1113,13 @@ func (r *Router) sendSyntheticDLR(connID, gwMsgID, destAddr, sourceAddr string) 
 
 // sendSyntheticDLRWithErr is sendSyntheticDLR with the receipt's err field.
 func (r *Router) sendSyntheticDLRWithErr(connID, gwMsgID, destAddr, sourceAddr, errCode string) {
-	receipt := fmt.Sprintf("id:%s sub:001 dlvrd:000 submit date:0000000000 done date:0000000000 stat:UNDELIV err:%s text:", gwMsgID, errCode)
+	r.sendFinalReceipt(connID, gwMsgID, destAddr, sourceAddr, finalReceipt{stat: "UNDELIV", err: errCode})
+}
+
+// sendFinalReceipt ends a message that was not delivered: log, REST status and
+// callback, or a receipt to the engine.
+func (r *Router) sendFinalReceipt(connID, gwMsgID, destAddr, sourceAddr string, f finalReceipt) {
+	receipt := fmt.Sprintf("id:%s sub:001 dlvrd:000 submit date:0000000000 done date:0000000000 stat:%s err:%s text:", gwMsgID, f.stat, f.err)
 
 	r.metrics.SyntheticDLRTotal.Inc()
 
@@ -1106,7 +1127,8 @@ func (r *Router) sendSyntheticDLRWithErr(connID, gwMsgID, destAddr, sourceAddr, 
 	if r.store != nil {
 		_ = r.store.UpdateMessageLog(gwMsgID, func(e *MessageLogEntry) {
 			e.Status = "failed"
-			e.DLRStatus = "UNDELIV"
+			e.DLRStatus = f.stat
+			e.Reason = f.reason
 		})
 	}
 
@@ -1115,10 +1137,11 @@ func (r *Router) sendSyntheticDLRWithErr(connID, gwMsgID, destAddr, sourceAddr, 
 		if r.store != nil {
 			_ = r.store.UpdateMessageStatus(gwMsgID, func(st *MessageStatus) {
 				st.Status = "failed"
-				st.DLRStatus = "UNDELIV"
+				st.DLRStatus = f.stat
+				st.Reason = f.reason
 			})
 		}
-		r.deliverDLRCallback(gwMsgID, "UNDELIV", destAddr, sourceAddr)
+		r.deliverDLRCallback(gwMsgID, f.stat, destAddr, sourceAddr)
 		r.gwCorrelation.Delete(gwMsgID)
 		r.logger.Info("synthetic failure DLR for REST submission",
 			zap.String("gw_msg_id", gwMsgID),
@@ -1128,6 +1151,7 @@ func (r *Router) sendSyntheticDLRWithErr(connID, gwMsgID, destAddr, sourceAddr, 
 	}
 
 	body := BuildDeliverSMBody(sourceAddr, destAddr, 0x04, []byte(receipt)) // 0x04 = DLR esm_class
+	body = append(body, f.tlvs.Encode()...)
 
 	delivered := r.deliverWithGrace(connID, body, destAddr, 0x04, sourceAddr, destAddr, fmt.Sprintf("synth-%s", gwMsgID), true)
 
@@ -1173,15 +1197,40 @@ func (r *Router) drainSubmitRetries() {
 		return
 	}
 
+	if !r.beginDelivery() {
+		return
+	}
+	defer r.deliveries.Done()
+
 	pending, err := r.store.DrainSubmitRetries(r.submitRetryDrainLimit)
 	if err != nil {
 		r.logger.Warn("drain submit retries error", zap.Error(err))
 		return
 	}
 
+	var held []*PendingSubmit
 	for _, p := range pending {
+		if _, pol := r.resolveSouth(p.MSISDN); pol != nil || !p.Deadline.IsZero() {
+			held = append(held, p)
+			continue
+		}
 		r.retrySubmit(p)
 	}
+	r.retryHeld(held)
+}
+
+// sendHeld sends a message to a pool with a delivery policy, or holds it on if
+// the pool is down.
+func (r *Router) sendHeld(sub Submitter, pol *DeliveryPolicy, p *PendingSubmit) {
+	if r.store != nil {
+		defer r.store.EndDelivery(p)
+	}
+	if sub != nil {
+		r.deliverSouth(sub, pol, p)
+		return
+	}
+	p.setDeadline(pol)
+	r.holdSubmit(p, unroutedDelay, nil, "no connection to the SMSC")
 }
 
 // retrySubmit sends one queued submit south again.
@@ -1189,15 +1238,17 @@ func (r *Router) retrySubmit(p *PendingSubmit) {
 	r.metrics.SubmitRetryTotal.Inc()
 
 	// Try route table first, fall back to single pool.
-	var sub Submitter
-	if r.poolManager != nil && r.mtRoutes != nil {
-		rs, _, resolveErr := r.mtRoutes.Resolve(p.MSISDN, r.poolManager)
-		if resolveErr == nil && rs != nil {
-			sub = rs
-		}
+	sub, pol := r.resolveSouth(p.MSISDN)
+	if pol != nil {
+		r.sendHeld(sub, pol, p)
+		return
 	}
-	if sub == nil && r.southbound != nil {
-		sub = r.southbound
+	if !p.Deadline.IsZero() && r.store != nil {
+		defer r.store.EndDelivery(p)
+	}
+	if sub == nil && !p.Deadline.IsZero() {
+		r.holdSubmit(p, unroutedDelay, nil, "no connection to the SMSC") // its pool is not there yet
+		return
 	}
 	if sub == nil {
 		r.enqueueSubmitRetryOrFail(p.GwMsgID, p.ConnID, p.MSISDN, p.SourceAddr, p.RawBody, p.RetryCount)
