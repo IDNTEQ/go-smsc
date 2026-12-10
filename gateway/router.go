@@ -53,12 +53,8 @@ type correlation struct {
 //
 // forwardTask represents a submit forwarding job for the worker pool.
 type forwardTask struct {
-	conn       *Connection // nil for a message from the REST API
-	connID     string
-	gwMsgID    string
-	destAddr   string
-	sourceAddr string
-	rawBody    []byte
+	conn *Connection // nil for a message from the REST API or the store
+	msg  *PendingSubmit
 }
 
 type Router struct {
@@ -94,10 +90,10 @@ type Router struct {
 
 	// Southbound submit retry config.
 	maxSubmitRetries int
+	submitRetryDelay time.Duration // wait before a failed submit is sent again
 
-	// Drain limits per tick.
-	retryDrainLimit       int
-	submitRetryDrainLimit int
+	// Drain limit per tick.
+	retryDrainLimit int
 
 	// MSISDN blacklist: submits to these numbers are rejected.
 	blacklist *ShardMap[struct{}]
@@ -121,31 +117,28 @@ func NewRouter(store *MessageStore, metrics *Metrics, cfg Config, logger *zap.Lo
 	}
 
 	r := &Router{
-		msisdnAffinity:        NewShardMap[string](),
-		smscCorrelation:       NewShardMap[*correlation](),
-		gwCorrelation:         NewShardMap[*correlation](),
-		blacklist:             NewShardMap[struct{}](),
-		mtRoutes:              NewMTRouteTable(),
-		moRoutes:              NewMORouteTable(),
-		store:                 store,
-		metrics:               metrics,
-		logger:                logger,
-		reconnectGrace:        time.Duration(cfg.ReconnectGraceSec) * time.Second,
-		rejectReceiptWait:     time.Duration(cfg.RejectReceiptWaitMs) * time.Millisecond,
-		rejected:              newRejectedSubmits(),
-		early:                 newEarlyReceipts(),
-		earlyReceiptWait:      time.Duration(cfg.EarlyReceiptWaitMs) * time.Millisecond,
-		rateLimitTPS:          cfg.RateLimitTPS,
-		maxSubmitRetries:      cfg.MaxSubmitRetries,
-		forwardCh:             make(chan forwardTask, queueSize),
-		retryDrainLimit:       cfg.RetryDrainLimit,
-		submitRetryDrainLimit: cfg.SubmitRetryDrainLimit,
+		msisdnAffinity:    NewShardMap[string](),
+		smscCorrelation:   NewShardMap[*correlation](),
+		gwCorrelation:     NewShardMap[*correlation](),
+		blacklist:         NewShardMap[struct{}](),
+		mtRoutes:          NewMTRouteTable(),
+		moRoutes:          NewMORouteTable(),
+		store:             store,
+		metrics:           metrics,
+		logger:            logger,
+		reconnectGrace:    time.Duration(cfg.ReconnectGraceSec) * time.Second,
+		rejectReceiptWait: time.Duration(cfg.RejectReceiptWaitMs) * time.Millisecond,
+		rejected:          newRejectedSubmits(),
+		early:             newEarlyReceipts(),
+		earlyReceiptWait:  time.Duration(cfg.EarlyReceiptWaitMs) * time.Millisecond,
+		rateLimitTPS:      cfg.RateLimitTPS,
+		maxSubmitRetries:  cfg.MaxSubmitRetries,
+		forwardCh:         make(chan forwardTask, queueSize),
+		retryDrainLimit:   cfg.RetryDrainLimit,
+		submitRetryDelay:  cfg.SubmitRetryInterval,
 	}
 	if r.retryDrainLimit <= 0 {
 		r.retryDrainLimit = 200
-	}
-	if r.submitRetryDrainLimit <= 0 {
-		r.submitRetryDrainLimit = 100
 	}
 	if r.earlyReceiptWait <= 0 {
 		r.earlyReceiptWait = 5 * time.Second
@@ -217,9 +210,11 @@ func (r *Router) SetSouthboundSubmitter(s Submitter) {
 func (r *Router) SetPoolManager(pm *PoolManager) {
 	r.poolManager = pm
 	pm.onAlert = r.HandleAlert
-	pm.onDeliveryPool = func(slots int, pol *DeliveryPolicy) {
+	pm.onPool = func(slots int, pol *DeliveryPolicy) {
 		r.addForwardWorkers(slots)
-		r.early.allowSubmitTime(pol.Timeout)
+		if pol != nil {
+			r.early.allowSubmitTime(pol.Timeout)
+		}
 	}
 }
 
@@ -261,7 +256,19 @@ func (r *Router) StartForwardWorkers(n int) {
 
 func (r *Router) forwardWorker() {
 	for task := range r.forwardCh {
-		r.forwardSubmitRaw(task.conn, task.connID, task.gwMsgID, task.destAddr, task.sourceAddr, task.rawBody)
+		// When the gateway stops, what is left in the queue stays recorded as
+		// active and RecoverDeliveries takes it up.
+		if r.beginDelivery() {
+			if task.msg.RetryCount == 0 {
+				r.forwardSubmitRaw(task.msg)
+			} else {
+				r.retrySubmit(task.msg)
+			}
+			r.deliveries.Done()
+		}
+		if task.conn != nil {
+			task.conn.InFlightAdd(-1)
+		}
 	}
 }
 
@@ -431,6 +438,16 @@ func (r *Router) HandleSubmit(connID string, seqNum uint32, body []byte) {
 	// Generate gateway message ID.
 	gwMsgID := r.nextMsgID()
 
+	// What is acknowledged must survive a crash, so it is stored first.
+	msg := &PendingSubmit{GwMsgID: gwMsgID, ConnID: connID, MSISDN: destAddr, SourceAddr: sourceAddr, RawBody: body, EnqueuedAt: start}
+	if err := r.recordDelivery(msg); err != nil {
+		r.metrics.SubmitTotal.WithLabelValues("store_error").Inc()
+		if c != nil {
+			_ = c.SendSubmitSMResp(seqNum, smpp.StatusSysErr, "")
+		}
+		return
+	}
+
 	// Immediately ACK the engine — store-and-forward pattern.
 	if c != nil {
 		_ = c.SendSubmitSMResp(seqNum, smpp.StatusOK, gwMsgID)
@@ -449,20 +466,6 @@ func (r *Router) HandleSubmit(connID string, seqNum uint32, body []byte) {
 	}
 	r.gwCorrelation.Set(gwMsgID, corr)
 
-	// Persist submit record for crash recovery (keyed by gw:{gwMsgID}
-	// since we don't know the downstream SMSC message ID yet).
-	if r.store != nil {
-		_ = r.store.StoreSubmit(&SubmitRecord{
-			GwMsgID:     gwMsgID,
-			NorthConnID: connID,
-			OrigSeqNum:  seqNum,
-			MSISDN:      destAddr,
-			SourceAddr:  sourceAddr,
-			Payload:     body, // raw submit_sm body for replay
-			SubmittedAt: time.Now(),
-		})
-	}
-
 	// Log message as accepted.
 	if r.store != nil {
 		_ = r.store.LogMessage(&MessageLogEntry{
@@ -480,40 +483,36 @@ func (r *Router) HandleSubmit(connID string, seqNum uint32, body []byte) {
 	if c != nil {
 		c.InFlightAdd(1)
 	}
+	r.enqueueForward(forwardTask{conn: c, msg: msg})
+}
+
+// enqueueForward hands an accepted message to the forward workers. If their
+// queue is full, the message waits in the store and RunSubmitRetryLoop brings
+// it back as soon as there is room.
+func (r *Router) enqueueForward(t forwardTask) {
 	select {
-	case r.forwardCh <- forwardTask{conn: c, connID: connID, gwMsgID: gwMsgID, destAddr: destAddr, sourceAddr: sourceAddr, rawBody: body}:
-		// Enqueued successfully.
+	case r.forwardCh <- t:
+		return
 	default:
-		// Queue full — enqueue to Pebble submit-retry so the message is
-		// eventually forwarded (or generates a synthetic failure DLR if
-		// retries are exhausted). The engine already received submit_sm_resp
-		// so we must not silently drop the work.
-		r.logger.Warn("forward queue full, enqueueing submit retry",
-			zap.String("gw_msg_id", gwMsgID),
-		)
-		r.metrics.ThrottledTotal.Inc()
-		r.totalThrottled.Add(1)
-		if c != nil {
-			c.InFlightAdd(-1)
-		}
-		r.enqueueSubmitRetryOrFail(gwMsgID, connID, destAddr, sourceAddr, body, 0)
 	}
+	if t.conn != nil {
+		t.conn.InFlightAdd(-1)
+	}
+	if r.store != nil {
+		err := r.store.EnqueueSubmitRetry(t.msg)
+		if err == nil {
+			return
+		}
+		r.logger.Error("cannot store a message that waits for the forward queue", zap.String("gw_msg_id", t.msg.GwMsgID), zap.Error(err))
+	}
+	r.sendSyntheticDLR(t.msg.ConnID, t.msg.GwMsgID, t.msg.MSISDN, t.msg.SourceAddr)
 }
 
 // forwardSubmitRaw sends the raw submit_sm body byte-for-byte to the downstream
 // SMSC and stores the smscMsgID→gwMsgID mapping for DLR translation.
 // No PDU parsing or rebuilding — the body passes through unchanged.
-//
-// The *Connection pointer is captured by the caller before the goroutine starts
-// so that in-flight decrement always targets the correct connection even if
-// the engine reconnects (which replaces the connection under the same ID).
-func (r *Router) forwardSubmitRaw(c *Connection, connID, gwMsgID, destAddr, sourceAddr string, rawBody []byte) {
-	// Decrement in-flight counter on the captured connection when done.
-	defer func() {
-		if c != nil {
-			c.InFlightAdd(-1)
-		}
-	}()
+func (r *Router) forwardSubmitRaw(p *PendingSubmit) {
+	gwMsgID, connID, destAddr, sourceAddr, rawBody := p.GwMsgID, p.ConnID, p.MSISDN, p.SourceAddr, p.RawBody
 
 	// Try route table first, fall back to single pool.
 	sub, pol := r.resolveSouth(destAddr)
@@ -525,12 +524,7 @@ func (r *Router) forwardSubmitRaw(c *Connection, connID, gwMsgID, destAddr, sour
 		r.metrics.RouteResolutions.WithLabelValues("mt", "routed").Inc()
 	}
 	if pol != nil {
-		p := &PendingSubmit{GwMsgID: gwMsgID, ConnID: connID, MSISDN: destAddr, SourceAddr: sourceAddr,
-			RawBody: rawBody, EnqueuedAt: time.Now()}
-		if r.beginDelivery() {
-			defer r.deliveries.Done()
-			r.sendHeld(sub, pol, p)
-		}
+		r.sendHeld(sub, pol, p)
 		return
 	}
 	if sub == nil {
@@ -587,8 +581,7 @@ func (r *Router) forwardSubmitRaw(c *Connection, connID, gwMsgID, destAddr, sour
 }
 
 // forwarded records a submit the SMSC accepted: the Pebble record keyed by
-// the SMSC id (replacing the gw:{gwMsgID} key written before the id was
-// known), the REST status and the message log. Only then is the SMSC id ->
+// the SMSC id (replacing the one of an active delivery), the REST status and the message log. Only then is the SMSC id ->
 // gateway id correlation published, so a receipt that follows at once finds
 // everything in place; a receipt that came even earlier is routed now.
 func (r *Router) forwarded(corr *correlation, smscMsgID, sourceAddr string, rawBody []byte) {
@@ -602,7 +595,7 @@ func (r *Router) forwarded(corr *correlation, smscMsgID, sourceAddr string, rawB
 			Payload:     rawBody,
 			SubmittedAt: corr.SubmittedAt,
 		})
-		_ = r.store.DeleteSubmitByGwID(corr.GwMsgID)
+		r.store.EndDelivery(corr.GwMsgID)
 
 		// Update durable status for REST query.
 		if corr.NorthConnID == "rest-api" {
@@ -671,7 +664,7 @@ func (r *Router) handleDLR(d *smpp.Deliver, start time.Time) {
 	if corr == nil {
 		return // held until its submit is correlated, or dropped
 	}
-	r.routeReceipt(d, start, smscID, receipt.Status, corr)
+	_ = r.routeReceipt(d, start, smscID, receipt.Status, corr)
 }
 
 // receiptCorrelation finds the submit a receipt belongs to. A receipt with
@@ -686,7 +679,7 @@ func (r *Router) receiptCorrelation(d *smpp.Deliver, smscID, status string, star
 
 // routeReceipt sends a receipt to the engine that submitted its message,
 // with the SMSC id replaced by the gateway id.
-func (r *Router) routeReceipt(d *smpp.Deliver, start time.Time, smscID, status string, corr *correlation) {
+func (r *Router) routeReceipt(d *smpp.Deliver, start time.Time, smscID, status string, corr *correlation) error {
 	sourceAddr, destAddr, esmClass := d.SourceAddr, d.DestAddr, d.ESMClass
 
 	// Translate the message ID in the receipt from SMSC ID to gateway ID.
@@ -695,7 +688,7 @@ func (r *Router) routeReceipt(d *smpp.Deliver, start time.Time, smscID, status s
 	if err != nil {
 		r.logger.Warn("cannot rewrite DLR receipt id", zap.String("smsc_msg_id", smscID), zap.Error(err))
 		r.metrics.DLRTotal.WithLabelValues(status, "false").Inc()
-		return
+		return err
 	}
 
 	connID := corr.NorthConnID
@@ -733,7 +726,7 @@ func (r *Router) routeReceipt(d *smpp.Deliver, start time.Time, smscID, status s
 		r.metrics.DLRTotal.WithLabelValues(status, "true").Inc()
 		r.metrics.DeliverLatency.Observe(time.Since(start).Seconds())
 		r.logReceipt(smscID, status, corr, "callback")
-		return
+		return nil
 	}
 
 	// SMPP-originated submissions: deliver DLR back to engine via SMPP.
@@ -757,6 +750,7 @@ func (r *Router) routeReceipt(d *smpp.Deliver, start time.Time, smscID, status s
 		r.metrics.DLRTotal.WithLabelValues(status, "buffered").Inc()
 		r.logReceipt(smscID, status, corr, "buffered")
 	}
+	return nil
 }
 
 func (r *Router) logReceipt(smscID, status string, corr *correlation, outcome string) {
@@ -1079,21 +1073,24 @@ func (r *Router) TotalThrottled() int64 { return r.totalThrottled.Load() }
 // stuck in awaiting_dlr forever.
 func (r *Router) enqueueSubmitRetryOrFail(gwMsgID, connID, destAddr, sourceAddr string, rawBody []byte, retryCount int) {
 	if r.maxSubmitRetries > 0 && retryCount < r.maxSubmitRetries && r.store != nil {
-		_ = r.store.EnqueueSubmitRetry(&PendingSubmit{
+		err := r.store.EnqueueSubmitRetry(&PendingSubmit{
 			GwMsgID:    gwMsgID,
 			ConnID:     connID,
 			MSISDN:     destAddr,
 			SourceAddr: sourceAddr,
 			RawBody:    rawBody,
 			RetryCount: retryCount + 1,
-			EnqueuedAt: time.Now(),
+			EnqueuedAt: time.Now().Add(r.submitRetryDelay), // when it is due
 		})
-		r.logger.Debug("submit queued for retry",
-			zap.String("gw_msg_id", gwMsgID),
-			zap.Int("retry", retryCount+1),
-			zap.Int("max", r.maxSubmitRetries),
-		)
-		return
+		if err == nil {
+			r.logger.Debug("submit queued for retry",
+				zap.String("gw_msg_id", gwMsgID),
+				zap.Int("retry", retryCount+1),
+				zap.Int("max", r.maxSubmitRetries),
+			)
+			return
+		}
+		r.logger.Error("cannot store a message for its next attempt", zap.String("gw_msg_id", gwMsgID), zap.Error(err))
 	}
 
 	// Retries exhausted — send synthetic failure DLR to the engine.
@@ -1115,6 +1112,7 @@ func (r *Router) sendSyntheticDLRWithErr(connID, gwMsgID, destAddr, sourceAddr, 
 // sendFinalReceipt ends a message that was not delivered: log, REST status and
 // callback, or a receipt to the engine.
 func (r *Router) sendFinalReceipt(connID, gwMsgID, destAddr, sourceAddr string, f finalReceipt) {
+	defer r.endDelivery(gwMsgID)
 	receipt := fmt.Sprintf("id:%s sub:001 dlvrd:000 submit date:0000000000 done date:0000000000 stat:%s err:%s text:", gwMsgID, f.Stat, f.Err)
 
 	r.metrics.SyntheticDLRTotal.Inc()
@@ -1168,59 +1166,60 @@ func (r *Router) sendFinalReceipt(connID, gwMsgID, destAddr, sourceAddr string, 
 	r.gwCorrelation.Delete(gwMsgID)
 }
 
-// RunSubmitRetryLoop periodically drains failed southbound submits and retries
-// them. After max retries, generates a synthetic failure DLR.
-func (r *Router) RunSubmitRetryLoop(ctx context.Context, interval time.Duration) {
-	if interval <= 0 {
-		return
-	}
-
-	ticker := time.NewTicker(interval)
+// RunSubmitRetryLoop sends the stored messages that are due: failed submits,
+// messages held by a delivery policy and what did not fit in the forward queue.
+// poll is how often it looks for them.
+func (r *Router) RunSubmitRetryLoop(ctx context.Context, poll time.Duration) {
+	ticker := time.NewTicker(poll)
 	defer ticker.Stop()
 
 	for {
 		select {
 		case <-ticker.C:
-			r.drainSubmitRetries()
+			for r.drainSubmitRetries(ctx) {
+			}
 		case <-ctx.Done():
 			return
 		}
 	}
 }
 
-func (r *Router) drainSubmitRetries() {
-	if r.store == nil {
-		return
-	}
+// submitRetryBatch is how many due messages are read from the store at a time.
+const submitRetryBatch = 500
 
-	if !r.beginDelivery() {
-		return
+// drainSubmitRetries starts one batch of due messages, waiting for room in the
+// forward queue, and returns whether more can be due.
+func (r *Router) drainSubmitRetries(ctx context.Context) bool {
+	if r.store == nil || !r.beginDelivery() {
+		return false
 	}
 	defer r.deliveries.Done()
 
-	pending, err := r.store.DrainSubmitRetries(r.submitRetryDrainLimit)
+	pending, err := r.store.DrainSubmitRetries(submitRetryBatch)
 	if err != nil {
 		r.logger.Warn("drain submit retries error", zap.Error(err))
-		return
+		return false
 	}
 
 	var held []*PendingSubmit
 	for _, p := range pending {
-		if _, pol := r.resolveSouth(p.MSISDN); pol != nil || !p.Deadline.IsZero() {
+		if !p.Deadline.IsZero() {
 			held = append(held, p)
 			continue
 		}
-		r.retrySubmit(p)
+		select {
+		case r.forwardCh <- forwardTask{msg: p}:
+		case <-ctx.Done():
+			return false // all of them stay recorded as active
+		}
 	}
 	r.retryHeld(held)
+	return len(pending) == submitRetryBatch
 }
 
 // sendHeld sends a message to a pool with a delivery policy, or holds it on if
 // the pool is down.
 func (r *Router) sendHeld(sub Submitter, pol *DeliveryPolicy, p *PendingSubmit) {
-	if r.store != nil {
-		defer r.store.EndDelivery(p)
-	}
 	if sub != nil {
 		r.deliverSouth(sub, pol, p)
 		return

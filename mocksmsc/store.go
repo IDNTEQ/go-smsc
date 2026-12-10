@@ -55,6 +55,17 @@ func (ms *MessageStore) List() []*StoredMessage {
 	return result
 }
 
+// Take returns all stored messages and forgets them.
+func (ms *MessageStore) Take() []*StoredMessage {
+	result := ms.List()
+	ms.mu.Lock()
+	defer ms.mu.Unlock()
+	for _, msg := range result {
+		delete(ms.messages, msg.MessageID)
+	}
+	return result
+}
+
 // MarkDLRSent updates the DLR status for a stored message, indicating a DLR has been sent.
 func (ms *MessageStore) MarkDLRSent(messageID string, status string) {
 	ms.mu.Lock()

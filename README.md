@@ -242,7 +242,7 @@ All settings via environment variables:
 | `GW_SMSC_SYSTEM_ID` | `smppclient` | Upstream SMSC system_id |
 | `GW_SMSC_PASSWORD` | `password` | Upstream SMSC password |
 | `GW_POOL_CONNECTIONS` | `5` | Southbound connections per pool |
-| `GW_POOL_WINDOW_SIZE` | `10` | Submit window per connection. Throughput is at most window / response time: with 100 ms, 100 messages/s per connection |
+| `GW_POOL_WINDOW_SIZE` | `100` | Submit window per connection. Throughput is at most window / response time: with 100 ms, 1,000 messages/s per connection. Set it to what your SMSC allows |
 | `GW_DATA_DIR` | `/tmp/smscgw-data` | Pebble data directory |
 | `GW_MAX_MESSAGES` | `1000000` | Max stored messages |
 | `GW_HTTP_ADDR` | `:8080` | REST API + Admin UI address |
@@ -250,11 +250,10 @@ All settings via environment variables:
 | `GW_TLS_CERT` | | TLS certificate file |
 | `GW_TLS_KEY` | | TLS key file |
 | `GW_JWT_SECRET` | | JWT signing secret (required for admin auth) |
-| `GW_FORWARD_WORKERS` | `64` | Southbound forwarding goroutines |
+| `GW_FORWARD_WORKERS` | `64` | Southbound forwarding goroutines. Every pool adds connections x window |
 | `GW_RATE_LIMIT_TPS` | `0` | Max submits/sec per connection (0 = unlimited) |
 | `GW_MAX_SUBMIT_RETRIES` | `3` | Retries before synthetic failure DLR |
-| `GW_SUBMIT_RETRY_INTERVAL_SEC` | `10` | How often due retries are sent |
-| `GW_SUBMIT_RETRY_DRAIN_LIMIT` | `100` | Retries sent per interval |
+| `GW_SUBMIT_RETRY_INTERVAL_SEC` | `10` | Wait before a failed submit is sent again |
 | `GW_ENQUIRE_LINK_SEC` | `30` | Keep-alive interval for client connections |
 | `GW_IDLE_TIMEOUT_SEC` | `120` | Close idle connections after this |
 | `GW_DRAIN_TIMEOUT_SEC` | `10` | Graceful shutdown drain timeout |

@@ -146,7 +146,7 @@ func (r *Router) correlate(smscID string, corr *correlation) {
 		zap.String("smsc_msg_id", smscID),
 		zap.Duration("held", time.Since(e.start)),
 	)
-	r.routeReceipt(e.d, e.start, smscID, e.status, corr)
+	_ = r.routeReceipt(e.d, e.start, smscID, e.status, corr)
 }
 
 // expireEarlyReceipt ends the wait of a held receipt: it goes to a refused
@@ -160,6 +160,10 @@ func (r *Router) correlate(smscID string, corr *correlation) {
 // so a held receipt and a refused submit are matched by one of the two
 // timers, never lost between them.
 func (r *Router) expireEarlyReceipt(smscID string, e *earlyReceipt) {
+	if !r.beginDelivery() {
+		return // the store is closing
+	}
+	defer r.deliveries.Done()
 	r.early.mu.Lock()
 	if r.early.byID[smscID] != e {
 		r.early.mu.Unlock()
@@ -269,7 +273,12 @@ func (r *Router) routeRefusedReceipt(e *earlyReceipt, smscID string, rs *rejecte
 		zap.String("smsc_msg_id", smscID),
 		zap.String("status", e.status),
 	)
-	r.routeReceipt(e.d, e.start, smscID, e.status, &correlation{GwMsgID: rs.gwMsgID, NorthConnID: rs.connID, MSISDN: rs.destAddr})
+	err := r.routeReceipt(e.d, e.start, smscID, e.status, &correlation{GwMsgID: rs.gwMsgID, NorthConnID: rs.connID, MSISDN: rs.destAddr})
+	if err != nil { // e.g. too long with the gateway's id
+		r.sendSyntheticDLRWithErr(rs.connID, rs.gwMsgID, rs.destAddr, rs.sourceAddr, rs.errCode())
+		return
+	}
+	r.endDelivery(rs.gwMsgID)
 }
 
 func (r *Router) dropUnknownReceipt(d *smpp.Deliver, smscID, status string, held time.Duration) {

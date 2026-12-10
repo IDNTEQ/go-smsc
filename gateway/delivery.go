@@ -33,7 +33,7 @@ const (
 )
 
 const (
-	defaultDeliveryWindow  = 1000
+	defaultDeliveryWindow  = 5000
 	defaultResponseTimeout = 2 * time.Minute
 	// throttleDelay is the wait after "too many messages in progress".
 	throttleDelay = 5 * time.Second
@@ -45,7 +45,7 @@ const (
 	busyDelay = 15 * time.Second
 	// minRetrying is how many handsets can always be retried at the same time.
 	minRetrying = 64
-	// maxForwardWorkers bounds the goroutines added for delivery pools.
+	// maxForwardWorkers bounds the goroutines added for the pools.
 	maxForwardWorkers = 20000
 )
 
@@ -182,7 +182,7 @@ func (r *Router) deliverSouth(sub Submitter, pol *DeliveryPolicy, p *PendingSubm
 	start := r.startAttempt(p.MSISDN)
 	sent := *p
 	sent.Sent = true
-	r.recordDelivery(&sent)
+	_ = r.recordDelivery(&sent)
 	resp, release, err := r.submitSouth(sub, p.MSISDN, p.RawBody)
 	defer release()
 	result, se := deliveryOutcome(resp, err)
@@ -190,7 +190,7 @@ func (r *Router) deliverSouth(sub Submitter, pol *DeliveryPolicy, p *PendingSubm
 	if result == outcomeDelivered {
 		r.endAttempt(p.MSISDN, start)
 		sent.SmscMsgID = resp.MessageID
-		r.recordDelivery(&sent)
+		_ = r.recordDelivery(&sent)
 		r.delivered(&sent)
 		return
 	}
@@ -255,17 +255,26 @@ func (r *Router) giveUp(p *PendingSubmit, stat string, se *smpp.StatusError, rea
 	f := failureReceipt(stat, se, reason)
 	ended := *p
 	ended.Final = &f
-	r.recordDelivery(&ended)
+	_ = r.recordDelivery(&ended)
 	r.sendFinalReceipt(p.ConnID, p.GwMsgID, p.MSISDN, p.SourceAddr, f)
 }
 
 // recordDelivery stores how far a delivery has come, for RecoverDeliveries.
-func (r *Router) recordDelivery(p *PendingSubmit) {
+func (r *Router) recordDelivery(p *PendingSubmit) error {
 	if r.store == nil {
-		return
+		return nil
 	}
-	if err := r.store.RecordDelivery(p); err != nil {
+	err := r.store.RecordDelivery(p)
+	if err != nil {
 		r.logger.Error("cannot record a delivery", zap.String("gw_msg_id", p.GwMsgID), zap.Error(err))
+	}
+	return err
+}
+
+// endDelivery removes the record of recordDelivery: the result is stored.
+func (r *Router) endDelivery(gwMsgID string) {
+	if r.store != nil {
+		r.store.EndDelivery(gwMsgID)
 	}
 }
 
@@ -497,10 +506,11 @@ func (r *Router) StopDeliveries() {
 }
 
 // RecoverDeliveries ends what was in progress when the gateway stopped without
-// StopDeliveries. A message that was not sent yet is queued again. If the
-// result was known it is reported, possibly for the second time. The outcome of
-// any other message that was sent is unknown. Call it before the first message
-// can arrive.
+// StopDeliveries, and queues again what was not sent yet. If the result was
+// known it is reported, possibly for the second time. The outcome of any other
+// message that a delivery policy sent is unknown. Other pools do not record
+// that a message was sent: it is sent again, as after a submit without an
+// answer. Call it before the first message can arrive.
 func (r *Router) RecoverDeliveries() error {
 	active, err := r.store.ActiveDeliveries()
 	for _, p := range active {
@@ -512,21 +522,16 @@ func (r *Router) RecoverDeliveries() error {
 		case p.Sent:
 			r.giveUp(p, "UNKNOWN", nil, "the SMSC gateway restarted during the delivery")
 		default:
-			if p.NextAttempt.IsZero() {
-				p.NextAttempt = time.Now()
-			}
 			if err := r.store.EnqueueSubmitRetry(p); err != nil {
 				return err
 			}
-			continue
 		}
-		r.store.EndDelivery(p)
 	}
 	return err
 }
 
-// addForwardWorkers makes room for the messages a delivery pool can have in
-// progress: each one keeps a forward worker busy until its response comes.
+// addForwardWorkers makes room for the messages a pool can have in progress:
+// each one keeps a forward worker busy until its response comes.
 func (r *Router) addForwardWorkers(n int) {
 	r.stateMu.Lock()
 	defer r.stateMu.Unlock()

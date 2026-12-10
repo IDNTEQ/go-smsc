@@ -153,7 +153,7 @@ func deliveryGateway(t *testing.T, sc *deliveringSMSC, pool SouthboundPoolConfig
 	pool.Name, pool.Host, pool.Port = "sb", "127.0.0.1", sc.ln.Addr().(*net.TCPAddr).Port
 	pool.SystemID, pool.Password, pool.Connections = "gw", "pw", 1
 	pool.ResponseAfterDelivery = true
-	return startReceiptGateway(t, ctx, Config{MaxSubmitRetries: 3, RejectReceiptWaitMs: 200, SubmitRetryDrainLimit: 100},
+	return startReceiptGateway(t, ctx, Config{MaxSubmitRetries: 3, RejectReceiptWaitMs: 200},
 		func(r *Router) {
 			pm := NewPoolManager(r.HandleDeliver, r.logger)
 			r.SetPoolManager(pm)
@@ -546,7 +546,7 @@ func TestDeliveriesAfterACrash(t *testing.T) {
 	if err != nil || len(due) != 1 || due[0].GwMsgID != "waiting" || due[0].Sent {
 		t.Errorf("queued again: %+v %v", due, err)
 	}
-	store.EndDelivery(&waiting)
+	store.EndDelivery(waiting.GwMsgID)
 	if left, _ := store.ActiveDeliveries(); len(left) != 0 {
 		t.Errorf("left: %v", left)
 	}
@@ -587,7 +587,7 @@ func TestRESTMessageGetsTheReason(t *testing.T) {
 		if err := g.router.store.SetMessageStatus(&MessageStatus{GwMsgID: id, Status: "accepted"}); err != nil {
 			t.Fatal(err)
 		}
-		g.router.forwardCh <- forwardTask{connID: "rest-api", gwMsgID: id, destAddr: dest, rawBody: BuildSubmitSMBody("3", dest, []byte("hi"))}
+		g.router.forwardCh <- forwardTask{msg: &PendingSubmit{GwMsgID: id, ConnID: "rest-api", MSISDN: dest, RawBody: BuildSubmitSMBody("3", dest, []byte("hi"))}}
 		waitUntil(t, "status of "+id, func() bool { return status(id).Status != "accepted" })
 		if st := status(id); st.Status != want.Status || st.DLRStatus != want.DLRStatus || !strings.Contains(st.Reason, want.Reason) {
 			t.Errorf("%s: %+v, want %+v", id, st, want)

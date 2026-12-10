@@ -794,7 +794,7 @@ function BindsPage() {
     const [password, setPassword] = useState('');
     const [sourceAddr, setSourceAddr] = useState('');
     const [connections, setConnections] = useState('2');
-    const [windowSize, setWindowSize] = useState('10');
+    const [windowSize, setWindowSize] = useState('');
     const [bindMode, setBindMode] = useState('transceiver');
     const [interfaceVersion, setInterfaceVersion] = useState('3.4');
     const [tlsEnabled, setTlsEnabled] = useState(false);
@@ -830,7 +830,7 @@ function BindsPage() {
                 password,
                 source_addr: sourceAddr,
                 connections: parseInt(connections) || 2,
-                window_size: parseInt(windowSize) || 10,
+                window_size: parseInt(windowSize) || 0,
                 bind_mode: bindMode,
                 interface_version: interfaceVersion,
                 tls_enabled: tlsEnabled,
@@ -898,7 +898,7 @@ function BindsPage() {
                                onInput=${e => setConnections(e.target.value)} />
                     </label>
                     <label>Window Size
-                        <input type="number" value=${windowSize} min="1"
+                        <input type="number" value=${windowSize} min="1" placeholder="default"
                                onInput=${e => setWindowSize(e.target.value)} />
                     </label>
                     <label>Bind Mode

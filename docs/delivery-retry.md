@@ -24,7 +24,7 @@ Set `response_after_delivery` on the pool for such a system. All other pools wor
 |-------|---------|---------|
 | `response_after_delivery` | `false` | The response is the result of the delivery |
 | `response_timeout_sec` | `120` (other pools: `30`) | How long to wait for a response |
-| `window_size` | `1000` (other pools: `10`) | Messages in progress per connection |
+| `window_size` | `5000` (other pools: `100`) | Messages in progress per connection |
 | `interface_version` | `5.0` (other pools: `3.4`) | Must be 5.0, see [Reason of a failure](#reason-of-a-failure) |
 | `retry_schedule_sec` | `[60, 120, 300, 600, 1800, 3600]` | Wait before each new attempt; the last value repeats |
 | `retry_max_age_min` | `1440` | Give up after this time, or at the end of the message's `validity_period` if that comes first |
@@ -85,12 +85,24 @@ ask for one.
 ## Throughput
 
 With answers after the delivery, throughput per connection is the window divided by the delivery
-time: a window of 10 and 2 seconds per delivery give 5 messages per second, a window of 1000 gives
-500. The gateway adds forward workers to match the window of these pools.
+time: a window of 10 and 2 seconds per delivery give 5 messages per second, a window of 5000 gives
+2,500. The gateway adds forward workers to match the window.
 
-Messages due for a new attempt are read every `GW_SUBMIT_RETRY_INTERVAL_SEC` (10) seconds, at most
-`GW_SUBMIT_RETRY_DRAIN_LIMIT` (100) at a time. Raise the limit if more than 10 messages per second
-have to be retried.
+Messages that come in faster than they can be delivered wait in the store. They follow as soon as
+there is room.
+
+## Stop and crash
+
+An accepted message stays in the store until its result is stored there, also while it waits in
+memory for its turn. After a stop or a crash the gateway sends what was not sent yet. For a message
+that was being delivered it depends on the pool:
+
+- With `response_after_delivery` the outcome is unknown: the sender gets a receipt with `UNKNOWN`
+  and the message is not sent again.
+- Other pools send it again, as they do when a submit gets no answer. The SMSC can then have two
+  copies.
+
+The store is written to the disk every 10 ms. A crash can lose what was accepted in that time.
 
 ## Metrics
 

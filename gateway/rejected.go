@@ -27,6 +27,9 @@ type rejectedSubmit struct {
 	timer      *time.Timer
 }
 
+// errCode is the err field of a receipt for it.
+func (rs *rejectedSubmit) errCode() string { return fmt.Sprintf("%03X", rs.status&0xFFF) }
+
 type rejectedSubmits struct {
 	mu     sync.Mutex
 	byDest map[string][]*rejectedSubmit // oldest first
@@ -38,23 +41,29 @@ func newRejectedSubmits() *rejectedSubmits {
 
 // awaitRejectReceipt records a refused submit and arms the fallback.
 func (r *Router) awaitRejectReceipt(gwMsgID, connID, destAddr, sourceAddr string, status uint32) {
-	errCode := fmt.Sprintf("%03X", status&0xFFF)
+	rs := &rejectedSubmit{gwMsgID: gwMsgID, connID: connID, destAddr: destAddr, sourceAddr: sourceAddr, status: status, at: time.Now()}
 	if r.rejectReceiptWait <= 0 {
-		r.sendSyntheticDLRWithErr(connID, gwMsgID, destAddr, sourceAddr, errCode)
+		r.sendSyntheticDLRWithErr(connID, gwMsgID, destAddr, sourceAddr, rs.errCode())
 		return
 	}
-	rs := &rejectedSubmit{gwMsgID: gwMsgID, connID: connID, destAddr: destAddr, sourceAddr: sourceAddr, status: status, at: time.Now()}
+	// If the gateway stops during the wait, the receipt is sent after the next start.
+	_ = r.recordDelivery(&PendingSubmit{GwMsgID: gwMsgID, ConnID: connID, MSISDN: destAddr, SourceAddr: sourceAddr,
+		Sent: true, Final: &finalReceipt{Stat: "UNDELIV", Err: rs.errCode()}})
 	// The timer is set under the lock, before a receipt can take the entry.
 	r.rejected.mu.Lock()
 	defer r.rejected.mu.Unlock()
 	rs.timer = time.AfterFunc(r.rejectReceiptWait, func() {
+		if !r.beginDelivery() {
+			return // the store is closing
+		}
+		defer r.deliveries.Done()
 		for _, m := range r.refusalExpired(rs) {
 			if m.held != nil {
 				// The SMSC's failure receipt came under a fresh id and was held.
 				r.routeRefusedReceipt(m.held, m.id, m.rs)
 				continue
 			}
-			code := fmt.Sprintf("%03X", m.rs.status&0xFFF)
+			code := m.rs.errCode()
 			r.logger.Info("no receipt for a refused submit, sending a synthetic one",
 				zap.String("gw_msg_id", m.rs.gwMsgID),
 				zap.String("dest", m.rs.destAddr),
