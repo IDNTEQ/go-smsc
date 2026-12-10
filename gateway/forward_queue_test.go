@@ -120,7 +120,7 @@ const crashMessages = 3000
 func TestCrashHelper(t *testing.T) {
 	dir := os.Getenv("CRASH_DIR")
 	if dir == "" {
-		t.Skip("only for TestNoMessageIsLostInACrash")
+		return // an ordinary test run
 	}
 	f, err := os.Create(filepath.Join(dir, "sent"))
 	if err != nil {
