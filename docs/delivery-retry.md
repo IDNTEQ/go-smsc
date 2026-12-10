@@ -25,7 +25,7 @@ Set `response_after_delivery` on the pool for such a system. All other pools wor
 | `response_after_delivery` | `false` | The response is the result of the delivery |
 | `response_timeout_sec` | `120` (other pools: `30`) | How long to wait for a response |
 | `window_size` | `1000` (other pools: `10`) | Messages in progress per connection |
-| `interface_version` | `5.0` (other pools: `3.4`) | SMPP 5.0 allows the reason in a negative response |
+| `interface_version` | `5.0` (other pools: `3.4`) | Must be 5.0, see [Reason of a failure](#reason-of-a-failure) |
 | `retry_schedule_sec` | `[60, 120, 300, 600, 1800, 3600]` | Wait before each new attempt; the last value repeats |
 | `retry_max_age_min` | `1440` | Give up after this time, or at the end of the message's `validity_period` if that comes first |
 | `request_alert` | `false` | Ask to be told when an absent handset is back |
@@ -47,6 +47,8 @@ The optional parameter `delivery_failure_reason` decides between temporary and p
 (destination unavailable) and 3 (temporary network error) are temporary, 1 and 2 permanent.
 Without it the `command_status` decides, in the same way as for other pools.
 
+If the route of a waiting message changes to another pool, the message keeps these rules.
+
 The outcome is unknown when the message may have reached the handset but no result came back: the
 response timed out, the connection broke, the gateway restarted, or the SMSC answered with
 `command_status` 0x00000400. A second copy of a SIM OTA command is a replay, so the gateway leaves
@@ -55,6 +57,13 @@ the decision to the application.
 Receipts that the gateway creates for a failed message carry the network error in `err` and
 `network_error_code`, and any vendor parameters (0x1400 to 0x3FFF) of the response. The text of the
 error is in the message log, in `reason` of `GET /api/v1/sms/{id}`, and in the log file.
+
+## Reason of a failure
+
+The reason comes in the optional parameters of the negative `submit_sm_resp`. SMPP 5.0 is not
+consistent here: section 4.2.5 defines them for that PDU, but section 3.2.1.3 says that a response
+with an error should have no body and that the receiver should ignore one. The SMSC has to send
+them. Without them the gateway only has the `command_status`.
 
 ## Alerts
 

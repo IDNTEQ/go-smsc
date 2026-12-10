@@ -31,6 +31,7 @@ type submitted struct {
 }
 
 type answer struct {
+	wait   time.Duration // before the response
 	status uint32
 	tlvs   smpp.TLVSet
 	silent bool // no response
@@ -107,6 +108,7 @@ func (s *deliveringSMSC) serve(c net.Conn) {
 				}
 			}
 			s.mu.Unlock()
+			time.Sleep(a.wait)
 			switch {
 			case a.silent:
 			case a.hangUp:
@@ -428,6 +430,7 @@ func TestDeliveryPoolConfig(t *testing.T) {
 		{RequestAlert: true},
 		{ResponseAfterDelivery: true, RetryScheduleSec: []int{60, 0}},
 		{ResponseAfterDelivery: true, RetryMaxAgeMin: -1},
+		{ResponseAfterDelivery: true, InterfaceVersion: "3.4"},
 	} {
 		if bad.validateDelivery() == nil {
 			t.Errorf("%+v accepted", bad)
@@ -490,8 +493,21 @@ func TestDeliveriesAfterACrash(t *testing.T) {
 	if due, err := store.DrainSubmitRetries(0); len(due) != 2 || err != nil {
 		t.Fatal(due, err)
 	}
-	if err := store.StartDelivery(&sent); err != nil {
+	sent.Sent = true
+	if err := store.RecordDelivery(&sent); err != nil {
 		t.Fatal(err)
+	}
+	// the results of these two were known, but maybe not reported yet
+	for _, p := range []*PendingSubmit{
+		{GwMsgID: "rejected", ConnID: "rest-api", Sent: true, Final: &finalReceipt{Stat: "UNDELIV", Err: "032", Reason: "refused"}},
+		{GwMsgID: "delivered", ConnID: "rest-api", Sent: true, SmscMsgID: "S-1"},
+	} {
+		if err := store.SetMessageStatus(&MessageStatus{GwMsgID: p.GwMsgID, Status: "accepted"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.RecordDelivery(p); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	r := NewRouter(store, newTestMetrics(), Config{}, store.logger) // the gateway starts again
@@ -501,6 +517,12 @@ func TestDeliveriesAfterACrash(t *testing.T) {
 	if st, err := store.GetMessageStatus("sent"); err != nil || st.DLRStatus != "UNKNOWN" {
 		t.Errorf("sent: %+v %v", st, err)
 	}
+	if st, err := store.GetMessageStatus("rejected"); err != nil || st.DLRStatus != "UNDELIV" || st.Reason != "refused" {
+		t.Errorf("rejected: %+v %v", st, err)
+	}
+	if st, err := store.GetMessageStatus("delivered"); err != nil || st.Status != "forwarded" || st.SmscMsgID != "S-1" {
+		t.Errorf("delivered: %+v %v", st, err)
+	}
 	due, err := store.DrainSubmitRetries(0)
 	if err != nil || len(due) != 1 || due[0].GwMsgID != "waiting" || due[0].Sent {
 		t.Errorf("queued again: %+v %v", due, err)
@@ -508,5 +530,112 @@ func TestDeliveriesAfterACrash(t *testing.T) {
 	store.EndDelivery(&waiting)
 	if left, _ := store.ActiveDeliveries(); len(left) != 0 {
 		t.Errorf("left: %v", left)
+	}
+}
+
+// The alert can come while the attempt that fails is still running.
+func TestAlertDuringAnAttempt(t *testing.T) {
+	sc := startDeliveringSMSC(t)
+	slow := absentAlertSet
+	slow.wait = time.Second
+	sc.plans[testDest] = []answer{slow, delivered}
+	g := deliveryGateway(t, sc, SouthboundPoolConfig{RequestAlert: true})
+	g.submit(t, testDest)
+	waitUntil(t, "first attempt", func() bool { return len(sc.submits(testDest)) == 1 })
+	g.router.HandleAlert(&smpp.Alert{SourceAddr: testDest, Available: true})
+	if got := g.collect(1, alertSpread+5*time.Second); len(got) != 1 {
+		t.Fatalf("receipts %v, want the one of the second attempt", got)
+	}
+}
+
+func TestRESTMessageGetsTheReason(t *testing.T) {
+	sc := startDeliveringSMSC(t)
+	sc.plans["1"] = []answer{absentAlertSet}
+	sc.plans["2"] = []answer{{status: 0x45, tlvs: smpp.TLVSet{smpp.TagAdditionalStatusInfoText: []byte("call barred\x00")}}}
+	g := deliveryGateway(t, sc, SouthboundPoolConfig{})
+	status := func(id string) *MessageStatus {
+		st, err := g.router.store.GetMessageStatus(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return st
+	}
+	for dest, want := range map[string]MessageStatus{
+		"1": {Status: "waiting", Reason: "absent subscriber"},
+		"2": {Status: "failed", DLRStatus: "UNDELIV", Reason: "call barred"},
+	} {
+		id := "REST-" + dest
+		if err := g.router.store.SetMessageStatus(&MessageStatus{GwMsgID: id, Status: "accepted"}); err != nil {
+			t.Fatal(err)
+		}
+		g.router.forwardCh <- forwardTask{connID: "rest-api", gwMsgID: id, destAddr: dest, rawBody: BuildSubmitSMBody("3", dest, []byte("hi"))}
+		waitUntil(t, "status of "+id, func() bool { return status(id).Status != "accepted" })
+		if st := status(id); st.Status != want.Status || st.DLRStatus != want.DLRStatus || !strings.Contains(st.Reason, want.Reason) {
+			t.Errorf("%s: %+v, want %+v", id, st, want)
+		}
+	}
+}
+
+// A message that expired while it waited is not sent any more, and the receipt
+// has the last known error.
+func TestExpiredMessageIsNotSent(t *testing.T) {
+	sc := startDeliveringSMSC(t)
+	g := deliveryGateway(t, sc, SouthboundPoolConfig{})
+	waitUntil(t, "engine bound", func() bool { return g.router.server.GetConnection("engine") != nil })
+	now := time.Now()
+	if err := g.router.store.EnqueueSubmitRetry(&PendingSubmit{GwMsgID: "GW-old", ConnID: "engine", MSISDN: testDest, SourceAddr: "1",
+		RawBody: BuildSubmitSMBody("1", testDest, []byte("hi")), NextAttempt: now.Add(-2 * time.Hour), Deadline: now.Add(-time.Hour),
+		LastError: &smpp.StatusError{Status: 8, TLVs: smpp.TLVSet{smpp.TagNetworkErrorCode: {3, 0, 6}}}}); err != nil {
+		t.Fatal(err)
+	}
+	d := g.collect(1, 5*time.Second)["GW-old"]
+	if d == nil || !strings.Contains(string(d.Payload), "stat:EXPIRED err:006") {
+		t.Errorf("receipt %v", d)
+	}
+	if n := len(sc.submits(testDest)); n != 0 {
+		t.Errorf("sent %d times", n)
+	}
+}
+
+// A held message keeps its rules when its route changes to an ordinary pool.
+func TestHeldMessageAfterARouteChange(t *testing.T) {
+	sc := startDeliveringSMSC(t)
+	sc.plans[testDest] = []answer{{hangUp: true}}
+	g := deliveryGateway(t, sc, SouthboundPoolConfig{})
+	waitUntil(t, "engine bound", func() bool { return g.router.server.GetConnection("engine") != nil })
+	pm := g.router.poolManager
+	if err := pm.Add(context.Background(), &SouthboundPoolConfig{Name: "plain", Host: "127.0.0.1",
+		Port: sc.ln.Addr().(*net.TCPAddr).Port, SystemID: "gw", Connections: 1}); err != nil {
+		t.Fatal(err)
+	}
+	g.router.SetMTRoutes([]*MTRoute{{Prefix: "*", Strategy: "failover", Pools: []RoutePool{{Name: "plain"}}}})
+	if err := g.router.store.EnqueueSubmitRetry(&PendingSubmit{GwMsgID: "GW-1", ConnID: "engine", MSISDN: testDest, SourceAddr: "1",
+		RawBody: BuildSubmitSMBody("1", testDest, []byte("hi")), NextAttempt: time.Now(), Deadline: time.Now().Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	d := g.collect(1, 5*time.Second)["GW-1"]
+	if d == nil || !strings.Contains(string(d.Payload), "stat:UNKNOWN") {
+		t.Errorf("receipt %v", d)
+	}
+}
+
+// Messages to one handset go one after the other, also when they are read from
+// the queue in several batches.
+func TestRetriesToOneHandsetDoNotOverlap(t *testing.T) {
+	r := NewRouter(openTestStore(t), newTestMetrics(), Config{}, openTestStore(t).logger)
+	if !r.startRetrying("+111") || r.startRetrying("111") {
+		t.Error("two workers for one handset")
+	}
+	r.retryHeld([]*PendingSubmit{{GwMsgID: "a", MSISDN: "111", NextAttempt: time.Now(), Deadline: time.Now().Add(time.Hour)}})
+	if n := r.store.PendingSubmitRetryCount(); n != 1 {
+		t.Errorf("%d messages put back, want 1", n)
+	}
+	r.stopRetrying("111")
+	if !r.startRetrying("111") || len(r.handsets) != 1 {
+		t.Error("handset not free again")
+	}
+	r.stopRetrying("111")
+	if len(r.handsets) != 0 || r.retrying != 0 {
+		t.Errorf("left over: %v %d", r.handsets, r.retrying)
 	}
 }

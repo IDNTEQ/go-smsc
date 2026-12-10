@@ -113,7 +113,7 @@ func (r *Router) HandleHTTPSubmit(w http.ResponseWriter, req *http.Request) {
 
 	// Enqueue for southbound forwarding
 	select {
-	case r.forwardCh <- forwardTask{conn: nil, gwMsgID: gwMsgID, destAddr: body.To, sourceAddr: body.From, rawBody: rawBody}:
+	case r.forwardCh <- forwardTask{connID: "rest-api", gwMsgID: gwMsgID, destAddr: body.To, sourceAddr: body.From, rawBody: rawBody}:
 	default:
 		r.enqueueSubmitRetryOrFail(gwMsgID, "rest-api", body.To, body.From, rawBody, 0)
 	}
@@ -190,7 +190,7 @@ func (r *Router) HandleHTTPBatchSubmit(w http.ResponseWriter, req *http.Request)
 		}
 
 		select {
-		case r.forwardCh <- forwardTask{conn: nil, gwMsgID: gwMsgID, destAddr: msg.To, sourceAddr: msg.From, rawBody: rawBody}:
+		case r.forwardCh <- forwardTask{connID: "rest-api", gwMsgID: gwMsgID, destAddr: msg.To, sourceAddr: msg.From, rawBody: rawBody}:
 		default:
 			r.enqueueSubmitRetryOrFail(gwMsgID, "rest-api", msg.To, msg.From, rawBody, 0)
 		}
