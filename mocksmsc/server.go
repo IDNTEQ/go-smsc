@@ -8,6 +8,7 @@ import (
 	"io"
 	"math/rand"
 	"net"
+	"strconv"
 	"sync"
 	"time"
 
@@ -18,7 +19,9 @@ import (
 
 // Config holds settings for the mock SMSC server.
 type Config struct {
+	Host           string // listen address, empty = all
 	Port           int
+	RespDelayMs    int     // above 0: answer submit_sm after this time, as an SMSC that delivers first; the receipt follows at once
 	DLRDelayMs     int     // delay before sending DLR (default 1000)
 	DLRSuccessRate float64 // 0.0-1.0, probability of DELIVRD (default 0.95)
 	EnableMO       bool    // whether to echo back MO responses
@@ -61,7 +64,7 @@ func NewServer(config Config, logger *zap.Logger) *Server {
 
 // Start begins listening for SMPP connections on the configured port.
 func (s *Server) Start() error {
-	addr := fmt.Sprintf(":%d", s.config.Port)
+	addr := net.JoinHostPort(s.config.Host, strconv.Itoa(s.config.Port))
 	listener, err := net.Listen("tcp", addr)
 	if err != nil {
 		return fmt.Errorf("listen on %s: %w", addr, err)
@@ -73,6 +76,9 @@ func (s *Server) Start() error {
 	go s.acceptLoop()
 	return nil
 }
+
+// Store returns the messages received.
+func (s *Server) Store() *MessageStore { return s.store }
 
 // Port returns the TCP port the server is listening on.
 // Useful when Config.Port is 0 (auto-assign).
@@ -286,13 +292,28 @@ func (s *Server) handleConnection(conn net.Conn) {
 				SequenceNumber: pdu.SequenceNumber,
 				Body:           respBody,
 			}
+			success := rand.Float64() < s.config.DLRSuccessRate
+			if s.config.RespDelayMs > 0 {
+				s.wg.Add(1)
+				go func() {
+					defer s.wg.Done()
+					select {
+					case <-s.done:
+						return
+					case <-time.After(time.Duration(s.config.RespDelayMs) * time.Millisecond):
+					}
+					if err := s.writePDU(conn, resp); err == nil {
+						s.sendDLR(conn, messageID, destAddr, success)
+					}
+				}()
+				continue
+			}
 			if err := s.writePDU(conn, resp); err != nil {
 				s.logger.Error("failed to send submit_sm_resp", zap.Error(err))
 				return
 			}
 
 			// Schedule DLR delivery after the configured delay.
-			success := rand.Float64() < s.config.DLRSuccessRate
 			s.wg.Add(1)
 			go func(c net.Conn, mid string, src string, dest string, ok bool) {
 				defer s.wg.Done()
