@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -35,6 +36,13 @@ type Config struct {
 	// Bind
 	BindMode         BindMode // default: BindTransceiver (zero value)
 	InterfaceVersion byte     // default: 0x34 (set in NewClientWithWorkers if 0)
+
+	// ResponseTimeout is how long Submit and SubmitRaw wait for the response
+	// (default 30 s). An SMSC that answers only when the delivery has ended
+	// needs more.
+	ResponseTimeout time.Duration
+	// OnAlert is called for each alert_notification. It must not block.
+	OnAlert func(*Alert)
 }
 
 // SubmitRequest represents an SMS to submit via SMPP.
@@ -69,6 +77,12 @@ type QuerySMResponse struct {
 	MessageState byte
 	ErrorCode    byte
 }
+
+// ErrResponseTimeout means that the SMSC did not answer a submit_sm in time.
+var ErrResponseTimeout = errors.New("submit_sm response timeout")
+
+// connectionLost answers the pending requests of a connection that broke.
+var connectionLost = &PDU{CommandID: CmdGenericNack, CommandStatus: StatusSysErr}
 
 // Client manages an SMPP transceiver connection over raw TCP.
 type Client struct {
@@ -111,6 +125,9 @@ func NewClientWithWorkers(config Config, handler DeliverHandler, deliverWorkers,
 	}
 	if config.InterfaceVersion == 0 {
 		config.InterfaceVersion = 0x34
+	}
+	if config.ResponseTimeout <= 0 {
+		config.ResponseTimeout = 30 * time.Second
 	}
 	if deliverWorkers <= 0 {
 		deliverWorkers = 8
@@ -287,23 +304,29 @@ func (c *Client) Submit(req *SubmitRequest) (*SubmitResponse, error) {
 		return nil, fmt.Errorf("send submit_sm: %w", err)
 	}
 
-	// Wait for submit_sm_resp.
+	return c.awaitSubmitResp(seq, respCh)
+}
+
+// awaitSubmitResp waits for the submit_sm_resp of seq.
+func (c *Client) awaitSubmitResp(seq uint32, respCh chan *PDU) (*SubmitResponse, error) {
+	timeout := time.NewTimer(c.config.ResponseTimeout)
+	defer timeout.Stop()
 	select {
 	case resp := <-respCh:
-		if resp.CommandStatus != StatusOK {
+		if resp == connectionLost {
 			return &SubmitResponse{
-				Error: &StatusError{Command: "submit_sm", Status: resp.CommandStatus},
+				Error: &StatusError{Command: "submit_sm", Status: StatusSysErr, ConnectionLost: true},
 			}, nil
 		}
-		msgID := ParseSubmitSMResp(resp.Body)
-		c.logger.Debug("submit_sm_resp received",
-			zap.String("message_id", msgID),
-			zap.String("msisdn", req.MSISDN),
-		)
-		return &SubmitResponse{MessageID: msgID}, nil
-	case <-time.After(30 * time.Second):
+		if resp.CommandStatus != StatusOK {
+			return &SubmitResponse{
+				Error: &StatusError{Command: "submit_sm", Status: resp.CommandStatus, TLVs: parseSubmitRespTLVs(resp.Body)},
+			}, nil
+		}
+		return &SubmitResponse{MessageID: ParseSubmitSMResp(resp.Body)}, nil
+	case <-timeout.C:
 		c.unregisterPending(seq)
-		return nil, fmt.Errorf("submit_sm response timeout")
+		return nil, ErrResponseTimeout
 	}
 }
 
@@ -334,19 +357,7 @@ func (c *Client) SubmitRaw(body []byte) (*SubmitResponse, error) {
 		return nil, fmt.Errorf("send submit_sm (raw): %w", err)
 	}
 
-	select {
-	case resp := <-respCh:
-		if resp.CommandStatus != StatusOK {
-			return &SubmitResponse{
-				Error: &StatusError{Command: "submit_sm", Status: resp.CommandStatus},
-			}, nil
-		}
-		msgID := ParseSubmitSMResp(resp.Body)
-		return &SubmitResponse{MessageID: msgID}, nil
-	case <-time.After(30 * time.Second):
-		c.unregisterPending(seq)
-		return nil, fmt.Errorf("submit_sm response timeout")
-	}
+	return c.awaitSubmitResp(seq, respCh)
 }
 
 // NegotiatedVersion returns the SMPP interface version negotiated during bind.
@@ -777,6 +788,16 @@ func (c *Client) dispatchPDU(pdu *PDU) {
 		}
 		c.enqueueDeliver(deliverMessage{deliver: d, seqNum: pdu.SequenceNumber})
 
+	case CmdAlertNotification:
+		a, err := ParseAlert(pdu.Body)
+		if err != nil {
+			c.logger.Warn("malformed alert_notification", zap.Error(err))
+			return
+		}
+		if c.config.OnAlert != nil {
+			c.config.OnAlert(a)
+		}
+
 	case CmdEnquireLink:
 		// Respond to enquire_link from SMSC.
 		resp := &PDU{
@@ -918,10 +939,7 @@ func (c *Client) handleDisconnect() {
 	// Drain all pending requests with an error.
 	c.pendingMu.Lock()
 	for seq, ch := range c.pending {
-		ch <- &PDU{
-			CommandID:     CmdGenericNack,
-			CommandStatus: StatusSysErr,
-		}
+		ch <- connectionLost
 		delete(c.pending, seq)
 	}
 	c.pendingMu.Unlock()

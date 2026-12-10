@@ -143,6 +143,7 @@ func run(ctx context.Context, logger *zap.Logger) error {
 	} else if len(poolConfigs) == 0 {
 		logger.Info("No southbound pools configured — create pools via admin UI")
 	}
+	defer router.StopDeliveries() // after the pools are closed, before the store is
 	defer poolManager.Close()
 
 	// Load route tables from Pebble.
@@ -163,6 +164,11 @@ func run(ctx context.Context, logger *zap.Logger) error {
 		return err
 	} else if len(created) > 0 {
 		logger.Info("bootstrap: created northbound client accounts", zap.Strings("system_ids", created))
+	}
+
+	// Before any new message can arrive.
+	if err := router.RecoverDeliveries(); err != nil {
+		logger.Error("cannot recover the deliveries that were in progress", zap.Error(err))
 	}
 
 	// 7. Start northbound listener

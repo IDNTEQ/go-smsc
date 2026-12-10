@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"fmt"
+	"os"
 	"sort"
 	"sync"
 	"time"
@@ -25,6 +26,19 @@ type SouthboundPoolConfig struct {
 	TLSInsecureSkipVerify bool   `json:"tls_insecure_skip_verify"`
 	BindMode              string `json:"bind_mode"`         // "transceiver", "transmitter", "receiver"
 	InterfaceVersion      string `json:"interface_version"` // "3.4" or "5.0"
+
+	// PasswordEnv names an environment variable with the password, so that it
+	// need not be in a file.
+	PasswordEnv string `json:"password_env,omitempty"`
+
+	// ResponseAfterDelivery: the SMSC answers submit_sm when the delivery has
+	// ended, and does not retry. See docs/delivery-retry.md.
+	ResponseAfterDelivery bool  `json:"response_after_delivery,omitempty"`
+	ResponseTimeoutSec    int   `json:"response_timeout_sec,omitempty"` // default 30, or 120 with response_after_delivery
+	RequestAlert          bool  `json:"request_alert,omitempty"`        // ask for an alert when an absent handset is back
+	RetryScheduleSec      []int `json:"retry_schedule_sec,omitempty"`   // default 60, 120, 300, 600, 1800, 3600; the last repeats
+	RetryMaxAgeMin        int   `json:"retry_max_age_min,omitempty"`    // default 1440
+	AlertFallbackMin      int   `json:"alert_fallback_min,omitempty"`   // default 60
 }
 
 // PoolHealth reports the health of a named pool.
@@ -42,6 +56,19 @@ type PoolManager struct {
 	handler    smpp.DeliverHandler
 	logger     *zap.Logger
 	mu         sync.RWMutex
+
+	onAlert        func(*smpp.Alert)
+	onDeliveryPool func(slots int, pol *DeliveryPolicy) // a pool with response_after_delivery was added
+}
+
+// Policy returns the delivery policy of the named pool, nil if it has none.
+func (pm *PoolManager) Policy(name string) *DeliveryPolicy {
+	pm.mu.RLock()
+	defer pm.mu.RUnlock()
+	if cfg := pm.configs[name]; cfg != nil {
+		return cfg.policy()
+	}
+	return nil
 }
 
 // NewPoolManager creates a new PoolManager. The handler is shared across all
@@ -78,6 +105,21 @@ func (pm *PoolManager) Add(ctx context.Context, cfg *SouthboundPoolConfig) error
 
 // addSMPP creates an SMPP pool and registers it.
 func (pm *PoolManager) addSMPP(ctx context.Context, cfg *SouthboundPoolConfig) error {
+	if err := cfg.validateDelivery(); err != nil {
+		return err
+	}
+	pol := cfg.policy()
+	password := cfg.Password
+	if cfg.PasswordEnv != "" {
+		if password = os.Getenv(cfg.PasswordEnv); password == "" {
+			return fmt.Errorf("pool %q: environment variable %s is empty", cfg.Name, cfg.PasswordEnv)
+		}
+	}
+	timeout := time.Duration(cfg.ResponseTimeoutSec) * time.Second
+	if pol != nil {
+		timeout = pol.Timeout
+	}
+
 	// Map string bind mode to smpp.BindMode.
 	var bindMode smpp.BindMode
 	switch cfg.BindMode {
@@ -99,10 +141,16 @@ func (pm *PoolManager) addSMPP(ctx context.Context, cfg *SouthboundPoolConfig) e
 	}
 
 	smppCfg := smpp.Config{
-		Host:                  cfg.Host,
-		Port:                  cfg.Port,
-		SystemID:              cfg.SystemID,
-		Password:              cfg.Password,
+		Host:            cfg.Host,
+		Port:            cfg.Port,
+		SystemID:        cfg.SystemID,
+		Password:        password,
+		ResponseTimeout: timeout,
+		OnAlert: func(a *smpp.Alert) {
+			if pm.onAlert != nil {
+				go pm.onAlert(a)
+			}
+		},
 		SourceAddr:            cfg.SourceAddr,
 		SourceAddrTON:         0x05,
 		SourceAddrNPI:         0x00,
@@ -139,6 +187,9 @@ func (pm *PoolManager) addSMPP(ctx context.Context, cfg *SouthboundPoolConfig) e
 	pm.pools[cfg.Name] = pool
 	pm.submitters[cfg.Name] = sub
 	pm.configs[cfg.Name] = cfg
+	if pol != nil && pm.onDeliveryPool != nil {
+		pm.onDeliveryPool(conns*window, pol)
+	}
 	pm.logger.Info("southbound pool added",
 		zap.String("name", cfg.Name),
 		zap.String("host", cfg.Host),

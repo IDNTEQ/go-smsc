@@ -77,6 +77,9 @@ func newTestMetrics() *Metrics {
 		SubmitRetryTotal: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "test_smscgw_submit_retry_total",
 		}),
+		AlertTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "test_smscgw_alert_total",
+		}, []string{"result"}),
 		CallbackTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "test_smscgw_callback_total",
 		}, []string{"status"}),

@@ -1,0 +1,583 @@
+package gateway
+
+import (
+	"cmp"
+	"errors"
+	"fmt"
+	"math/rand/v2"
+	"strings"
+	"sync"
+	"time"
+
+	"go.uber.org/zap"
+
+	"github.com/idnteq/go-smsc/smpp"
+)
+
+// Most SMSCs accept a message first and report the delivery in a receipt. An
+// SMSC or protocol gateway without a message store can also answer submit_sm
+// only when the delivery has ended. Its response then is the result, and
+// everything an SMSC does with a result is ours: try again later, give up, or
+// leave it alone because nobody knows whether the handset got the message.
+// A pool with response_after_delivery is treated that way (docs/delivery-retry.md).
+
+// statusOutcomeUnknown is the command_status, from the range SMPP reserves for
+// SMSC vendors, for "sent to the handset, but no answer came back".
+const statusOutcomeUnknown uint32 = 0x00000400
+
+// Optional parameter delivery_failure_reason (SMPP 5.0 4.8.4.19).
+const (
+	failureDestUnavailable uint8 = 0
+	failurePermanent       uint8 = 2
+	failureTemporary       uint8 = 3
+)
+
+const (
+	defaultDeliveryWindow  = 1000
+	defaultResponseTimeout = 2 * time.Minute
+	// throttleDelay is the wait after "too many messages in progress".
+	throttleDelay = 5 * time.Second
+	// unroutedDelay is the wait when the pool of a held message is down.
+	unroutedDelay = 30 * time.Second
+	// alertSpread is the time over which messages are spread after an alert.
+	alertSpread = 10 * time.Second
+	// busyDelay is the wait when the previous retries for a handset still run.
+	busyDelay = 15 * time.Second
+	// minRetrying is how many handsets can always be retried at the same time.
+	minRetrying = 64
+	// maxForwardWorkers bounds the goroutines added for delivery pools.
+	maxForwardWorkers = 20000
+)
+
+// defaultPolicy applies to a held message whose route has changed to a pool
+// without a policy.
+var defaultPolicy = (&SouthboundPoolConfig{ResponseAfterDelivery: true}).policy()
+
+var defaultRetrySchedule = []int{60, 120, 300, 600, 1800, 3600}
+
+// DeliveryPolicy says how the results of a pool with response_after_delivery
+// are handled.
+type DeliveryPolicy struct {
+	RequestAlert  bool
+	RetrySchedule []time.Duration // the last one repeats
+	MaxAge        time.Duration
+	AlertFallback time.Duration
+	Timeout       time.Duration
+}
+
+// policy returns the pool's delivery policy, nil for an SMSC that answers
+// before the delivery.
+func (cfg *SouthboundPoolConfig) policy() *DeliveryPolicy {
+	if !cfg.ResponseAfterDelivery {
+		return nil
+	}
+	p := &DeliveryPolicy{
+		RequestAlert:  cfg.RequestAlert,
+		MaxAge:        time.Duration(cmp.Or(cfg.RetryMaxAgeMin, 24*60)) * time.Minute,
+		AlertFallback: time.Duration(cmp.Or(cfg.AlertFallbackMin, 60)) * time.Minute,
+		Timeout:       cmp.Or(time.Duration(cfg.ResponseTimeoutSec)*time.Second, defaultResponseTimeout),
+	}
+	schedule := cfg.RetryScheduleSec
+	if len(schedule) == 0 {
+		schedule = defaultRetrySchedule
+	}
+	for _, s := range schedule {
+		p.RetrySchedule = append(p.RetrySchedule, time.Duration(s)*time.Second)
+	}
+	return p
+}
+
+// validateDelivery checks the settings for response_after_delivery and fills
+// in the defaults that depend on it.
+func (cfg *SouthboundPoolConfig) validateDelivery() error {
+	if !cfg.ResponseAfterDelivery {
+		if cfg.RequestAlert || cfg.RetryScheduleSec != nil || cfg.RetryMaxAgeMin != 0 || cfg.AlertFallbackMin != 0 {
+			return fmt.Errorf("pool %q: request_alert, retry_schedule_sec, retry_max_age_min and alert_fallback_min need response_after_delivery", cfg.Name)
+		}
+		return nil
+	}
+	for _, s := range cfg.RetryScheduleSec {
+		if s <= 0 {
+			return fmt.Errorf("pool %q: retry_schedule_sec must be positive", cfg.Name)
+		}
+	}
+	if cfg.RetryMaxAgeMin < 0 || cfg.AlertFallbackMin < 0 || cfg.ResponseTimeoutSec < 0 {
+		return fmt.Errorf("pool %q: negative time", cfg.Name)
+	}
+	if cfg.InterfaceVersion == "" {
+		cfg.InterfaceVersion = "5.0"
+	}
+	if cfg.InterfaceVersion != "5.0" {
+		// In 3.4 a negative submit_sm_resp has no body, so no reason.
+		return fmt.Errorf("pool %q: response_after_delivery needs interface_version 5.0", cfg.Name)
+	}
+	if cfg.WindowSize <= 0 {
+		cfg.WindowSize = defaultDeliveryWindow
+	}
+	return nil
+}
+
+// outcome is the result of one delivery attempt.
+type outcome int
+
+const (
+	outcomeDelivered outcome = iota
+	outcomeTemporary
+	outcomeThrottled
+	outcomePermanent
+	outcomeUnknown
+)
+
+func (o outcome) String() string {
+	return [...]string{"delivered", "temporary", "throttled", "permanent", "unknown"}[o]
+}
+
+// deliveryOutcome classifies the result of SubmitRaw on a pool whose
+// responses come after the delivery.
+func deliveryOutcome(resp *smpp.SubmitResponse, err error) (outcome, *smpp.StatusError) {
+	if errors.Is(err, smpp.ErrResponseTimeout) {
+		return outcomeUnknown, nil
+	}
+	if err != nil {
+		return outcomeTemporary, nil // not sent
+	}
+	if resp.Error == nil {
+		return outcomeDelivered, nil
+	}
+	var se *smpp.StatusError
+	if !errors.As(resp.Error, &se) {
+		return outcomeUnknown, nil
+	}
+	switch {
+	case se.ConnectionLost, se.Status == statusOutcomeUnknown:
+		return outcomeUnknown, se
+	case se.Status == smpp.StatusThrottled, se.Status == smpp.StatusMsgQFull:
+		return outcomeThrottled, se
+	}
+	if reason, ok := se.TLVs.GetUint8(smpp.TagDeliveryFailureReason); ok {
+		switch reason {
+		case failureDestUnavailable, failureTemporary:
+			return outcomeTemporary, se
+		case failurePermanent:
+			return outcomePermanent, se
+		}
+		// The status decides about the rest. "Destination address invalid" is
+		// also for a handset without SMS, which TS 23.040 calls temporary.
+	}
+	if se.Transient() {
+		return outcomeTemporary, se
+	}
+	return outcomePermanent, se
+}
+
+// deliverSouth sends a message to a pool with a delivery policy and handles
+// the result.
+func (r *Router) deliverSouth(sub Submitter, pol *DeliveryPolicy, p *PendingSubmit) {
+	p.RawBody = r.withAlertRequest(p, pol)
+	p.setDeadline(pol)
+	if time.Now().After(p.Deadline) {
+		r.giveUp(p, "EXPIRED", p.LastError, "validity period over")
+		return
+	}
+	start := r.startAttempt(p.MSISDN)
+	sent := *p
+	sent.Sent = true
+	r.recordDelivery(&sent)
+	resp, release, err := r.submitSouth(sub, p.MSISDN, p.RawBody)
+	defer release()
+	result, se := deliveryOutcome(resp, err)
+
+	if result == outcomeDelivered {
+		r.endAttempt(p.MSISDN, start)
+		sent.SmscMsgID = resp.MessageID
+		r.recordDelivery(&sent)
+		r.delivered(&sent)
+		return
+	}
+
+	reason := ""
+	switch {
+	case se != nil:
+		reason = se.Error()
+	case err != nil:
+		reason = err.Error()
+	default:
+		reason = resp.Error.Error()
+	}
+	r.metrics.SubmitTotal.WithLabelValues("failed_" + result.String()).Inc()
+	r.logger.Info("delivery failed",
+		zap.String("gw_msg_id", p.GwMsgID),
+		zap.String("dest", p.MSISDN),
+		zap.Stringer("outcome", result),
+		zap.String("reason", reason),
+	)
+
+	delay := throttleDelay
+	switch result {
+	case outcomePermanent:
+		r.giveUp(p, "UNDELIV", se, reason)
+	case outcomeUnknown:
+		// A second copy of a SIM OTA packet is a replay, and a second copy of a
+		// text annoys. The sender decides.
+		r.giveUp(p, "UNKNOWN", se, reason)
+	case outcomeTemporary:
+		delay = pol.RetrySchedule[min(p.RetryCount, len(pol.RetrySchedule)-1)]
+		p.RetryCount++
+		if se != nil {
+			p.LastError = se
+			if set, _ := se.TLVs.GetUint8(smpp.TagDPFResult); set == 1 {
+				// The network tells us when the handset is back. The timer is
+				// only there for an alert that gets lost.
+				delay = max(delay, pol.AlertFallback)
+			}
+		}
+		fallthrough
+	case outcomeThrottled:
+		r.holdSubmit(p, delay, reason)
+	}
+	if r.endAttempt(p.MSISDN, start) {
+		// The handset came back while this attempt was still running.
+		r.releaseHeld(p.MSISDN)
+	}
+}
+
+// delivered handles the success of a message.
+func (r *Router) delivered(p *PendingSubmit) {
+	corr, ok := r.gwCorrelation.Get(p.GwMsgID)
+	if !ok {
+		corr = &correlation{GwMsgID: p.GwMsgID, NorthConnID: p.ConnID, MSISDN: p.MSISDN, SubmittedAt: time.Now()}
+	}
+	r.forwarded(corr, p.SmscMsgID, p.SourceAddr, p.RawBody)
+}
+
+// giveUp ends a message with a receipt.
+func (r *Router) giveUp(p *PendingSubmit, stat string, se *smpp.StatusError, reason string) {
+	f := failureReceipt(stat, se, reason)
+	ended := *p
+	ended.Final = &f
+	r.recordDelivery(&ended)
+	r.sendFinalReceipt(p.ConnID, p.GwMsgID, p.MSISDN, p.SourceAddr, f)
+}
+
+// recordDelivery stores how far a delivery has come, for RecoverDeliveries.
+func (r *Router) recordDelivery(p *PendingSubmit) {
+	if r.store == nil {
+		return
+	}
+	if err := r.store.RecordDelivery(p); err != nil {
+		r.logger.Error("cannot record a delivery", zap.String("gw_msg_id", p.GwMsgID), zap.Error(err))
+	}
+}
+
+// setDeadline sets, on the first attempt, until when the message is retried:
+// the end of its validity_period, but not longer than the pool allows.
+func (p *PendingSubmit) setDeadline(pol *DeliveryPolicy) {
+	if !p.Deadline.IsZero() {
+		return
+	}
+	now := time.Now()
+	p.Deadline = now.Add(pol.MaxAge)
+	if end, ok := smpp.ValidityEnd(p.RawBody, now); ok && end.Before(p.Deadline) {
+		p.Deadline = end
+	}
+}
+
+// holdSubmit queues a message for its next attempt after about delay, or ends
+// it if that is past its deadline.
+func (r *Router) holdSubmit(p *PendingSubmit, delay time.Duration, reason string) {
+	p.NextAttempt = time.Now().Add(delay + rand.N(delay/5+1))
+	if r.store == nil || p.NextAttempt.After(p.Deadline) {
+		r.giveUp(p, "EXPIRED", p.LastError, reason)
+		return
+	}
+	if err := r.store.EnqueueSubmitRetry(p); err != nil {
+		r.logger.Error("cannot store a message for its next attempt", zap.String("gw_msg_id", p.GwMsgID), zap.Error(err))
+		r.giveUp(p, "UNDELIV", p.LastError, reason)
+		return
+	}
+	_ = r.store.UpdateMessageLog(p.GwMsgID, func(e *MessageLogEntry) { e.Reason = reason })
+	if p.ConnID == "rest-api" {
+		_ = r.store.UpdateMessageStatus(p.GwMsgID, func(st *MessageStatus) { st.Status, st.Reason = "waiting", reason })
+	}
+	r.logger.Info("message held for its next attempt",
+		zap.String("gw_msg_id", p.GwMsgID),
+		zap.Int("attempts", p.RetryCount),
+		zap.Time("next_attempt", p.NextAttempt),
+	)
+}
+
+// withAlertRequest returns the message with set_dpf according to the first of
+// these that says something: the message itself, the account, the pool.
+func (r *Router) withAlertRequest(p *PendingSubmit, pol *DeliveryPolicy) []byte {
+	tlvs, err := smpp.SubmitTLVs(p.RawBody)
+	if err != nil || tlvs.Has(smpp.TagSetDPF) {
+		return p.RawBody
+	}
+	want := pol.RequestAlert
+	if r.server != nil {
+		if c := r.server.GetConnection(p.ConnID); c != nil && c.ConnConfig() != nil && c.ConnConfig().RequestAlert != nil {
+			want = *c.ConnConfig().RequestAlert
+		}
+	}
+	var v byte
+	if want {
+		v = 1
+	}
+	return smpp.AppendTLV(p.RawBody, smpp.TagSetDPF, []byte{v})
+}
+
+// HandleAlert is called for an alert_notification: the handset can be reached
+// again, so the messages held for it are due.
+func (r *Router) HandleAlert(a *smpp.Alert) {
+	if !a.Available || r.store == nil {
+		return
+	}
+	r.stateMu.Lock()
+	h := r.handsets[waitKeyDigits(a.SourceAddr)]
+	if h != nil {
+		h.alertAt = time.Now() // deliverSouth looks at it after the attempt
+	}
+	r.stateMu.Unlock()
+	result := "released"
+	if r.releaseHeld(a.SourceAddr) == 0 && h == nil {
+		result = "nothing_held"
+	}
+	r.metrics.AlertTotal.WithLabelValues(result).Inc()
+}
+
+// releaseHeld makes the messages held for a handset due within alertSpread.
+func (r *Router) releaseHeld(msisdn string) int {
+	n, err := r.store.ReleaseSubmitRetries(msisdn, time.Now().Add(rand.N(alertSpread)))
+	if err != nil {
+		r.logger.Error("alert: cannot release held messages", zap.String("msisdn", msisdn), zap.Error(err))
+	}
+	r.logger.Info("handset is back", zap.String("msisdn", msisdn), zap.Int("messages", n))
+	return n
+}
+
+// handset is a handset that messages are being delivered to.
+type handset struct {
+	attempts int
+	retrying bool      // retryHeld works on its messages
+	alertAt  time.Time // last alert
+}
+
+// handsetLocked returns the state of a handset. The caller holds stateMu.
+func (r *Router) handsetLocked(msisdn string) *handset {
+	key := waitKeyDigits(msisdn)
+	h := r.handsets[key]
+	if h == nil {
+		if r.handsets == nil {
+			r.handsets = map[string]*handset{}
+		}
+		h = &handset{}
+		r.handsets[key] = h
+	}
+	return h
+}
+
+// dropHandsetLocked forgets a handset that nothing is going on with.
+func (r *Router) dropHandsetLocked(msisdn string, h *handset) {
+	if h.attempts == 0 && !h.retrying {
+		delete(r.handsets, waitKeyDigits(msisdn))
+	}
+}
+
+func (r *Router) startAttempt(msisdn string) time.Time {
+	r.stateMu.Lock()
+	defer r.stateMu.Unlock()
+	r.handsetLocked(msisdn).attempts++
+	return time.Now()
+}
+
+// endAttempt returns whether an alert came since the attempt started.
+func (r *Router) endAttempt(msisdn string, start time.Time) bool {
+	r.stateMu.Lock()
+	defer r.stateMu.Unlock()
+	h := r.handsetLocked(msisdn)
+	h.attempts--
+	r.dropHandsetLocked(msisdn, h)
+	return !h.alertAt.Before(start)
+}
+
+// resolveSouth finds the way south for a destination. If the pool that should
+// take the message is down, sub is nil and pol the policy of that pool.
+func (r *Router) resolveSouth(dest string) (sub Submitter, pol *DeliveryPolicy) {
+	if r.poolManager == nil || r.mtRoutes == nil {
+		return r.southbound, nil
+	}
+	if s, name, err := r.mtRoutes.Resolve(dest, r.poolManager); err == nil && s != nil {
+		return s, r.poolManager.Policy(name)
+	}
+	if r.southbound != nil {
+		return r.southbound, nil
+	}
+	for _, name := range r.mtRoutes.PoolsFor(dest) {
+		if pol = r.poolManager.Policy(name); pol != nil {
+			break
+		}
+	}
+	return nil, pol
+}
+
+// retryHeld runs the due messages in the background: a delivery can take
+// minutes. Messages to one handset go one after the other, because it takes
+// one at a time. What cannot start now goes back into the queue.
+func (r *Router) retryHeld(due []*PendingSubmit) {
+	perHandset := map[string][]*PendingSubmit{}
+	for _, p := range due {
+		key := waitKeyDigits(p.MSISDN)
+		perHandset[key] = append(perHandset[key], p)
+	}
+	for msisdn, list := range perHandset {
+		if !r.startRetrying(msisdn) {
+			for _, p := range list {
+				p.NextAttempt = time.Now().Add(busyDelay + rand.N(busyDelay))
+				if err := r.store.EnqueueSubmitRetry(p); err != nil {
+					r.logger.Error("cannot put a message back", zap.String("gw_msg_id", p.GwMsgID), zap.Error(err))
+				}
+			}
+			continue
+		}
+		go func() {
+			defer r.stopRetrying(msisdn)
+			for _, p := range list {
+				if !r.beginDelivery() {
+					return // still recorded as active, RecoverDeliveries takes it up
+				}
+				r.retrySubmit(p)
+				r.deliveries.Done()
+			}
+		}()
+	}
+}
+
+// startRetrying returns false if the handset's messages are already being
+// retried or too many handsets are.
+func (r *Router) startRetrying(msisdn string) bool {
+	r.stateMu.Lock()
+	defer r.stateMu.Unlock()
+	h := r.handsetLocked(msisdn)
+	if h.retrying || r.retrying >= max(minRetrying, r.deliveryWorkers) {
+		r.dropHandsetLocked(msisdn, h)
+		return false
+	}
+	h.retrying = true
+	r.retrying++
+	return true
+}
+
+func (r *Router) stopRetrying(msisdn string) {
+	r.stateMu.Lock()
+	defer r.stateMu.Unlock()
+	h := r.handsetLocked(msisdn)
+	h.retrying = false
+	r.retrying--
+	r.dropHandsetLocked(msisdn, h)
+}
+
+// beginDelivery counts a delivery in. It returns false when the gateway stops.
+func (r *Router) beginDelivery() bool {
+	r.stateMu.Lock()
+	defer r.stateMu.Unlock()
+	if r.stopped {
+		return false
+	}
+	r.deliveries.Add(1)
+	return true
+}
+
+// StopDeliveries starts no more deliveries and waits for the results of those
+// in progress to be stored. Close the pools first and the store afterwards.
+func (r *Router) StopDeliveries() {
+	r.stateMu.Lock()
+	r.stopped = true
+	r.stateMu.Unlock()
+	r.deliveries.Wait()
+}
+
+// RecoverDeliveries ends what was in progress when the gateway stopped without
+// StopDeliveries. A message that was not sent yet is queued again. If the
+// result was known it is reported, possibly for the second time. The outcome of
+// any other message that was sent is unknown. Call it before the first message
+// can arrive.
+func (r *Router) RecoverDeliveries() error {
+	active, err := r.store.ActiveDeliveries()
+	for _, p := range active {
+		switch {
+		case p.Final != nil:
+			r.sendFinalReceipt(p.ConnID, p.GwMsgID, p.MSISDN, p.SourceAddr, *p.Final)
+		case p.SmscMsgID != "":
+			r.delivered(p)
+		case p.Sent:
+			r.giveUp(p, "UNKNOWN", nil, "the SMSC gateway restarted during the delivery")
+		default:
+			if p.NextAttempt.IsZero() {
+				p.NextAttempt = time.Now()
+			}
+			if err := r.store.EnqueueSubmitRetry(p); err != nil {
+				return err
+			}
+			continue
+		}
+		r.store.EndDelivery(p)
+	}
+	return err
+}
+
+// addForwardWorkers makes room for the messages a delivery pool can have in
+// progress: each one keeps a forward worker busy until its response comes.
+func (r *Router) addForwardWorkers(n int) {
+	r.stateMu.Lock()
+	defer r.stateMu.Unlock()
+	n = min(n, maxForwardWorkers-r.deliveryWorkers)
+	if n <= 0 {
+		return
+	}
+	r.deliveryWorkers += n
+	r.StartForwardWorkers(n)
+}
+
+// finalReceipt is the content of a receipt the router makes itself.
+type finalReceipt struct {
+	Stat   string
+	Err    string // three characters
+	Reason string
+	TLVs   smpp.TLVSet
+}
+
+// failureReceipt builds the receipt for a message that is given up. se is the
+// last response, if there was one.
+func failureReceipt(stat string, se *smpp.StatusError, reason string) finalReceipt {
+	f := finalReceipt{Stat: stat, Err: "001", Reason: reason}
+	if se == nil {
+		return f
+	}
+	f.Err = fmt.Sprintf("%03X", se.Status&0xFFF)
+	if nec, ok := se.TLVs[smpp.TagNetworkErrorCode]; ok && len(nec) == 3 {
+		f.Err = fmt.Sprintf("%03d", (int(nec[1])<<8|int(nec[2]))%1000)
+	}
+	// What is also defined for a receipt goes on to the engine: the network
+	// error and the vendor parameters, e.g. the handset's SMS-DELIVER-REPORT.
+	f.TLVs = smpp.TLVSet{}
+	for tag, v := range se.TLVs {
+		if tag == smpp.TagNetworkErrorCode || (tag >= 0x1400 && tag <= 0x3FFF) {
+			f.TLVs[tag] = v
+		}
+	}
+	return f
+}
+
+// waitKeyDigits is the form in which handset numbers are compared: an SMSC may
+// write the same number with or without a plus sign.
+func waitKeyDigits(msisdn string) string { return strings.TrimPrefix(msisdn, "+") }
+
+// deliveryState is embedded in Router.
+type deliveryState struct {
+	stateMu         sync.Mutex
+	deliveryWorkers int
+	stopped         bool
+	deliveries      sync.WaitGroup
+	handsets        map[string]*handset // by waitKeyDigits
+	retrying        int                 // handsets with retrying set
+}

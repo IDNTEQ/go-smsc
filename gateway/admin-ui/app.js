@@ -484,6 +484,7 @@ function ConnConfigsPage() {
     const [bindTransceiver, setBindTransceiver] = useState(true);
     const [bindTransmitter, setBindTransmitter] = useState(true);
     const [bindReceiver, setBindReceiver] = useState(true);
+    const [clientAlert, setClientAlert] = useState('');
 
     const resetForm = () => {
         setEditing(null);
@@ -503,6 +504,7 @@ function ConnConfigsPage() {
         setBindTransceiver(true);
         setBindTransmitter(true);
         setBindReceiver(true);
+        setClientAlert('');
     };
 
     const refresh = useCallback(() => {
@@ -537,6 +539,7 @@ function ConnConfigsPage() {
             setForceSourceAddr(cfg.force_source_addr || '');
             setAllowedSourceAddrs(arrayToText(cfg.allowed_source_addrs));
             setMaxBinds(String(cfg.max_binds || 0));
+            setClientAlert(cfg.request_alert == null ? '' : String(cfg.request_alert));
             const modes = cfg.allowed_bind_modes || [];
             setBindTransceiver(modes.length === 0 || modes.includes('transceiver'));
             setBindTransmitter(modes.length === 0 || modes.includes('transmitter'));
@@ -568,6 +571,7 @@ function ConnConfigsPage() {
             allowed_source_addrs: textToArray(allowedSourceAddrs),
             max_binds: parseInt(maxBinds) || 0,
             allowed_bind_modes: modes,
+            ...(clientAlert ? { request_alert: clientAlert === 'true' } : {}),
         };
 
         try {
@@ -632,6 +636,13 @@ function ConnConfigsPage() {
                         <input type="number" value=${maxBinds} min="0"
                                placeholder="0 = unlimited"
                                onInput=${e => setMaxBinds(e.target.value)} />
+                    </label>
+                    <label>Alert when an absent handset is back
+                        <select value=${clientAlert} onChange=${e => setClientAlert(e.target.value)}>
+                            <option value="">As set for the bind</option>
+                            <option value="true">Ask for it</option>
+                            <option value="false">Do not ask</option>
+                        </select>
                     </label>
                     <label>Default Source Addr
                         <input type="text" value=${defaultSourceAddr}
@@ -787,12 +798,15 @@ function BindsPage() {
     const [bindMode, setBindMode] = useState('transceiver');
     const [interfaceVersion, setInterfaceVersion] = useState('3.4');
     const [tlsEnabled, setTlsEnabled] = useState(false);
+    const [afterDelivery, setAfterDelivery] = useState(false);
+    const [requestAlert, setRequestAlert] = useState(false);
 
     const resetForm = () => {
         setName(''); setHost(''); setPort('2775'); setSystemId('');
         setPassword(''); setSourceAddr(''); setConnections('2');
         setWindowSize('10'); setBindMode('transceiver');
         setInterfaceVersion('3.4'); setTlsEnabled(false);
+        setAfterDelivery(false); setRequestAlert(false);
     };
 
     const refresh = useCallback(() => {
@@ -820,6 +834,8 @@ function BindsPage() {
                 bind_mode: bindMode,
                 interface_version: interfaceVersion,
                 tls_enabled: tlsEnabled,
+                response_after_delivery: afterDelivery,
+                request_alert: afterDelivery && requestAlert,
             };
             await api('POST', '/admin/api/pools', body);
             showToast('Bind created');
@@ -904,6 +920,20 @@ function BindsPage() {
                         <input type="checkbox" checked=${tlsEnabled}
                                onChange=${e => setTlsEnabled(e.target.checked)} />
                         TLS Enabled
+                    </label>
+                    <label class="checkbox-label">
+                        <input type="checkbox" checked=${afterDelivery}
+                               onChange=${e => {
+                                   setAfterDelivery(e.target.checked);
+                                   setInterfaceVersion(e.target.checked ? '5.0' : '3.4');
+                                   setWindowSize(e.target.checked ? '1000' : '10');
+                               }} />
+                        The SMSC answers after the delivery and does not retry
+                    </label>
+                    <label class="checkbox-label">
+                        <input type="checkbox" checked=${requestAlert} disabled=${!afterDelivery}
+                               onChange=${e => setRequestAlert(e.target.checked)} />
+                        Ask for an alert when an absent handset is back
                     </label>
                 </div>
                 <button type="submit">Create Bind</button>
