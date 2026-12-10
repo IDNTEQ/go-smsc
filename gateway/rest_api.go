@@ -76,16 +76,11 @@ func (r *Router) HandleHTTPSubmit(w http.ResponseWriter, req *http.Request) {
 	}
 	r.gwCorrelation.Set(gwMsgID, corr)
 
-	// Store submit record in Pebble
-	if r.store != nil {
-		_ = r.store.StoreSubmit(&SubmitRecord{
-			GwMsgID:     gwMsgID,
-			NorthConnID: "rest-api",
-			MSISDN:      body.To,
-			SourceAddr:  body.From,
-			Payload:     rawBody,
-			SubmittedAt: time.Now(),
-		})
+	// What is accepted must survive a crash.
+	stored := &PendingSubmit{GwMsgID: gwMsgID, ConnID: "rest-api", MSISDN: body.To, SourceAddr: body.From, RawBody: rawBody, EnqueuedAt: time.Now()}
+	if err := r.recordDelivery(stored); err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "cannot store the message"})
+		return
 	}
 
 	// Write durable status for REST query lifecycle tracking.
@@ -112,7 +107,7 @@ func (r *Router) HandleHTTPSubmit(w http.ResponseWriter, req *http.Request) {
 	}
 
 	// Enqueue for southbound forwarding
-	r.enqueueForward(forwardTask{connID: "rest-api", gwMsgID: gwMsgID, destAddr: body.To, sourceAddr: body.From, rawBody: rawBody})
+	r.enqueueForward(forwardTask{msg: stored})
 
 	r.metrics.SubmitTotal.WithLabelValues("rest_accepted").Inc()
 
@@ -158,12 +153,10 @@ func (r *Router) HandleHTTPBatchSubmit(w http.ResponseWriter, req *http.Request)
 		}
 		r.gwCorrelation.Set(gwMsgID, corr)
 
-		if r.store != nil {
-			_ = r.store.StoreSubmit(&SubmitRecord{
-				GwMsgID: gwMsgID, NorthConnID: "rest-api",
-				MSISDN: msg.To, SourceAddr: msg.From,
-				Payload: rawBody, SubmittedAt: time.Now(),
-			})
+		stored := &PendingSubmit{GwMsgID: gwMsgID, ConnID: "rest-api", MSISDN: msg.To, SourceAddr: msg.From, RawBody: rawBody, EnqueuedAt: time.Now()}
+		if err := r.recordDelivery(stored); err != nil {
+			results = append(results, SMSSubmitResponse{ID: gwMsgID, Status: "failed", To: msg.To, Reference: msg.Reference})
+			continue
 		}
 
 		// Write durable status for REST query lifecycle tracking.
@@ -185,7 +178,7 @@ func (r *Router) HandleHTTPBatchSubmit(w http.ResponseWriter, req *http.Request)
 			})
 		}
 
-		r.enqueueForward(forwardTask{connID: "rest-api", gwMsgID: gwMsgID, destAddr: msg.To, sourceAddr: msg.From, rawBody: rawBody})
+		r.enqueueForward(forwardTask{msg: stored})
 
 		results = append(results, SMSSubmitResponse{ID: gwMsgID, Status: "accepted", To: msg.To, Reference: msg.Reference})
 	}
@@ -227,17 +220,6 @@ func (r *Router) HandleHTTPQuery(w http.ResponseWriter, req *http.Request) {
 				resp["smsc_msg_id"] = st.SmscMsgID
 			}
 			writeJSON(w, http.StatusOK, resp)
-			return
-		}
-	}
-
-	// Fallback: check Pebble gw:{id} for pre-forward state.
-	if r.store != nil {
-		record, err := r.store.GetSubmitByGwID(id)
-		if err == nil && record != nil {
-			writeJSON(w, http.StatusOK, map[string]any{
-				"id": id, "status": "pending", "to": record.MSISDN,
-			})
 			return
 		}
 	}

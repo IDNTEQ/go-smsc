@@ -23,7 +23,6 @@ type SubmitRecord struct {
 	GwMsgID     string    `json:"gw_msg_id"`   // Gateway-generated ID (sent to engine)
 	SmscMsgID   string    `json:"smsc_msg_id"` // Downstream SMSC ID (for DLR correlation)
 	NorthConnID string    `json:"north_conn_id"`
-	OrigSeqNum  uint32    `json:"orig_seq_num"`
 	MSISDN      string    `json:"msisdn"`
 	SourceAddr  string    `json:"source_addr"`
 	Payload     []byte    `json:"payload"`
@@ -67,11 +66,10 @@ type PendingDeliver struct {
 // MessageStore provides disk-backed message storage using Pebble.
 // Key namespaces:
 //   - "msg:{smppMsgID}"                  -> SubmitRecord (message cache)
-//   - "gw:{gwMsgID}"                     -> SubmitRecord (pre-ACK crash recovery)
 //   - "retry:{timestamp}:{id}"          -> PendingDeliver (northbound retry queue)
 //   - "submit-retry:{due}:{id}"         -> PendingSubmit (southbound retry queue)
 //   - "submit-wait:{msisdn}:{id}"       -> key of a held message in the retry queue
-//   - "submit-active:{id}"              -> PendingSubmit a delivery policy is working on
+//   - "submit-active:{id}"              -> PendingSubmit an accepted message that is not in the retry queue and has no result yet
 //
 // Counts are approximate; atomic counters track entry counts so
 // MessageCount()/PendingRetryCount() are O(1) instead of full prefix scans.
@@ -80,7 +78,7 @@ type MessageStore struct {
 	logger *zap.Logger
 
 	// Incremental counters -- updated on write/delete, read via Load().
-	msgCount         atomic.Int64 // msg: + gw: entries (approximate)
+	msgCount         atomic.Int64 // msg: entries (approximate)
 	retryCount       atomic.Int64 // retry: entries (approximate)
 	submitRetryCount atomic.Int64 // submit-retry: entries (approximate)
 	logCount         atomic.Int64 // log: entries (approximate)
@@ -89,27 +87,12 @@ type MessageStore struct {
 	// exclude each other.
 	submitRetryMu sync.Mutex
 
-	// Async batch writer channel. Writes are buffered and flushed periodically.
-	writeCh chan writeOp
-	stopCh  chan struct{}
-
-	// closed is set to true before stopCh is closed, so that StoreSubmit
-	// can avoid sending on writeCh after the batch writer has exited.
-	closed atomic.Bool
-
-	// writerWg tracks the batchWriteLoop goroutine so Close() can wait
-	// for a clean drain before closing the database.
-	writerWg sync.WaitGroup
+	unsynced atomic.Bool // there are writes for syncLoop
+	stop     chan struct{}
+	syncer   sync.WaitGroup
 }
 
-// writeOp represents a single key-value write for the async batch writer.
-type writeOp struct {
-	key  []byte
-	data []byte
-}
-
-// NewMessageStore opens a Pebble database at the given directory and starts
-// the background batch writer goroutine.
+// NewMessageStore opens a Pebble database at the given directory.
 func NewMessageStore(dataDir string, logger *zap.Logger) (*MessageStore, error) {
 	opts := &pebble.Options{
 		// Use modest cache; most reads are hot-path lookups that hit block cache
@@ -122,59 +105,48 @@ func NewMessageStore(dataDir string, logger *zap.Logger) (*MessageStore, error) 
 		return nil, fmt.Errorf("open pebble store at %s: %w", dataDir, err)
 	}
 
-	s := &MessageStore{
-		db:      db,
-		logger:  logger,
-		writeCh: make(chan writeOp, 4096),
-		stopCh:  make(chan struct{}),
-	}
-	s.writerWg.Add(1)
-	go s.batchWriteLoop()
+	s := &MessageStore{db: db, logger: logger, stop: make(chan struct{})}
+	s.syncer.Add(1)
+	go s.syncLoop()
 	return s, nil
 }
 
-// StoreSubmit persists a submit record. A record keyed by the gateway id
-// (written on the submit hot path) goes through the batch writer: buffered in
-// a channel and flushed in batches by the background goroutine. A record
-// keyed by the SMSC id is written synchronously (see below).
+// syncInterval is how much of the last writes a crash can lose. Pebble keeps
+// up to 32 KB of them in memory until something asks for a sync.
+const syncInterval = 10 * time.Millisecond
+
+// syncLoop brings the writes of the delivery records to the disk.
+func (s *MessageStore) syncLoop() {
+	defer s.syncer.Done()
+	ticker := time.NewTicker(syncInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			if s.unsynced.Swap(false) {
+				if err := s.db.LogData(nil, pebble.Sync); err != nil {
+					s.logger.Error("cannot sync the store", zap.Error(err))
+				}
+			}
+		case <-s.stop:
+			return
+		}
+	}
+}
+
+// StoreSubmit persists the record of a submit the SMSC accepted, by the id it
+// gave. It is written at once: the router publishes the correlation after it,
+// and the receipt's DeleteSubmit must not be overtaken.
 func (s *MessageStore) StoreSubmit(record *SubmitRecord) error {
 	data, err := json.Marshal(record)
 	if err != nil {
 		return fmt.Errorf("marshal submit record: %w", err)
 	}
-	// Key by SMSC message ID when known (for DLR lookup), otherwise by
-	// gateway message ID (pre-downstream-ACK crash recovery).
-	var key []byte
-	if record.SmscMsgID != "" {
-		key = []byte("msg:" + record.SmscMsgID)
-	} else {
-		key = []byte("gw:" + record.GwMsgID)
+	if err := s.db.Set([]byte("msg:"+record.SmscMsgID), data, pebble.NoSync); err != nil {
+		return err
 	}
-
-	// A record keyed by the SMSC id is written at once: the router publishes
-	// the correlation after it, and the receipt's DeleteSubmit (synchronous)
-	// must not be overtaken by a queued write. If the store is shutting down,
-	// write synchronously to avoid sending on the (possibly closed) writeCh.
-	if record.SmscMsgID != "" || s.closed.Load() {
-		if err := s.db.Set(key, data, pebble.NoSync); err != nil {
-			return err
-		}
-		s.msgCount.Add(1)
-		return nil
-	}
-
-	select {
-	case s.writeCh <- writeOp{key: key, data: data}:
-		s.msgCount.Add(1)
-		return nil
-	default:
-		// Channel full -- fall back to synchronous write.
-		if err := s.db.Set(key, data, pebble.NoSync); err != nil {
-			return err
-		}
-		s.msgCount.Add(1)
-		return nil
-	}
+	s.msgCount.Add(1)
+	return nil
 }
 
 // GetSubmit retrieves a submit record by SMPP message ID.
@@ -196,39 +168,9 @@ func (s *MessageStore) GetSubmit(smppMsgID string) (*SubmitRecord, error) {
 	return &record, nil
 }
 
-// GetSubmitByGwID retrieves a submit record by gateway message ID.
-// Used for crash recovery when the downstream SMSC ID is not yet known.
-func (s *MessageStore) GetSubmitByGwID(gwMsgID string) (*SubmitRecord, error) {
-	key := []byte("gw:" + gwMsgID)
-	data, closer, err := s.db.Get(key)
-	if err != nil {
-		if err == pebble.ErrNotFound {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("get submit record by gw ID: %w", err)
-	}
-	defer func() { _ = closer.Close() }()
-
-	var record SubmitRecord
-	if err := json.Unmarshal(data, &record); err != nil {
-		return nil, fmt.Errorf("unmarshal submit record: %w", err)
-	}
-	return &record, nil
-}
-
 // DeleteSubmit removes a submit record keyed by SMSC message ID.
 func (s *MessageStore) DeleteSubmit(smscMsgID string) error {
 	key := []byte("msg:" + smscMsgID)
-	if err := s.db.Delete(key, pebble.NoSync); err != nil {
-		return err
-	}
-	s.msgCount.Add(-1)
-	return nil
-}
-
-// DeleteSubmitByGwID removes a submit record keyed by gateway message ID.
-func (s *MessageStore) DeleteSubmitByGwID(gwMsgID string) error {
-	key := []byte("gw:" + gwMsgID)
 	if err := s.db.Delete(key, pebble.NoSync); err != nil {
 		return err
 	}
@@ -319,12 +261,26 @@ func (p *PendingSubmit) retryKeys() (queue, wait []byte) {
 func (p *PendingSubmit) activeKey() []byte { return []byte("submit-active:" + p.GwMsgID) }
 
 // RecordDelivery records how far the delivery has come, for ActiveDeliveries.
+// That a message is about to be sent is on the disk when this returns:
+// otherwise a crash could lead to a second copy.
 func (s *MessageStore) RecordDelivery(p *PendingSubmit) error {
-	return s.SetJSON(string(p.activeKey()), p)
+	data, err := json.Marshal(p)
+	if err != nil {
+		return fmt.Errorf("marshal pending submit: %w", err)
+	}
+	opts := pebble.NoSync
+	if p.Sent && p.SmscMsgID == "" && p.Final == nil {
+		opts = pebble.Sync
+	}
+	s.unsynced.Store(true)
+	return s.db.Set(p.activeKey(), data, opts)
 }
 
 // EndDelivery removes the record of RecordDelivery or DrainSubmitRetries.
-func (s *MessageStore) EndDelivery(p *PendingSubmit) { _ = s.DeleteKey(string(p.activeKey())) }
+func (s *MessageStore) EndDelivery(gwMsgID string) {
+	s.unsynced.Store(true)
+	_ = s.DeleteKey(string((&PendingSubmit{GwMsgID: gwMsgID}).activeKey()))
+}
 
 // ActiveDeliveries returns the messages that were being delivered when the
 // gateway stopped. Call it before the first delivery.
@@ -341,7 +297,8 @@ func (s *MessageStore) ActiveDeliveries() ([]*PendingSubmit, error) {
 	return out, err
 }
 
-// EnqueueSubmitRetry stores a failed southbound submit for later retry.
+// EnqueueSubmitRetry puts a message into the retry queue. Its active record
+// ends in the same write.
 func (s *MessageStore) EnqueueSubmitRetry(pending *PendingSubmit) error {
 	data, err := json.Marshal(pending)
 	if err != nil {
@@ -353,8 +310,9 @@ func (s *MessageStore) EnqueueSubmitRetry(pending *PendingSubmit) error {
 	_ = batch.Set(key, data, nil)
 	if wait != nil {
 		_ = batch.Set(wait, key, nil)
-		_ = batch.Delete(pending.activeKey(), nil)
 	}
+	_ = batch.Delete(pending.activeKey(), nil)
+	s.unsynced.Store(true)
 	if err := batch.Commit(pebble.NoSync); err != nil {
 		return err
 	}
@@ -398,8 +356,9 @@ func (s *MessageStore) ReleaseSubmitRetries(msisdn string, due time.Time) (int, 
 	return n, batch.Commit(pebble.NoSync)
 }
 
-// DrainSubmitRetries returns up to limit submit retries that are due and
-// deletes them using a Pebble batch. Pass limit <= 0 for unlimited.
+// DrainSubmitRetries takes up to limit submit retries that are due out of the
+// queue. They are recorded as active in the same write, until EndDelivery or
+// EnqueueSubmitRetry. Pass limit <= 0 for unlimited.
 func (s *MessageStore) DrainSubmitRetries(limit int) ([]*PendingSubmit, error) {
 	s.submitRetryMu.Lock()
 	defer s.submitRetryMu.Unlock()
@@ -436,11 +395,15 @@ func (s *MessageStore) DrainSubmitRetries(limit int) ([]*PendingSubmit, error) {
 		_ = batch.Delete(keyCopy, pebble.NoSync)
 		if _, wait := pending.retryKeys(); wait != nil {
 			_ = batch.Delete(wait, pebble.NoSync)
-			_ = batch.Set(pending.activeKey(), val, pebble.NoSync)
 		}
+		_ = batch.Set(pending.activeKey(), val, pebble.NoSync)
 		deleted++
 	}
+	if deleted == 0 {
+		return nil, nil
+	}
 
+	s.unsynced.Store(true)
 	if err := batch.Commit(pebble.NoSync); err != nil {
 		return nil, fmt.Errorf("commit submit retry drain batch: %w", err)
 	}
@@ -459,7 +422,7 @@ func (s *MessageStore) PendingSubmitRetryCount() int {
 	return int(s.submitRetryCount.Load())
 }
 
-// Cleanup removes submit records older than ttl from both msg: and gw: prefixes
+// Cleanup removes submit records older than ttl
 // using a Pebble batch for efficient deletion.
 func (s *MessageStore) Cleanup(ttl time.Duration) (int, error) {
 	cutoff := time.Now().Add(-ttl)
@@ -469,8 +432,8 @@ func (s *MessageStore) Cleanup(ttl time.Duration) (int, error) {
 
 	logDeleted := 0
 
-	// Scan key prefixes: msg:{smscMsgID}, gw:{gwMsgID}, status:{gwMsgID}, log:{ts}:{id}, logidx:{id}.
-	for _, prefix := range []string{"msg:", "gw:", "status:", "log:", "logidx:"} {
+	// Scan key prefixes: msg:{smscMsgID}, status:{gwMsgID}, log:{ts}:{id}, logidx:{id}.
+	for _, prefix := range []string{"msg:", "status:", "log:", "logidx:"} {
 		iter, err := s.db.NewIter(&pebble.IterOptions{
 			LowerBound: []byte(prefix),
 			UpperBound: []byte(prefix + "\xff"),
@@ -572,100 +535,11 @@ func (s *MessageStore) MessageCount() int {
 	return int(s.msgCount.Load())
 }
 
-// batchWriteLoop is the background goroutine that drains the writeCh and
-// commits writes in batches. Flushes every 500 items or every 10ms,
-// whichever comes first.
-//
-// On shutdown (stopCh closed), the loop drains all remaining items from
-// writeCh, closes writeCh itself, flushes the final batch, and signals
-// completion via writerWg.
-func (s *MessageStore) batchWriteLoop() {
-	defer s.writerWg.Done()
-
-	const maxBatch = 500
-	ticker := time.NewTicker(10 * time.Millisecond)
-	defer ticker.Stop()
-
-	batch := s.db.NewBatch()
-	count := 0
-
-	flush := func() {
-		if count == 0 {
-			return
-		}
-		if err := batch.Commit(pebble.NoSync); err != nil {
-			s.logger.Error("batch write commit failed", zap.Error(err))
-		}
-		batch.Reset()
-		count = 0
-	}
-
-	for {
-		select {
-		case op, ok := <-s.writeCh:
-			if !ok {
-				flush()
-				_ = batch.Close()
-				return
-			}
-			_ = batch.Set(op.key, op.data, pebble.NoSync)
-			count++
-			if count >= maxBatch {
-				flush()
-			}
-		case <-ticker.C:
-			flush()
-		case <-s.stopCh:
-			// Drain remaining writes from the channel, then close it.
-			// At this point s.closed is true, so no new sends will arrive.
-			for {
-				select {
-				case op, ok := <-s.writeCh:
-					if !ok {
-						// Channel was already closed (should not happen, but handle gracefully).
-						flush()
-						_ = batch.Close()
-						return
-					}
-					_ = batch.Set(op.key, op.data, pebble.NoSync)
-					count++
-				default:
-					// Channel drained. Close it and flush the final batch.
-					close(s.writeCh)
-					flush()
-					_ = batch.Close()
-					return
-				}
-			}
-		}
-	}
-}
-
-// Close stops the batch writer and closes the Pebble database.
-//
-// Shutdown sequence:
-//  1. Set closed flag so new StoreSubmit calls fall back to synchronous writes.
-//  2. Close stopCh to tell batchWriteLoop to drain and exit.
-//  3. Wait for batchWriteLoop to finish (writerWg) -- no sleep hack needed.
-//  4. Close the Pebble database.
+// Close closes the Pebble database.
 func (s *MessageStore) Close() error {
-	// Mark as closed first so StoreSubmit stops sending to writeCh.
-	s.closed.Store(true)
-
-	select {
-	case <-s.stopCh:
-		// Already closed.
-	default:
-		close(s.stopCh)
-	}
-
-	// Wait for batchWriteLoop to drain and exit cleanly.
-	s.writerWg.Wait()
-
-	if s.db != nil {
-		return s.db.Close()
-	}
-	return nil
+	close(s.stop)
+	s.syncer.Wait()
+	return s.db.Close()
 }
 
 // SetJSON stores a JSON-serialized value under the given key.

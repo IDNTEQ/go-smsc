@@ -4,10 +4,14 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
 
+	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest"
 
 	"github.com/idnteq/go-smsc/smpp"
@@ -58,10 +62,12 @@ func forwardQueueRouter(t *testing.T, south *countingSubmitter, cfg Config) *Rou
 	return r
 }
 
-func forward(r *Router, n int) {
-	body := binary.BigEndian.AppendUint32(nil, uint32(n))
-	r.enqueueForward(forwardTask{connID: "engine", gwMsgID: fmt.Sprint("GW-", n), destAddr: fmt.Sprint(99900000 + n), rawBody: body})
+func testMessage(n int) *PendingSubmit {
+	return &PendingSubmit{GwMsgID: fmt.Sprint("GW-", n), ConnID: "engine", MSISDN: fmt.Sprint(99900000 + n),
+		RawBody: binary.BigEndian.AppendUint32(nil, uint32(n)), EnqueuedAt: time.Now()}
 }
+
+func forward(r *Router, n int) { r.enqueueForward(forwardTask{msg: testMessage(n)}) }
 
 // What does not fit in the forward queue follows as fast as the SMSC takes it,
 // once each, and does not use up its retries.
@@ -91,4 +97,163 @@ func TestFailedSubmitWaits(t *testing.T) {
 	if wait := south.sent[1][1].Sub(south.sent[1][0]); wait < 300*time.Millisecond {
 		t.Fatalf("sent again after %s", wait)
 	}
+}
+
+// fileSubmitter accepts messages and notes each one in a file first, so that
+// another process can see what was sent.
+type fileSubmitter struct {
+	countingSubmitter
+	f *os.File
+}
+
+func (s *fileSubmitter) SubmitRaw(body []byte) (*smpp.SubmitResponse, error) {
+	if _, err := s.f.Write(body); err != nil {
+		return nil, err
+	}
+	return s.countingSubmitter.SubmitRaw(body)
+}
+
+const crashMessages = 3000
+
+// TestCrashHelper is the process that TestNoMessageIsLostInACrash kills. It
+// takes messages from the store and sends them until then.
+func TestCrashHelper(t *testing.T) {
+	dir := os.Getenv("CRASH_DIR")
+	if dir == "" {
+		t.Skip("only for TestNoMessageIsLostInACrash")
+	}
+	f, err := os.Create(filepath.Join(dir, "sent"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := NewMessageStore(filepath.Join(dir, "store"), zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := NewRouter(store, newTestMetrics(), Config{ForwardQueueSize: 500}, zap.NewNop())
+	r.SetSouthboundSubmitter(&fileSubmitter{countingSubmitter{sent: map[uint32][]time.Time{}}, f})
+	for n := range crashMessages { // the first 500 wait in the queue, the others in the store
+		p := testMessage(n)
+		if err := r.recordDelivery(p); err != nil { // as when a message is accepted
+			t.Fatal(err)
+		}
+		r.enqueueForward(forwardTask{msg: p})
+	}
+	r.StartForwardWorkers(5)
+	r.RunSubmitRetryLoop(context.Background(), time.Millisecond)
+}
+
+func TestNoMessageIsLostInACrash(t *testing.T) {
+	dir := t.TempDir()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestCrashHelper$")
+	cmd.Env = append(os.Environ(), "CRASH_DIR="+dir)
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	sentBytes := func() int64 {
+		info, err := os.Stat(filepath.Join(dir, "sent"))
+		if err != nil {
+			return 0
+		}
+		return info.Size()
+	}
+	// By now most of the queue came from the store.
+	waitUntil(t, "a part of the messages sent", func() bool { return sentBytes() >= 4*crashMessages/3 })
+	if err := cmd.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	_ = cmd.Wait()
+	before, err := os.ReadFile(filepath.Join(dir, "sent"))
+	if err != nil || len(before) >= 4*crashMessages {
+		t.Fatalf("%d octets sent before the crash, %v", len(before), err)
+	}
+
+	store, err := NewMessageStore(filepath.Join(dir, "store"), zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	south := restartRouter(t, store)
+	copies := map[uint32]int{}
+	for b := before; len(b) >= 4; b = b[4:] {
+		copies[binary.BigEndian.Uint32(b)]++
+	}
+	waitUntil(t, "nothing left", func() bool { return len(activeIDs(t, store)) == 0 })
+	south.mu.Lock()
+	defer south.mu.Unlock()
+	for n, at := range south.sent {
+		copies[n] += len(at)
+	}
+	twice := 0
+	for _, n := range copies {
+		twice += n - 1
+	}
+	// The results of the last milliseconds are lost, so these are sent again.
+	t.Logf("%d sent before the crash, %d of them sent again", len(before)/4, twice)
+	if len(copies) != crashMessages || twice > crashMessages/10 {
+		t.Fatalf("%d of %d messages sent, %d of them twice", len(copies), crashMessages, twice)
+	}
+}
+
+// What waits in the forward queue when the gateway stops is sent after the
+// next start, once.
+func TestStopWithABacklog(t *testing.T) {
+	const messages = 1000
+	store := openTestStore(t)
+	first := &countingSubmitter{sent: map[uint32][]time.Time{}}
+	r := NewRouter(store, newTestMetrics(), Config{ForwardQueueSize: 300}, zaptest.NewLogger(t))
+	r.SetSouthboundSubmitter(first)
+	for n := range messages {
+		p := testMessage(n)
+		if err := r.recordDelivery(p); err != nil {
+			t.Fatal(err)
+		}
+		r.enqueueForward(forwardTask{msg: p})
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { r.RunSubmitRetryLoop(ctx, time.Millisecond); close(done) }()
+	r.StartForwardWorkers(3)
+	waitUntil(t, "messages from the store sent", func() bool { return first.total() > 400 })
+	cancel()
+	r.StopDeliveries()
+	<-done
+	if first.total() == messages {
+		t.Fatal("no backlog")
+	}
+
+	second := restartRouter(t, store)
+	waitUntil(t, "the rest sent", func() bool { return first.total()+second.total() >= messages && len(activeIDs(t, store)) == 0 })
+	for n := range uint32(messages) {
+		if got := len(first.sent[n]) + len(second.sent[n]); got != 1 {
+			t.Fatalf("message %d sent %d times", n, got)
+		}
+	}
+}
+
+// restartRouter starts a gateway on the store that another one left.
+func restartRouter(t *testing.T, store *MessageStore) *countingSubmitter {
+	t.Helper()
+	south := &countingSubmitter{sent: map[uint32][]time.Time{}}
+	r := NewRouter(store, newTestMetrics(), Config{ForwardQueueSize: 300}, zap.NewNop())
+	r.SetSouthboundSubmitter(south)
+	if err := r.RecoverDeliveries(); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(func() { cancel(); r.StopDeliveries() })
+	r.StartForwardWorkers(20)
+	go r.RunSubmitRetryLoop(ctx, time.Millisecond)
+	return south
+}
+
+// activeIDs returns the messages of the store that have no result yet.
+func activeIDs(t *testing.T, store *MessageStore) []string {
+	var ids []string
+	for _, prefix := range []string{"submit-active:", "submit-retry:"} {
+		if err := store.ScanPrefix(prefix, func(key string, _ []byte) error { ids = append(ids, key); return nil }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return ids
 }

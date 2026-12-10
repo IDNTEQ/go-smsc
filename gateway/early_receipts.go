@@ -270,6 +270,7 @@ func (r *Router) routeRefusedReceipt(e *earlyReceipt, smscID string, rs *rejecte
 		zap.String("status", e.status),
 	)
 	r.routeReceipt(e.d, e.start, smscID, e.status, &correlation{GwMsgID: rs.gwMsgID, NorthConnID: rs.connID, MSISDN: rs.destAddr})
+	r.endDelivery(rs.gwMsgID)
 }
 
 func (r *Router) dropUnknownReceipt(d *smpp.Deliver, smscID, status string, held time.Duration) {

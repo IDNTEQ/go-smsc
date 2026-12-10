@@ -91,6 +91,19 @@ time: a window of 10 and 2 seconds per delivery give 5 messages per second, a wi
 Messages that come in faster than they can be delivered wait in the store. They follow as soon as
 there is room.
 
+## Stop and crash
+
+An accepted message stays in the store until its result is stored there, also while it waits in
+memory for its turn. After a stop or a crash the gateway sends what was not sent yet. For a message
+that was being delivered it depends on the pool:
+
+- With `response_after_delivery` the outcome is unknown: the sender gets a receipt with `UNKNOWN`
+  and the message is not sent again.
+- Other pools send it again, as they do when a submit gets no answer. The SMSC can then have two
+  copies.
+
+The store is written to the disk every 10 ms. A crash can lose what was accepted in that time.
+
 ## Metrics
 
 - `smscgw_submit_total{status="failed_temporary|failed_throttled|failed_permanent|failed_unknown"}`
