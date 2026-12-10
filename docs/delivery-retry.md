@@ -44,8 +44,9 @@ Set `response_after_delivery` on the pool for such a system. All other pools wor
 | Still failing at the end of the retry time | Receipt with `EXPIRED` and the last error |
 
 The optional parameter `delivery_failure_reason` decides between temporary and permanent: 0
-(destination unavailable) and 3 (temporary network error) are temporary, 1 and 2 permanent.
-Without it the `command_status` decides, in the same way as for other pools.
+(destination unavailable) and 3 (temporary network error) are temporary, 2 (permanent network
+error) is permanent. With 1 (destination address invalid) or without it the `command_status`
+decides, in the same way as for other pools.
 
 If the route of a waiting message changes to another pool, the message keeps these rules.
 

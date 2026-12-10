@@ -272,6 +272,25 @@ func TestOtherSMSCsRetryAfterALostConnection(t *testing.T) {
 	}
 }
 
+func TestDeliveryFailureReasonAndStatus(t *testing.T) {
+	for _, c := range []struct {
+		reason byte
+		status uint32
+		want   outcome
+	}{
+		{0, smpp.StatusSubmitFail, outcomeTemporary},
+		{3, smpp.StatusSubmitFail, outcomeTemporary},
+		{2, smpp.StatusSysErr, outcomePermanent},
+		{1, smpp.StatusSysErr, outcomeTemporary}, // a handset without SMS
+		{1, smpp.StatusInvDstAdr, outcomePermanent},
+	} {
+		e := &smpp.StatusError{Status: c.status, TLVs: smpp.TLVSet{smpp.TagDeliveryFailureReason: {c.reason}}}
+		if o, _ := deliveryOutcome(&smpp.SubmitResponse{Error: e}, nil); o != c.want {
+			t.Errorf("reason %d status %#x: %v, want %v", c.reason, c.status, o, c.want)
+		}
+	}
+}
+
 func TestDeliveryThrottledDoesNotUseUpTheSchedule(t *testing.T) {
 	o, _ := deliveryOutcome(&smpp.SubmitResponse{Error: &smpp.StatusError{Status: smpp.StatusThrottled}}, nil)
 	if o != outcomeThrottled {
