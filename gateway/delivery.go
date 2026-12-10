@@ -28,6 +28,7 @@ const statusOutcomeUnknown uint32 = 0x00000400
 // Optional parameter delivery_failure_reason (SMPP 5.0 4.8.4.19).
 const (
 	failureDestUnavailable uint8 = 0
+	failurePermanent       uint8 = 2
 	failureTemporary       uint8 = 3
 )
 
@@ -154,10 +155,14 @@ func deliveryOutcome(resp *smpp.SubmitResponse, err error) (outcome, *smpp.Statu
 		return outcomeThrottled, se
 	}
 	if reason, ok := se.TLVs.GetUint8(smpp.TagDeliveryFailureReason); ok {
-		if reason == failureDestUnavailable || reason == failureTemporary {
+		switch reason {
+		case failureDestUnavailable, failureTemporary:
 			return outcomeTemporary, se
+		case failurePermanent:
+			return outcomePermanent, se
 		}
-		return outcomePermanent, se
+		// The status decides about the rest. "Destination address invalid" is
+		// also for a handset without SMS, which TS 23.040 calls temporary.
 	}
 	if se.Transient() {
 		return outcomeTemporary, se
