@@ -1,0 +1,88 @@
+# Retries when the SMSC does not store messages
+
+Most SMSCs accept a message at once, try to deliver it for hours, and send a receipt at the end.
+Some systems do not: a protocol gateway in front of a mobile network tries the delivery once and
+answers `submit_sm` with the result. It has no message store, so keeping the message and trying
+again is up to the sender.
+
+Set `response_after_delivery` on the pool for such a system. All other pools work as before.
+
+```json
+{
+  "name": "network",
+  "host": "127.0.0.1",
+  "port": 2775,
+  "system_id": "smsc",
+  "password_env": "NETWORK_SMPP_PASSWORD",
+  "connections": 1,
+  "response_after_delivery": true,
+  "request_alert": true
+}
+```
+
+| Field | Default | Meaning |
+|-------|---------|---------|
+| `response_after_delivery` | `false` | The response is the result of the delivery |
+| `response_timeout_sec` | `120` (other pools: `30`) | How long to wait for a response |
+| `window_size` | `1000` (other pools: `10`) | Messages in progress per connection |
+| `interface_version` | `5.0` (other pools: `3.4`) | SMPP 5.0 allows the reason in a negative response |
+| `retry_schedule_sec` | `[60, 120, 300, 600, 1800, 3600]` | Wait before each new attempt; the last value repeats |
+| `retry_max_age_min` | `1440` | Give up after this time, or at the end of the message's `validity_period` if that comes first |
+| `request_alert` | `false` | Ask to be told when an absent handset is back |
+| `alert_fallback_min` | `60` | Try again after this time when an alert was promised but did not come |
+| `password_env` | | Environment variable with the password (any pool) |
+
+## Results
+
+| Response | What the gateway does |
+|----------|-----------------------|
+| Success | `forwarded`; the receipt follows as usual |
+| Temporary failure | Keeps the message and tries again on the schedule |
+| `ESME_RTHROTTLED`, `ESME_RMSGQFUL` | Tries again after 5 seconds; does not count as an attempt |
+| Permanent failure | Receipt with `UNDELIV` |
+| Outcome unknown | Receipt with `UNKNOWN`; the message is not sent again |
+| Still failing at the end of the retry time | Receipt with `EXPIRED` and the last error |
+
+The optional parameter `delivery_failure_reason` decides between temporary and permanent: 0
+(destination unavailable) and 3 (temporary network error) are temporary, 1 and 2 permanent.
+Without it the `command_status` decides, in the same way as for other pools.
+
+The outcome is unknown when the message may have reached the handset but no result came back: the
+response timed out, the connection broke, the gateway restarted, or the SMSC answered with
+`command_status` 0x00000400. A second copy of a SIM OTA command is a replay, so the gateway leaves
+the decision to the application.
+
+Receipts that the gateway creates for a failed message carry the network error in `err` and
+`network_error_code`, and any vendor parameters (0x1400 to 0x3FFF) of the response. The text of the
+error is in the message log, in `reason` of `GET /api/v1/sms/{id}`, and in the log file.
+
+## Alerts
+
+A mobile network can report when a handset that was switched off, out of coverage or out of memory
+is back. This costs extra signalling for each failed message, so it is off by default. The first of
+these that is set decides:
+
+1. `set_dpf` (0x0421) in the client's `submit_sm`, or `request_alert` in the REST request
+2. `request_alert` of the client account
+3. `request_alert` of the pool
+
+If the response says that the alert is set (`dpf_result` 1), the message waits for it, with
+`alert_fallback_min` as the safety net. On `alert_notification` the messages for that number are
+sent within about 10 seconds, one after the other. The start is spread at random, so that many
+handsets coming back together do not cause a burst. An alert also releases messages that did not
+ask for one.
+
+## Throughput
+
+With answers after the delivery, throughput per connection is the window divided by the delivery
+time: a window of 10 and 2 seconds per delivery give 5 messages per second, a window of 1000 gives
+500. The gateway adds forward workers to match the window of these pools.
+
+Messages due for a new attempt are read every `GW_SUBMIT_RETRY_INTERVAL_SEC` (10) seconds, at most
+`GW_SUBMIT_RETRY_DRAIN_LIMIT` (100) at a time. Raise the limit if more than 10 messages per second
+have to be retried.
+
+## Metrics
+
+- `smscgw_submit_total{status="failed_temporary|failed_throttled|failed_permanent|failed_unknown"}`
+- `smscgw_alert_total{result="released|nothing_held"}`

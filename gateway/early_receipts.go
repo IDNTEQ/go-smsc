@@ -26,7 +26,8 @@ import (
 // accepted submit from being taken for a refused submit to the same address.
 
 // maxSubmitInProgress bounds how long a held receipt waits on for a submit
-// in progress (SubmitRaw waits 30 s for the SMSC's response at most).
+// in progress (SubmitRaw waits 30 s for the SMSC's response at most, longer for
+// a pool with response_after_delivery: see allowSubmitTime).
 const maxSubmitInProgress = 35 * time.Second
 
 // maxEarlyReceipts bounds the receipts held at once; beyond it a receipt with
@@ -51,11 +52,20 @@ type earlyReceipts struct {
 	// Submits on their way south (SubmitRaw running), by handset address:
 	// a held failure receipt for that address may be one of theirs.
 	inflight map[string]int
+	// maxInProgress is maxSubmitInProgress or more.
+	maxInProgress time.Duration
+}
+
+// allowSubmitTime: a submit may wait this long for its response.
+func (e *earlyReceipts) allowSubmitTime(d time.Duration) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.maxInProgress = max(e.maxInProgress, d+5*time.Second)
 }
 
 func newEarlyReceipts() *earlyReceipts {
 	return &earlyReceipts{byID: make(map[string]*earlyReceipt), recording: make(map[string]struct{}),
-		inflight: make(map[string]int)}
+		inflight: make(map[string]int), maxInProgress: maxSubmitInProgress}
 }
 
 // submitSouth sends a submit south. Until the caller calls release (after it
@@ -192,7 +202,7 @@ func (r *Router) expireEarlyReceipt(smscID string, e *earlyReceipt) {
 // the router is handling: its SMSC id is being recorded, or a submit to its
 // handset is on its way south. Such a receipt waits on. Needs early.mu.
 func (r *Router) mayBeOwnLocked(smscID string, e *earlyReceipt) bool {
-	if time.Since(e.start) > r.earlyReceiptWait+maxSubmitInProgress {
+	if time.Since(e.start) > r.earlyReceiptWait+r.early.maxInProgress {
 		return false // no submit takes that long: other traffic, not its own
 	}
 	if _, busy := r.early.recording[smscID]; busy {

@@ -1,0 +1,512 @@
+package gateway
+
+import (
+	"context"
+	"encoding/binary"
+	"fmt"
+	"io"
+	"net"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/idnteq/go-smsc/smpp"
+)
+
+// deliveringSMSC answers submit_sm with the result of the delivery, as a
+// protocol gateway without a message store does.
+type deliveringSMSC struct {
+	ln    net.Listener
+	mu    sync.Mutex
+	conn  net.Conn
+	got   []submitted
+	plans map[string][]answer // destination -> answers, the last one repeats
+}
+
+type submitted struct {
+	dest string
+	tlvs smpp.TLVSet
+	at   time.Time
+}
+
+type answer struct {
+	status uint32
+	tlvs   smpp.TLVSet
+	silent bool // no response
+	hangUp bool // close the connection instead
+}
+
+var (
+	absentAlertSet = answer{status: smpp.StatusSysErr, tlvs: smpp.TLVSet{
+		smpp.TagDeliveryFailureReason:    {0},
+		smpp.TagDPFResult:                {1},
+		smpp.TagNetworkErrorCode:         {3, 0, 6},
+		smpp.TagAdditionalStatusInfoText: []byte("absent subscriber\x00"),
+	}}
+	delivered = answer{}
+)
+
+func startDeliveringSMSC(t *testing.T) *deliveringSMSC {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &deliveringSMSC{ln: ln, plans: map[string][]answer{}}
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go s.serve(c)
+		}
+	}()
+	t.Cleanup(func() { _ = ln.Close() })
+	return s
+}
+
+func (s *deliveringSMSC) write(c net.Conn, cmd, status, seq uint32, body []byte) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, _ = c.Write(smpp.EncodePDU(&smpp.PDU{CommandID: cmd, CommandStatus: status, SequenceNumber: seq, Body: body}))
+}
+
+func (s *deliveringSMSC) serve(c net.Conn) {
+	defer func() { _ = c.Close() }()
+	hdr := make([]byte, 16)
+	for {
+		if _, err := io.ReadFull(c, hdr); err != nil {
+			return
+		}
+		body := make([]byte, binary.BigEndian.Uint32(hdr)-16)
+		if _, err := io.ReadFull(c, body); err != nil {
+			return
+		}
+		seq := binary.BigEndian.Uint32(hdr[12:])
+		switch binary.BigEndian.Uint32(hdr[4:]) {
+		case smpp.CmdBindTransceiver:
+			s.mu.Lock()
+			s.conn = c
+			s.mu.Unlock()
+			s.write(c, smpp.CmdBindTransceiverResp, 0, seq, []byte("fake\x00"))
+		case smpp.CmdEnquireLink:
+			s.write(c, smpp.CmdEnquireLinkResp, 0, seq, nil)
+		case smpp.CmdSubmitSM:
+			src, dst, _, _ := smpp.ParseDeliverSM(body)
+			tlvs, _ := smpp.SubmitTLVs(body)
+			s.mu.Lock()
+			s.got = append(s.got, submitted{dst, tlvs, time.Now()})
+			id := fmt.Sprintf("D-%d", len(s.got))
+			var a answer
+			if plan := s.plans[dst]; len(plan) > 0 {
+				a = plan[0]
+				if len(plan) > 1 {
+					s.plans[dst] = plan[1:]
+				}
+			}
+			s.mu.Unlock()
+			switch {
+			case a.silent:
+			case a.hangUp:
+				return
+			case a.status != 0:
+				s.write(c, smpp.CmdSubmitSMResp, a.status, seq, append([]byte{0}, a.tlvs.Encode()...))
+			default:
+				s.write(c, smpp.CmdSubmitSMResp, 0, seq, append([]byte(id), 0))
+				s.write(c, smpp.CmdDeliverSM, 0, 1000+seq, receipt(dst, src, id, "DELIVRD", nil))
+			}
+		}
+	}
+}
+
+// alert sends an alert_notification.
+func (s *deliveringSMSC) alert(msisdn string, status byte) {
+	body := append([]byte{1, 1}, append([]byte(msisdn), 0, 0, 0)...)
+	body = append(body, "gw\x00"...)
+	body = smpp.AppendTLV(body, smpp.TagMSAvailabilityStatus, []byte{status})
+	s.mu.Lock()
+	c := s.conn
+	s.mu.Unlock()
+	s.write(c, smpp.CmdAlertNotification, 0, 1, body)
+}
+
+func (s *deliveringSMSC) submits(dest string) []submitted {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []submitted
+	for _, m := range s.got {
+		if m.dest == dest {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// deliveryGateway starts a gateway in front of sc. tick runs the retry loop.
+func deliveryGateway(t *testing.T, sc *deliveringSMSC, pool SouthboundPoolConfig) *receiptGateway {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	pool.Name, pool.Host, pool.Port = "sb", "127.0.0.1", sc.ln.Addr().(*net.TCPAddr).Port
+	pool.SystemID, pool.Password, pool.Connections = "gw", "pw", 1
+	pool.ResponseAfterDelivery = true
+	return startReceiptGateway(t, ctx, Config{MaxSubmitRetries: 3, RejectReceiptWaitMs: 200, SubmitRetryDrainLimit: 100},
+		func(r *Router) {
+			pm := NewPoolManager(r.HandleDeliver, r.logger)
+			r.SetPoolManager(pm)
+			// the order of main: pools, deliveries, store
+			t.Cleanup(r.StopDeliveries)
+			t.Cleanup(cancel)
+			if err := pm.Add(ctx, &pool); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(pm.Close)
+			r.SetMTRoutes([]*MTRoute{{Prefix: "*", Strategy: "failover", Pools: []RoutePool{{Name: "sb"}}}})
+			go r.RunSubmitRetryLoop(ctx, 50*time.Millisecond)
+		})
+}
+
+func waitUntil(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(15 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timeout: %s", what)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+const testDest = "99910000101"
+
+func TestDeliveryTemporaryFailureIsRetriedOnSchedule(t *testing.T) {
+	sc := startDeliveringSMSC(t)
+	busy := answer{status: smpp.StatusSysErr, tlvs: smpp.TLVSet{smpp.TagDeliveryFailureReason: {3}}}
+	sc.plans[testDest] = []answer{busy, busy, delivered}
+	g := deliveryGateway(t, sc, SouthboundPoolConfig{RetryScheduleSec: []int{1, 2}})
+
+	id := g.submit(t, testDest)
+	got := g.collect(1, 10*time.Second)
+	if d := got[id]; d == nil || !strings.Contains(string(d.Payload), "stat:DELIVRD") {
+		t.Fatalf("receipts %v", got)
+	}
+	s := sc.submits(testDest)
+	if len(s) != 3 {
+		t.Fatalf("%d attempts, want 3", len(s))
+	}
+	if d := s[1].at.Sub(s[0].at); d < time.Second || d > 2*time.Second {
+		t.Errorf("second attempt after %v", d)
+	}
+	if d := s[2].at.Sub(s[1].at); d < 2*time.Second || d > 3*time.Second {
+		t.Errorf("third attempt after %v", d)
+	}
+}
+
+func TestDeliveryPermanentFailureKeepsTheReason(t *testing.T) {
+	sc := startDeliveringSMSC(t)
+	// delivery_failure_reason decides, also against the command_status
+	sc.plans[testDest] = []answer{{status: smpp.StatusSysErr, tlvs: smpp.TLVSet{
+		smpp.TagDeliveryFailureReason:    {2},
+		smpp.TagNetworkErrorCode:         {3, 0, 32},
+		smpp.TagAdditionalStatusInfoText: []byte("SIM rejected the message\x00"),
+		0x1400:                           {0x00, 0xd5, 0x00},
+	}}}
+	g := deliveryGateway(t, sc, SouthboundPoolConfig{RetryScheduleSec: []int{1}})
+	id := g.submit(t, testDest)
+	d := g.collect(1, 5*time.Second)[id]
+	if d == nil || !strings.Contains(string(d.Payload), "stat:UNDELIV err:032") {
+		t.Fatalf("receipt %v", d)
+	}
+	if string(d.TLVs[0x1400]) != "\x00\xd5\x00" || string(d.TLVs[smpp.TagNetworkErrorCode]) != "\x03\x00\x20" {
+		t.Errorf("TLVs %v", d.TLVs)
+	}
+	if d.TLVs.Has(smpp.TagAdditionalStatusInfoText) || d.TLVs.Has(smpp.TagDeliveryFailureReason) {
+		t.Errorf("response-only TLVs in the receipt: %v", d.TLVs)
+	}
+	log, err := g.router.store.QueryMessages(MessageFilter{})
+	if err != nil || len(log) != 1 || !strings.Contains(log[0].Reason, "SIM rejected the message") {
+		t.Errorf("log %+v %v", log, err)
+	}
+	time.Sleep(1500 * time.Millisecond)
+	if n := len(sc.submits(testDest)); n != 1 {
+		t.Errorf("%d attempts, want 1", n)
+	}
+}
+
+// A message whose outcome is unknown may have been delivered, so it is not sent again.
+func TestDeliveryUnknownOutcomeIsNotResent(t *testing.T) {
+	for name, a := range map[string]answer{
+		"status":          {status: statusOutcomeUnknown},
+		"no response":     {silent: true},
+		"connection lost": {hangUp: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			sc := startDeliveringSMSC(t)
+			sc.plans[testDest] = []answer{a}
+			g := deliveryGateway(t, sc, SouthboundPoolConfig{RetryScheduleSec: []int{1}, ResponseTimeoutSec: 1})
+			id := g.submit(t, testDest)
+			d := g.collect(1, 5*time.Second)[id]
+			if d == nil || !strings.Contains(string(d.Payload), "stat:UNKNOWN") {
+				t.Fatalf("receipt %v", d)
+			}
+			time.Sleep(1500 * time.Millisecond)
+			if n := len(sc.submits(testDest)); n != 1 {
+				t.Errorf("%d attempts, want 1", n)
+			}
+		})
+	}
+}
+
+// Without response_after_delivery nothing changes: a broken connection is retried.
+func TestOtherSMSCsRetryAfterALostConnection(t *testing.T) {
+	resp := &smpp.SubmitResponse{Error: &smpp.StatusError{Status: smpp.StatusSysErr, ConnectionLost: true}}
+	if se := resp.Error.(*smpp.StatusError); !se.Transient() {
+		t.Error("not transient")
+	}
+	cfg := SouthboundPoolConfig{Name: "other", WindowSize: 0}
+	if err := cfg.validateDelivery(); err != nil || cfg.policy() != nil || cfg.WindowSize != 0 || cfg.InterfaceVersion != "" {
+		t.Errorf("config changed: %+v %v", cfg, err)
+	}
+}
+
+func TestDeliveryThrottledDoesNotUseUpTheSchedule(t *testing.T) {
+	o, _ := deliveryOutcome(&smpp.SubmitResponse{Error: &smpp.StatusError{Status: smpp.StatusThrottled}}, nil)
+	if o != outcomeThrottled {
+		t.Errorf("outcome %v", o)
+	}
+}
+
+func TestAlertReleasesTheHeldMessages(t *testing.T) {
+	const other = "99910000102"
+	sc := startDeliveringSMSC(t)
+	sc.plans[testDest] = []answer{absentAlertSet, absentAlertSet, delivered}
+	sc.plans[other] = []answer{absentAlertSet, delivered}
+	g := deliveryGateway(t, sc, SouthboundPoolConfig{RetryScheduleSec: []int{1}, RequestAlert: true})
+
+	g.submit(t, testDest)
+	g.submit(t, testDest)
+	g.submit(t, other)
+	waitUntil(t, "messages held", func() bool { return g.router.store.PendingSubmitRetryCount() == 3 })
+	for _, m := range sc.submits(testDest) {
+		if v, _ := m.tlvs.GetUint8(smpp.TagSetDPF); v != 1 {
+			t.Error("no alert requested")
+		}
+	}
+	// The schedule says 1 s, but the network promised an alert: the timer is the fallback of an hour.
+	time.Sleep(2 * time.Second)
+	if n := len(sc.submits(testDest)); n != 2 {
+		t.Fatalf("%d submits before the alert, want 2", n)
+	}
+	sc.alert(testDest, 2) // still unavailable
+	sc.alert("+"+testDest, 0)
+	if got := g.collect(2, alertSpread+5*time.Second); len(got) != 2 {
+		t.Fatalf("receipts %v", got)
+	}
+	if n := len(sc.submits(other)); n != 1 {
+		t.Errorf("the alert released a message for another handset")
+	}
+}
+
+// With the alert not requested, the timer alone brings the message back.
+func TestAlertPrecedence(t *testing.T) {
+	yes, no := true, false
+	for _, c := range []struct {
+		name    string
+		pool    bool
+		account *bool
+		message *byte
+		want    byte
+	}{
+		{"default", false, nil, nil, 0},
+		{"pool", true, nil, nil, 1},
+		{"account over pool", true, &no, nil, 0},
+		{"account", false, &yes, nil, 1},
+		{"message over account", false, &yes, new(byte), 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			sc := startDeliveringSMSC(t)
+			g := deliveryGateway(t, sc, SouthboundPoolConfig{RequestAlert: c.pool})
+			waitUntil(t, "engine bound", func() bool { return g.router.server.GetConnection("engine") != nil })
+			g.router.server.GetConnection("engine").ConnConfig().RequestAlert = c.account
+			body := BuildSubmitSMBody("99900060", testDest, []byte("hi"))
+			if c.message != nil {
+				body = smpp.AppendTLV(body, smpp.TagSetDPF, []byte{*c.message})
+			}
+			if resp, err := g.engine.SubmitRaw(body); err != nil || resp.Error != nil {
+				t.Fatal(resp, err)
+			}
+			waitUntil(t, "submit", func() bool { return len(sc.submits(testDest)) == 1 })
+			if v, ok := sc.submits(testDest)[0].tlvs.GetUint8(smpp.TagSetDPF); !ok || v != c.want {
+				t.Errorf("set_dpf %d (present %v), want %d", v, ok, c.want)
+			}
+			g.collect(1, 2*time.Second)
+		})
+	}
+}
+
+func TestDeliveryEndsWithTheValidityPeriod(t *testing.T) {
+	sc := startDeliveringSMSC(t)
+	sc.plans[testDest] = []answer{absentAlertSet}
+	g := deliveryGateway(t, sc, SouthboundPoolConfig{RetryScheduleSec: []int{1}})
+	body := smpp.EncodeSubmitSM("99900060", 0, 0, testDest, 1, 1, 0, 0, 0, 1, []byte("hi"))
+	// insert a relative validity_period of 30 seconds
+	at := strings.Index(string(body), testDest) + len(testDest) + 1 + 3 + 1
+	body = []byte(string(body[:at]) + "000000000030000R" + string(body[at:]))
+	if _, err := g.engine.SubmitRaw(body); err != nil {
+		t.Fatal(err)
+	}
+	got := g.collect(1, 5*time.Second)
+	for _, d := range got {
+		if !strings.Contains(string(d.Payload), "stat:EXPIRED err:006") {
+			t.Errorf("receipt %s", d.Payload)
+		}
+	}
+	if len(got) != 1 {
+		t.Error("no receipt: the next attempt would come after the validity period")
+	}
+}
+
+func TestValidityEnd(t *testing.T) {
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	for v, want := range map[string]time.Time{
+		"000001020000000R": now.Add(26 * time.Hour),
+		"261210150000004+": now.Add(2 * time.Hour),
+		"261210150000004-": now.Add(4 * time.Hour),
+		"":                 {},
+		"2612101500000xx+": {},
+	} {
+		body := []byte("\x00\x00\x001\x00\x01\x012\x00\x00\x00\x00\x00" + v + "\x00\x01\x00\x00\x00\x00")
+		if got, ok := smpp.ValidityEnd(body, now); ok != !want.IsZero() || !got.Equal(want) {
+			t.Errorf("%q: %v %v, want %v", v, got, ok, want)
+		}
+	}
+}
+
+// Held messages survive a restart, are only due at their time, and can be
+// moved forward for one handset.
+func TestHeldSubmitsInTheStore(t *testing.T) {
+	store := openTestStore(t)
+	now := time.Now()
+	for i, p := range []PendingSubmit{
+		{GwMsgID: "a", MSISDN: "+111", NextAttempt: now.Add(time.Hour)},
+		{GwMsgID: "b", MSISDN: "111", NextAttempt: now.Add(-time.Second)},
+		{GwMsgID: "c", MSISDN: "1112", NextAttempt: now.Add(time.Hour)},
+		{GwMsgID: "d", MSISDN: "111", EnqueuedAt: now.Add(-time.Second)}, // no policy
+	} {
+		if err := store.EnqueueSubmitRetry(&p); err != nil {
+			t.Fatal(i, err)
+		}
+	}
+	ids := func() string {
+		got, err := store.DrainSubmitRetries(0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var s []string
+		for _, p := range got {
+			s = append(s, p.GwMsgID)
+		}
+		return strings.Join(s, "")
+	}
+	if got := ids(); got != "bd" && got != "db" {
+		t.Errorf("due: %q, want b and d", got)
+	}
+	if n, err := store.ReleaseSubmitRetries("111", now.Add(-time.Second)); n != 1 || err != nil {
+		t.Errorf("released %d %v, want 1", n, err)
+	}
+	if got := ids(); got != "a" {
+		t.Errorf("after the alert: %q, want a", got)
+	}
+	if n := store.PendingSubmitRetryCount(); n != 1 {
+		t.Errorf("%d left, want 1", n)
+	}
+}
+
+func TestDeliveryPoolConfig(t *testing.T) {
+	for _, bad := range []SouthboundPoolConfig{
+		{RequestAlert: true},
+		{ResponseAfterDelivery: true, RetryScheduleSec: []int{60, 0}},
+		{ResponseAfterDelivery: true, RetryMaxAgeMin: -1},
+	} {
+		if bad.validateDelivery() == nil {
+			t.Errorf("%+v accepted", bad)
+		}
+	}
+	sc := startDeliveringSMSC(t)
+	t.Setenv("TEST_POOL_PASSWORD", "")
+	pm := NewPoolManager(nil, openTestStore(t).logger)
+	defer pm.Close()
+	cfg := &SouthboundPoolConfig{Name: "p", Host: "127.0.0.1", Port: sc.ln.Addr().(*net.TCPAddr).Port, PasswordEnv: "TEST_POOL_PASSWORD"}
+	if err := pm.Add(context.Background(), cfg); err == nil {
+		t.Error("empty password accepted")
+	}
+	t.Setenv("TEST_POOL_PASSWORD", "secret")
+	if err := pm.Add(context.Background(), cfg); err != nil || cfg.Password != "" {
+		t.Errorf("%v, password in the stored config: %q", err, cfg.Password)
+	}
+}
+
+// 500 messages wait for their delivery at the same time, with the default 8
+// forward workers of the test.
+func TestDeliveryWindow(t *testing.T) {
+	const n = 500
+	sc := startDeliveringSMSC(t)
+	g := deliveryGateway(t, sc, SouthboundPoolConfig{ResponseTimeoutSec: 3})
+	for i := range n {
+		sc.mu.Lock()
+		sc.plans[fmt.Sprintf("9991%07d", i)] = []answer{{silent: true}}
+		sc.mu.Unlock()
+	}
+	for i := range n {
+		g.submit(t, fmt.Sprintf("9991%07d", i))
+	}
+	waitUntil(t, "all submits in progress", func() bool {
+		sc.mu.Lock()
+		defer sc.mu.Unlock()
+		return len(sc.got) == n
+	})
+	if d := time.Since(sc.got[0].at); d > 3*time.Second {
+		t.Errorf("took %v: not in progress at the same time", d)
+	}
+	g.collect(n, 10*time.Second)
+}
+
+// After a crash, a message that was being delivered ends as unknown, and one
+// that was only waiting its turn is sent.
+func TestDeliveriesAfterACrash(t *testing.T) {
+	store := openTestStore(t)
+	past := time.Now().Add(-time.Second)
+	sent := PendingSubmit{GwMsgID: "sent", ConnID: "rest-api", MSISDN: "111", NextAttempt: past}
+	waiting := PendingSubmit{GwMsgID: "waiting", ConnID: "rest-api", MSISDN: "111", NextAttempt: past}
+	for _, p := range []*PendingSubmit{&sent, &waiting} {
+		if err := store.SetMessageStatus(&MessageStatus{GwMsgID: p.GwMsgID, Status: "accepted"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.EnqueueSubmitRetry(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if due, err := store.DrainSubmitRetries(0); len(due) != 2 || err != nil {
+		t.Fatal(due, err)
+	}
+	if err := store.StartDelivery(&sent); err != nil {
+		t.Fatal(err)
+	}
+
+	r := NewRouter(store, newTestMetrics(), Config{}, store.logger) // the gateway starts again
+	if err := r.RecoverDeliveries(); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := store.GetMessageStatus("sent"); err != nil || st.DLRStatus != "UNKNOWN" {
+		t.Errorf("sent: %+v %v", st, err)
+	}
+	due, err := store.DrainSubmitRetries(0)
+	if err != nil || len(due) != 1 || due[0].GwMsgID != "waiting" || due[0].Sent {
+		t.Errorf("queued again: %+v %v", due, err)
+	}
+	store.EndDelivery(&waiting)
+	if left, _ := store.ActiveDeliveries(); len(left) != 0 {
+		t.Errorf("left: %v", left)
+	}
+}

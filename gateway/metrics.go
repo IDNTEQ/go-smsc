@@ -19,6 +19,7 @@ type Metrics struct {
 	SyntheticDLRTotal     prometheus.Counter
 	DLRHeldTotal          prometheus.Counter
 	SubmitRetryTotal      prometheus.Counter
+	AlertTotal            *prometheus.CounterVec // labels: result (released, nothing_held)
 
 	// REST API callbacks
 	CallbackTotal *prometheus.CounterVec // labels: status (success, retry, failed)
@@ -105,6 +106,10 @@ func NewMetrics() *Metrics {
 			Name: "smscgw_submit_retry_total",
 			Help: "Total southbound submit retries attempted",
 		}),
+		AlertTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "smscgw_alert_total",
+			Help: "Alerts that a handset is back, by whether messages were held for it",
+		}, []string{"result"}),
 		CallbackTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "smscgw_callback_total",
 			Help: "Total DLR/MO callback delivery attempts",
@@ -159,6 +164,7 @@ func NewMetrics() *Metrics {
 		m.SyntheticDLRTotal,
 		m.DLRHeldTotal,
 		m.SubmitRetryTotal,
+		m.AlertTotal,
 		m.CallbackTotal,
 		m.RouteResolutions,
 		m.PoolHealthGauge,

@@ -39,6 +39,10 @@ type PendingSubmit struct {
 	RawBody    []byte    `json:"raw_body"` // full submit_sm body, forwarded byte-for-byte
 	RetryCount int       `json:"retry_count"`
 	EnqueuedAt time.Time `json:"enqueued_at"`
+	// Set for a message held by a delivery policy (delivery.go).
+	NextAttempt time.Time `json:"next_attempt,omitzero"`
+	Deadline    time.Time `json:"deadline,omitzero"`
+	Sent        bool      `json:"sent,omitempty"` // in an active record: the SMSC may have it
 }
 
 // PendingDeliver represents a DLR/MO that couldn't be delivered to an engine
@@ -58,7 +62,9 @@ type PendingDeliver struct {
 //   - "msg:{smppMsgID}"                  -> SubmitRecord (message cache)
 //   - "gw:{gwMsgID}"                     -> SubmitRecord (pre-ACK crash recovery)
 //   - "retry:{timestamp}:{id}"          -> PendingDeliver (northbound retry queue)
-//   - "submit-retry:{timestamp}:{id}"   -> PendingSubmit (southbound retry queue)
+//   - "submit-retry:{due}:{id}"         -> PendingSubmit (southbound retry queue)
+//   - "submit-wait:{msisdn}:{id}"       -> key of a held message in the retry queue
+//   - "submit-active:{id}"              -> PendingSubmit a delivery policy is working on
 //
 // Counts are approximate; atomic counters track entry counts so
 // MessageCount()/PendingRetryCount() are O(1) instead of full prefix scans.
@@ -71,6 +77,10 @@ type MessageStore struct {
 	retryCount       atomic.Int64 // retry: entries (approximate)
 	submitRetryCount atomic.Int64 // submit-retry: entries (approximate)
 	logCount         atomic.Int64 // log: entries (approximate)
+
+	// submitRetryMu: draining the submit retry queue and moving messages in it
+	// exclude each other.
+	submitRetryMu sync.Mutex
 
 	// Async batch writer channel. Writes are buffered and flushed periodically.
 	writeCh chan writeOp
@@ -288,26 +298,109 @@ func (s *MessageStore) DrainRetries(maxAge time.Duration, limit int) ([]*Pending
 	return results, nil
 }
 
+// retryKeys returns the keys of a queued submit: its place in the queue, by
+// the time it is due, and for a held message the one to find it by handset.
+func (p *PendingSubmit) retryKeys() (queue, wait []byte) {
+	due := p.EnqueuedAt
+	if !p.NextAttempt.IsZero() {
+		due = p.NextAttempt
+		wait = []byte("submit-wait:" + waitKeyDigits(p.MSISDN) + ":" + p.GwMsgID)
+	}
+	return []byte(fmt.Sprintf("submit-retry:%020d:%s", due.UnixNano(), p.GwMsgID)), wait
+}
+
+func (p *PendingSubmit) activeKey() []byte { return []byte("submit-active:" + p.GwMsgID) }
+
+// StartDelivery records that the message is about to be sent.
+func (s *MessageStore) StartDelivery(p *PendingSubmit) error {
+	active := *p
+	active.Sent = true
+	return s.SetJSON(string(p.activeKey()), &active)
+}
+
+// EndDelivery removes the record of StartDelivery or DrainSubmitRetries.
+func (s *MessageStore) EndDelivery(p *PendingSubmit) { _ = s.DeleteKey(string(p.activeKey())) }
+
+// ActiveDeliveries returns the messages that were being delivered when the
+// gateway stopped. Call it before the first delivery.
+func (s *MessageStore) ActiveDeliveries() ([]*PendingSubmit, error) {
+	var out []*PendingSubmit
+	err := s.ScanPrefix("submit-active:", func(_ string, data []byte) error {
+		var p PendingSubmit
+		if err := json.Unmarshal(data, &p); err != nil {
+			return err
+		}
+		out = append(out, &p)
+		return nil
+	})
+	return out, err
+}
+
 // EnqueueSubmitRetry stores a failed southbound submit for later retry.
 func (s *MessageStore) EnqueueSubmitRetry(pending *PendingSubmit) error {
 	data, err := json.Marshal(pending)
 	if err != nil {
 		return fmt.Errorf("marshal pending submit: %w", err)
 	}
-	key := []byte(fmt.Sprintf("submit-retry:%020d:%s", pending.EnqueuedAt.UnixNano(), pending.GwMsgID))
-	if err := s.db.Set(key, data, pebble.NoSync); err != nil {
+	batch := s.db.NewBatch()
+	defer func() { _ = batch.Close() }()
+	key, wait := pending.retryKeys()
+	_ = batch.Set(key, data, nil)
+	if wait != nil {
+		_ = batch.Set(wait, key, nil)
+		_ = batch.Delete(pending.activeKey(), nil)
+	}
+	if err := batch.Commit(pebble.NoSync); err != nil {
 		return err
 	}
 	s.submitRetryCount.Add(1)
 	return nil
 }
 
-// DrainSubmitRetries returns up to limit pending submit retries and deletes
-// them using a Pebble batch. Pass limit <= 0 for unlimited.
+// ReleaseSubmitRetries makes the messages held for a handset due at the given
+// time and returns their number.
+func (s *MessageStore) ReleaseSubmitRetries(msisdn string, due time.Time) (int, error) {
+	s.submitRetryMu.Lock()
+	defer s.submitRetryMu.Unlock()
+	batch := s.db.NewBatch()
+	defer func() { _ = batch.Close() }()
+	n := 0
+	err := s.ScanPrefix("submit-wait:"+waitKeyDigits(msisdn)+":", func(_ string, key []byte) error {
+		var p PendingSubmit
+		if err := s.GetJSON(string(key), &p); err == pebble.ErrNotFound {
+			return nil
+		} else if err != nil {
+			return fmt.Errorf("%s: %w", key, err)
+		}
+		n++
+		if p.NextAttempt.Before(due) {
+			return nil
+		}
+		_ = batch.Delete(append([]byte(nil), key...), nil)
+		p.NextAttempt = due
+		data, err := json.Marshal(&p)
+		if err != nil {
+			return err
+		}
+		queue, wait := p.retryKeys()
+		_ = batch.Set(queue, data, nil)
+		_ = batch.Set(wait, queue, nil)
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return n, batch.Commit(pebble.NoSync)
+}
+
+// DrainSubmitRetries returns up to limit submit retries that are due and
+// deletes them using a Pebble batch. Pass limit <= 0 for unlimited.
 func (s *MessageStore) DrainSubmitRetries(limit int) ([]*PendingSubmit, error) {
+	s.submitRetryMu.Lock()
+	defer s.submitRetryMu.Unlock()
 	iter, err := s.db.NewIter(&pebble.IterOptions{
 		LowerBound: []byte("submit-retry:"),
-		UpperBound: []byte("submit-retry:\xff"),
+		UpperBound: []byte(fmt.Sprintf("submit-retry:%020d:", time.Now().UnixNano())),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("create submit retry iterator: %w", err)
@@ -336,6 +429,10 @@ func (s *MessageStore) DrainSubmitRetries(limit int) ([]*PendingSubmit, error) {
 		keyCopy := make([]byte, len(iter.Key()))
 		copy(keyCopy, iter.Key())
 		_ = batch.Delete(keyCopy, pebble.NoSync)
+		if _, wait := pending.retryKeys(); wait != nil {
+			_ = batch.Delete(wait, pebble.NoSync)
+			_ = batch.Set(pending.activeKey(), val, pebble.NoSync)
+		}
 		deleted++
 	}
 
@@ -632,8 +729,9 @@ type MessageStatus struct {
 	To        string    `json:"to"`
 	From      string    `json:"from"`
 	Reference string    `json:"reference,omitempty"`
-	Status    string    `json:"status"`               // accepted, forwarded, delivered, failed
+	Status    string    `json:"status"`               // accepted, waiting, forwarded, delivered, failed
 	DLRStatus string    `json:"dlr_status,omitempty"` // DELIVRD, UNDELIV, etc.
+	Reason    string    `json:"reason,omitempty"`     // why the last attempt failed
 	SmscMsgID string    `json:"smsc_msg_id,omitempty"`
 	UpdatedAt time.Time `json:"updated_at"`
 }
@@ -679,6 +777,7 @@ type MessageLogEntry struct {
 	DestAddr   string    `json:"dest_addr"`
 	Status     string    `json:"status"` // accepted, forwarded, delivered, failed, rejected
 	DLRStatus  string    `json:"dlr_status,omitempty"`
+	Reason     string    `json:"reason,omitempty"` // why the last attempt failed
 	Cost       float64   `json:"cost,omitempty"`
 	CreatedAt  time.Time `json:"created_at"`
 	UpdatedAt  time.Time `json:"updated_at"`

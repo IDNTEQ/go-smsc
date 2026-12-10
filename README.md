@@ -134,6 +134,7 @@ CGO_ENABLED=0 go build -o smsc-gateway ./cmd/smsc-gateway
 - **TLS** — optional TLS for both SMPP and HTTP
 - **Prometheus metrics** — 20+ gauges and counters
 - **Retry with backoff** — automatic retry for failed southbound submits
+- **Delivery retries** — schedule, alert-triggered retry and outcome handling for SMSCs without a message store ([docs/delivery-retry.md](docs/delivery-retry.md))
 - **Rate limiting** — per-connection TPS limits
 - **Graceful shutdown** — drain in-flight messages before stopping
 - **Device route** — a handset app with a SIM in a PC/SC reader acts as the SMSC for one MSISDN over a WebSocket (SMS-PP download, MO, BIP tunnel)
@@ -241,7 +242,7 @@ All settings via environment variables:
 | `GW_SMSC_SYSTEM_ID` | `smppclient` | Upstream SMSC system_id |
 | `GW_SMSC_PASSWORD` | `password` | Upstream SMSC password |
 | `GW_POOL_CONNECTIONS` | `5` | Southbound connections per pool |
-| `GW_POOL_WINDOW_SIZE` | `10` | Submit window per connection |
+| `GW_POOL_WINDOW_SIZE` | `10` | Submit window per connection. Throughput is at most window / response time: with 100 ms, 100 messages/s per connection |
 | `GW_DATA_DIR` | `/tmp/smscgw-data` | Pebble data directory |
 | `GW_MAX_MESSAGES` | `1000000` | Max stored messages |
 | `GW_HTTP_ADDR` | `:8080` | REST API + Admin UI address |
@@ -252,6 +253,8 @@ All settings via environment variables:
 | `GW_FORWARD_WORKERS` | `64` | Southbound forwarding goroutines |
 | `GW_RATE_LIMIT_TPS` | `0` | Max submits/sec per connection (0 = unlimited) |
 | `GW_MAX_SUBMIT_RETRIES` | `3` | Retries before synthetic failure DLR |
+| `GW_SUBMIT_RETRY_INTERVAL_SEC` | `10` | How often due retries are sent |
+| `GW_SUBMIT_RETRY_DRAIN_LIMIT` | `100` | Retries sent per interval |
 | `GW_ENQUIRE_LINK_SEC` | `30` | Keep-alive interval for client connections |
 | `GW_IDLE_TIMEOUT_SEC` | `120` | Close idle connections after this |
 | `GW_DRAIN_TIMEOUT_SEC` | `10` | Graceful shutdown drain timeout |
