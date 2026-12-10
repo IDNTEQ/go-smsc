@@ -176,7 +176,7 @@ The gateway's "Bind" concept currently maps to an SMPP Pool. Add a **gRPC bind**
 Binds
 ─────
 Name            Type    Host              Active  Health
-vodacom-smpp    SMPP    smsc.voda.co.za   2/2     Healthy ●
+operator-a-smpp    SMPP    smsc.operator-a.example   2/2     Healthy ●
 mtn-ss7         gRPC    localhost:9090    1/1     Healthy ●
 ```
 
@@ -322,7 +322,7 @@ public class SmsAdapterServiceImpl extends SMSAdapterServiceGrpc.SMSAdapterServi
 
 ```yaml
 adapter:
-  name: "ss7-vodacom"
+  name: "ss7-operator-a"
 
 # gRPC server (gateway connects here)
 grpc:
@@ -450,14 +450,14 @@ Creating an SS7 bind in the go-smsc admin UI:
 
 **Binds page → Add Bind:**
 - Type: `gRPC` (dropdown)
-- Name: `ss7-vodacom`
+- Name: `ss7-operator-a`
 - gRPC Address: `localhost:9090`
 - TLS: unchecked
 
 **Routes page → Add MT Route:**
 - Prefix: `27*`
 - Strategy: failover
-- Binds: `ss7-vodacom`
+- Binds: `ss7-operator-a`
 
 The gateway doesn't know it's SS7 behind the gRPC call. It just submits via the `Submitter` interface and receives deliveries via the streaming channel.
 
@@ -466,10 +466,10 @@ The gateway doesn't know it's SS7 behind the gRPC call. It just submits via the 
 Both sides expose metrics:
 
 **Gateway (Prometheus):**
-- `smscgw_grpc_submit_total{bind="ss7-vodacom", status="success|error"}`
-- `smscgw_grpc_submit_latency_seconds{bind="ss7-vodacom"}`
-- `smscgw_grpc_delivery_total{bind="ss7-vodacom", type="mo|dlr|alert"}`
-- `smscgw_grpc_bind_healthy{bind="ss7-vodacom"}`
+- `smscgw_grpc_submit_total{bind="ss7-operator-a", status="success|error"}`
+- `smscgw_grpc_submit_latency_seconds{bind="ss7-operator-a"}`
+- `smscgw_grpc_delivery_total{bind="ss7-operator-a", type="mo|dlr|alert"}`
+- `smscgw_grpc_bind_healthy{bind="ss7-operator-a"}`
 
 **Adapter (Prometheus via JMX exporter):**
 - M3UA association state
@@ -488,13 +488,13 @@ services:
       - "2776:2776"
       - "8080:8080"
 
-  ss7-adapter-vodacom:
+  ss7-adapter-operator-a:
     image: ghcr.io/idnteq/sigtran-adapter:latest
     ports:
       - "9090:9090"     # gRPC (gateway connects here)
       - "8180:8180"     # Management console
     volumes:
-      - ./vodacom-adapter.yaml:/app/adapter.yaml
+      - ./operator-a-adapter.yaml:/app/adapter.yaml
     network_mode: host   # Required for SCTP
 
   ss7-adapter-mtn:
