@@ -276,3 +276,36 @@ func TestRefusedSubmitWithoutReceipt(t *testing.T) {
 		t.Fatalf("refused submit matched twice")
 	}
 }
+
+// A refused message still gets its failure receipt, and is not sent again,
+// when the gateway stops during the wait or the SMSC's receipt is unusable.
+func TestRefusedSubmitAlwaysEnds(t *testing.T) {
+	for name, end := range map[string]func(r *Router){
+		"stopped during the wait": func(r *Router) {
+			r.StopDeliveries()
+			if err := NewRouter(r.store, newTestMetrics(), Config{}, r.logger).RecoverDeliveries(); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"receipt that cannot be translated": func(r *Router) {
+			rs := r.takeRejected("99910000098", "")
+			r.routeRefusedReceipt(&earlyReceipt{d: &smpp.Deliver{Body: []byte("not a deliver_sm")}, status: "UNDELIV"}, "1", rs)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := openTestStore(t)
+			r := NewRouter(store, newTestMetrics(), Config{RejectReceiptWaitMs: 60000}, zaptest.NewLogger(t))
+			if err := store.SetMessageStatus(&MessageStatus{GwMsgID: "gw-1", Status: "accepted"}); err != nil {
+				t.Fatal(err)
+			}
+			r.awaitRejectReceipt("gw-1", "rest-api", "99910000098", "99900050", 0x45)
+			end(r)
+			if st, err := store.GetMessageStatus("gw-1"); err != nil || st.Status != "failed" || st.DLRStatus != "UNDELIV" {
+				t.Errorf("status %+v, %v", st, err)
+			}
+			if left := activeIDs(t, store); len(left) != 0 {
+				t.Errorf("left in the store: %v", left)
+			}
+		})
+	}
+}

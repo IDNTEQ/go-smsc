@@ -272,13 +272,13 @@ func (s *MessageStore) RecordDelivery(p *PendingSubmit) error {
 	if p.Sent && p.SmscMsgID == "" && p.Final == nil {
 		opts = pebble.Sync
 	}
-	s.unsynced.Store(true)
+	defer s.unsynced.Store(true) // after the write, or syncLoop could miss it
 	return s.db.Set(p.activeKey(), data, opts)
 }
 
 // EndDelivery removes the record of RecordDelivery or DrainSubmitRetries.
 func (s *MessageStore) EndDelivery(gwMsgID string) {
-	s.unsynced.Store(true)
+	defer s.unsynced.Store(true)
 	_ = s.DeleteKey(string((&PendingSubmit{GwMsgID: gwMsgID}).activeKey()))
 }
 
@@ -312,7 +312,7 @@ func (s *MessageStore) EnqueueSubmitRetry(pending *PendingSubmit) error {
 		_ = batch.Set(wait, key, nil)
 	}
 	_ = batch.Delete(pending.activeKey(), nil)
-	s.unsynced.Store(true)
+	defer s.unsynced.Store(true)
 	if err := batch.Commit(pebble.NoSync); err != nil {
 		return err
 	}
@@ -403,7 +403,7 @@ func (s *MessageStore) DrainSubmitRetries(limit int) ([]*PendingSubmit, error) {
 		return nil, nil
 	}
 
-	s.unsynced.Store(true)
+	defer s.unsynced.Store(true)
 	if err := batch.Commit(pebble.NoSync); err != nil {
 		return nil, fmt.Errorf("commit submit retry drain batch: %w", err)
 	}

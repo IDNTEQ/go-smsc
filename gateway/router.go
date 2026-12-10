@@ -664,7 +664,7 @@ func (r *Router) handleDLR(d *smpp.Deliver, start time.Time) {
 	if corr == nil {
 		return // held until its submit is correlated, or dropped
 	}
-	r.routeReceipt(d, start, smscID, receipt.Status, corr)
+	_ = r.routeReceipt(d, start, smscID, receipt.Status, corr)
 }
 
 // receiptCorrelation finds the submit a receipt belongs to. A receipt with
@@ -679,7 +679,7 @@ func (r *Router) receiptCorrelation(d *smpp.Deliver, smscID, status string, star
 
 // routeReceipt sends a receipt to the engine that submitted its message,
 // with the SMSC id replaced by the gateway id.
-func (r *Router) routeReceipt(d *smpp.Deliver, start time.Time, smscID, status string, corr *correlation) {
+func (r *Router) routeReceipt(d *smpp.Deliver, start time.Time, smscID, status string, corr *correlation) error {
 	sourceAddr, destAddr, esmClass := d.SourceAddr, d.DestAddr, d.ESMClass
 
 	// Translate the message ID in the receipt from SMSC ID to gateway ID.
@@ -688,7 +688,7 @@ func (r *Router) routeReceipt(d *smpp.Deliver, start time.Time, smscID, status s
 	if err != nil {
 		r.logger.Warn("cannot rewrite DLR receipt id", zap.String("smsc_msg_id", smscID), zap.Error(err))
 		r.metrics.DLRTotal.WithLabelValues(status, "false").Inc()
-		return
+		return err
 	}
 
 	connID := corr.NorthConnID
@@ -726,7 +726,7 @@ func (r *Router) routeReceipt(d *smpp.Deliver, start time.Time, smscID, status s
 		r.metrics.DLRTotal.WithLabelValues(status, "true").Inc()
 		r.metrics.DeliverLatency.Observe(time.Since(start).Seconds())
 		r.logReceipt(smscID, status, corr, "callback")
-		return
+		return nil
 	}
 
 	// SMPP-originated submissions: deliver DLR back to engine via SMPP.
@@ -750,6 +750,7 @@ func (r *Router) routeReceipt(d *smpp.Deliver, start time.Time, smscID, status s
 		r.metrics.DLRTotal.WithLabelValues(status, "buffered").Inc()
 		r.logReceipt(smscID, status, corr, "buffered")
 	}
+	return nil
 }
 
 func (r *Router) logReceipt(smscID, status string, corr *correlation, outcome string) {
