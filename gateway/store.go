@@ -12,6 +12,8 @@ import (
 
 	"github.com/cockroachdb/pebble"
 	"go.uber.org/zap"
+
+	"github.com/idnteq/go-smsc/smpp"
 )
 
 // SubmitRecord represents a submitted message stored in the Pebble KV store.
@@ -42,7 +44,12 @@ type PendingSubmit struct {
 	// Set for a message held by a delivery policy (delivery.go).
 	NextAttempt time.Time `json:"next_attempt,omitzero"`
 	Deadline    time.Time `json:"deadline,omitzero"`
-	Sent        bool      `json:"sent,omitempty"` // in an active record: the SMSC may have it
+	// LastError is the last negative response, for the receipt at the end.
+	LastError *smpp.StatusError `json:"last_error,omitempty"`
+	// Only in an active record: how far the delivery has come.
+	Sent      bool          `json:"sent,omitempty"`        // the SMSC may have the message
+	SmscMsgID string        `json:"smsc_msg_id,omitempty"` // it was delivered
+	Final     *finalReceipt `json:"final,omitempty"`       // it was given up
 }
 
 // PendingDeliver represents a DLR/MO that couldn't be delivered to an engine
@@ -311,14 +318,12 @@ func (p *PendingSubmit) retryKeys() (queue, wait []byte) {
 
 func (p *PendingSubmit) activeKey() []byte { return []byte("submit-active:" + p.GwMsgID) }
 
-// StartDelivery records that the message is about to be sent.
-func (s *MessageStore) StartDelivery(p *PendingSubmit) error {
-	active := *p
-	active.Sent = true
-	return s.SetJSON(string(p.activeKey()), &active)
+// RecordDelivery records how far the delivery has come, for ActiveDeliveries.
+func (s *MessageStore) RecordDelivery(p *PendingSubmit) error {
+	return s.SetJSON(string(p.activeKey()), p)
 }
 
-// EndDelivery removes the record of StartDelivery or DrainSubmitRetries.
+// EndDelivery removes the record of RecordDelivery or DrainSubmitRetries.
 func (s *MessageStore) EndDelivery(p *PendingSubmit) { _ = s.DeleteKey(string(p.activeKey())) }
 
 // ActiveDeliveries returns the messages that were being delivered when the

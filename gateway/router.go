@@ -53,7 +53,8 @@ type correlation struct {
 //
 // forwardTask represents a submit forwarding job for the worker pool.
 type forwardTask struct {
-	conn       *Connection
+	conn       *Connection // nil for a message from the REST API
+	connID     string
 	gwMsgID    string
 	destAddr   string
 	sourceAddr string
@@ -260,7 +261,7 @@ func (r *Router) StartForwardWorkers(n int) {
 
 func (r *Router) forwardWorker() {
 	for task := range r.forwardCh {
-		r.forwardSubmitRaw(task.conn, task.gwMsgID, task.destAddr, task.sourceAddr, task.rawBody)
+		r.forwardSubmitRaw(task.conn, task.connID, task.gwMsgID, task.destAddr, task.sourceAddr, task.rawBody)
 	}
 }
 
@@ -480,7 +481,7 @@ func (r *Router) HandleSubmit(connID string, seqNum uint32, body []byte) {
 		c.InFlightAdd(1)
 	}
 	select {
-	case r.forwardCh <- forwardTask{conn: c, gwMsgID: gwMsgID, destAddr: destAddr, sourceAddr: sourceAddr, rawBody: body}:
+	case r.forwardCh <- forwardTask{conn: c, connID: connID, gwMsgID: gwMsgID, destAddr: destAddr, sourceAddr: sourceAddr, rawBody: body}:
 		// Enqueued successfully.
 	default:
 		// Queue full — enqueue to Pebble submit-retry so the message is
@@ -506,18 +507,13 @@ func (r *Router) HandleSubmit(connID string, seqNum uint32, body []byte) {
 // The *Connection pointer is captured by the caller before the goroutine starts
 // so that in-flight decrement always targets the correct connection even if
 // the engine reconnects (which replaces the connection under the same ID).
-func (r *Router) forwardSubmitRaw(c *Connection, gwMsgID, destAddr, sourceAddr string, rawBody []byte) {
+func (r *Router) forwardSubmitRaw(c *Connection, connID, gwMsgID, destAddr, sourceAddr string, rawBody []byte) {
 	// Decrement in-flight counter on the captured connection when done.
 	defer func() {
 		if c != nil {
 			c.InFlightAdd(-1)
 		}
 	}()
-
-	connID := ""
-	if c != nil {
-		connID = c.ID
-	}
 
 	// Try route table first, fall back to single pool.
 	sub, pol := r.resolveSouth(destAddr)
@@ -1113,13 +1109,13 @@ func (r *Router) sendSyntheticDLR(connID, gwMsgID, destAddr, sourceAddr string) 
 
 // sendSyntheticDLRWithErr is sendSyntheticDLR with the receipt's err field.
 func (r *Router) sendSyntheticDLRWithErr(connID, gwMsgID, destAddr, sourceAddr, errCode string) {
-	r.sendFinalReceipt(connID, gwMsgID, destAddr, sourceAddr, finalReceipt{stat: "UNDELIV", err: errCode})
+	r.sendFinalReceipt(connID, gwMsgID, destAddr, sourceAddr, finalReceipt{Stat: "UNDELIV", Err: errCode})
 }
 
 // sendFinalReceipt ends a message that was not delivered: log, REST status and
 // callback, or a receipt to the engine.
 func (r *Router) sendFinalReceipt(connID, gwMsgID, destAddr, sourceAddr string, f finalReceipt) {
-	receipt := fmt.Sprintf("id:%s sub:001 dlvrd:000 submit date:0000000000 done date:0000000000 stat:%s err:%s text:", gwMsgID, f.stat, f.err)
+	receipt := fmt.Sprintf("id:%s sub:001 dlvrd:000 submit date:0000000000 done date:0000000000 stat:%s err:%s text:", gwMsgID, f.Stat, f.Err)
 
 	r.metrics.SyntheticDLRTotal.Inc()
 
@@ -1127,8 +1123,8 @@ func (r *Router) sendFinalReceipt(connID, gwMsgID, destAddr, sourceAddr string, 
 	if r.store != nil {
 		_ = r.store.UpdateMessageLog(gwMsgID, func(e *MessageLogEntry) {
 			e.Status = "failed"
-			e.DLRStatus = f.stat
-			e.Reason = f.reason
+			e.DLRStatus = f.Stat
+			e.Reason = f.Reason
 		})
 	}
 
@@ -1137,11 +1133,11 @@ func (r *Router) sendFinalReceipt(connID, gwMsgID, destAddr, sourceAddr string, 
 		if r.store != nil {
 			_ = r.store.UpdateMessageStatus(gwMsgID, func(st *MessageStatus) {
 				st.Status = "failed"
-				st.DLRStatus = f.stat
-				st.Reason = f.reason
+				st.DLRStatus = f.Stat
+				st.Reason = f.Reason
 			})
 		}
-		r.deliverDLRCallback(gwMsgID, f.stat, destAddr, sourceAddr)
+		r.deliverDLRCallback(gwMsgID, f.Stat, destAddr, sourceAddr)
 		r.gwCorrelation.Delete(gwMsgID)
 		r.logger.Info("synthetic failure DLR for REST submission",
 			zap.String("gw_msg_id", gwMsgID),
@@ -1151,7 +1147,7 @@ func (r *Router) sendFinalReceipt(connID, gwMsgID, destAddr, sourceAddr string, 
 	}
 
 	body := BuildDeliverSMBody(sourceAddr, destAddr, 0x04, []byte(receipt)) // 0x04 = DLR esm_class
-	body = append(body, f.tlvs.Encode()...)
+	body = append(body, f.TLVs.Encode()...)
 
 	delivered := r.deliverWithGrace(connID, body, destAddr, 0x04, sourceAddr, destAddr, fmt.Sprintf("synth-%s", gwMsgID), true)
 
@@ -1230,7 +1226,7 @@ func (r *Router) sendHeld(sub Submitter, pol *DeliveryPolicy, p *PendingSubmit) 
 		return
 	}
 	p.setDeadline(pol)
-	r.holdSubmit(p, unroutedDelay, nil, "no connection to the SMSC")
+	r.holdSubmit(p, unroutedDelay, "no connection to the SMSC")
 }
 
 // retrySubmit sends one queued submit south again.
@@ -1239,15 +1235,13 @@ func (r *Router) retrySubmit(p *PendingSubmit) {
 
 	// Try route table first, fall back to single pool.
 	sub, pol := r.resolveSouth(p.MSISDN)
+	if pol == nil && !p.Deadline.IsZero() {
+		// The message was held by a delivery policy and its route has changed
+		// since. An unknown outcome still must not lead to a second copy.
+		pol = defaultPolicy
+	}
 	if pol != nil {
 		r.sendHeld(sub, pol, p)
-		return
-	}
-	if !p.Deadline.IsZero() && r.store != nil {
-		defer r.store.EndDelivery(p)
-	}
-	if sub == nil && !p.Deadline.IsZero() {
-		r.holdSubmit(p, unroutedDelay, nil, "no connection to the SMSC") // its pool is not there yet
 		return
 	}
 	if sub == nil {

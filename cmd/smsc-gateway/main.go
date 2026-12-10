@@ -166,6 +166,11 @@ func run(ctx context.Context, logger *zap.Logger) error {
 		logger.Info("bootstrap: created northbound client accounts", zap.Strings("system_ids", created))
 	}
 
+	// Before any new message can arrive.
+	if err := router.RecoverDeliveries(); err != nil {
+		logger.Error("cannot recover the deliveries that were in progress", zap.Error(err))
+	}
+
 	// 7. Start northbound listener
 	if err := server.Start(); err != nil {
 		return err
@@ -179,10 +184,6 @@ func run(ctx context.Context, logger *zap.Logger) error {
 			return err
 		}
 		defer deviceGW.Stop()
-	}
-
-	if err := router.RecoverDeliveries(); err != nil {
-		logger.Error("cannot recover the deliveries that were in progress", zap.Error(err))
 	}
 
 	// 8. Forward worker pool (bounded goroutines for southbound submits)
