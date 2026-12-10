@@ -33,7 +33,7 @@ const (
 )
 
 const (
-	defaultDeliveryWindow  = 1000
+	defaultDeliveryWindow  = 5000
 	defaultResponseTimeout = 2 * time.Minute
 	// throttleDelay is the wait after "too many messages in progress".
 	throttleDelay = 5 * time.Second
@@ -45,7 +45,7 @@ const (
 	busyDelay = 15 * time.Second
 	// minRetrying is how many handsets can always be retried at the same time.
 	minRetrying = 64
-	// maxForwardWorkers bounds the goroutines added for delivery pools.
+	// maxForwardWorkers bounds the goroutines added for the pools.
 	maxForwardWorkers = 20000
 )
 
@@ -525,8 +525,8 @@ func (r *Router) RecoverDeliveries() error {
 	return err
 }
 
-// addForwardWorkers makes room for the messages a delivery pool can have in
-// progress: each one keeps a forward worker busy until its response comes.
+// addForwardWorkers makes room for the messages a pool can have in progress:
+// each one keeps a forward worker busy until its response comes.
 func (r *Router) addForwardWorkers(n int) {
 	r.stateMu.Lock()
 	defer r.stateMu.Unlock()

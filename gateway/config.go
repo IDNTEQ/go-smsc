@@ -54,15 +54,13 @@ type Config struct {
 
 	// Southbound submit retries
 	MaxSubmitRetries    int           // max retries before synthetic failure DLR (0 = no retries)
-	SubmitRetryInterval time.Duration // how often to drain retry queue
+	SubmitRetryInterval time.Duration // wait before a failed submit is sent again
 
 	// Forwarding worker pool
-	ForwardWorkers   int // goroutines for southbound forwarding (default 64)
+	ForwardWorkers   int // goroutines for southbound forwarding, besides those that each pool adds (default 64)
 	ForwardQueueSize int // bounded channel size (default 10000)
 
-	// Drain limits
-	RetryDrainLimit       int // max entries per retry drain tick (default 200)
-	SubmitRetryDrainLimit int // max entries per submit retry drain tick (default 100)
+	RetryDrainLimit int // max entries per retry drain tick (default 200)
 
 	// Rate limiting
 	RateLimitTPS int // max submits/sec per connection (0 = unlimited)
@@ -122,7 +120,7 @@ func LoadConfig() Config {
 		SMSCSourceAddr: getEnv("GW_SMSC_SOURCE_ADDR", ""),
 
 		PoolConnections: getEnvInt("GW_POOL_CONNECTIONS", 5),
-		PoolWindowSize:  getEnvInt("GW_POOL_WINDOW_SIZE", 10),
+		PoolWindowSize:  getEnvInt("GW_POOL_WINDOW_SIZE", defaultWindow),
 
 		DataDir:         getEnv("GW_DATA_DIR", "/tmp/smscgw-data"),
 		MaxMessages:     getEnvInt("GW_MAX_MESSAGES", 1000000),
@@ -138,10 +136,9 @@ func LoadConfig() Config {
 		MaxSubmitRetries:    getEnvInt("GW_MAX_SUBMIT_RETRIES", 3),
 		SubmitRetryInterval: time.Duration(getEnvInt("GW_SUBMIT_RETRY_INTERVAL_SEC", 10)) * time.Second,
 
-		ForwardWorkers:        getEnvInt("GW_FORWARD_WORKERS", 64),
-		ForwardQueueSize:      getEnvInt("GW_FORWARD_QUEUE_SIZE", 10000),
-		RetryDrainLimit:       getEnvInt("GW_RETRY_DRAIN_LIMIT", 200),
-		SubmitRetryDrainLimit: getEnvInt("GW_SUBMIT_RETRY_DRAIN_LIMIT", 100),
+		ForwardWorkers:   getEnvInt("GW_FORWARD_WORKERS", 64),
+		ForwardQueueSize: getEnvInt("GW_FORWARD_QUEUE_SIZE", 10000),
+		RetryDrainLimit:  getEnvInt("GW_RETRY_DRAIN_LIMIT", 200),
 
 		RateLimitTPS: getEnvInt("GW_RATE_LIMIT_TPS", 0),
 

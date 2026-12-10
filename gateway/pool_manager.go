@@ -48,6 +48,10 @@ type PoolHealth struct {
 	Healthy           bool   `json:"healthy"`
 }
 
+// defaultWindow is the submit window per connection of a pool without
+// response_after_delivery.
+const defaultWindow = 100
+
 // PoolManager manages multiple named smpp.Pool instances and Submitters.
 type PoolManager struct {
 	pools      map[string]*smpp.Pool
@@ -57,8 +61,8 @@ type PoolManager struct {
 	logger     *zap.Logger
 	mu         sync.RWMutex
 
-	onAlert        func(*smpp.Alert)
-	onDeliveryPool func(slots int, pol *DeliveryPolicy) // a pool with response_after_delivery was added
+	onAlert func(*smpp.Alert)
+	onPool  func(slots int, pol *DeliveryPolicy) // a pool was added that can have slots messages in progress
 }
 
 // Policy returns the delivery policy of the named pool, nil if it has none.
@@ -161,18 +165,16 @@ func (pm *PoolManager) addSMPP(ctx context.Context, cfg *SouthboundPoolConfig) e
 		InterfaceVersion:      ifVersion,
 	}
 
-	conns := cfg.Connections
-	if conns <= 0 {
-		conns = 2
+	if cfg.Connections <= 0 {
+		cfg.Connections = 2
 	}
-	window := cfg.WindowSize
-	if window <= 0 {
-		window = 10
+	if cfg.WindowSize <= 0 {
+		cfg.WindowSize = defaultWindow
 	}
 
 	poolCfg := smpp.PoolConfig{
-		Connections:      conns,
-		WindowSize:       window,
+		Connections:      cfg.Connections,
+		WindowSize:       cfg.WindowSize,
 		DeliverWorkers:   16,
 		DeliverQueueSize: 25000,
 		SubmitTimeout:    60 * time.Second,
@@ -187,14 +189,15 @@ func (pm *PoolManager) addSMPP(ctx context.Context, cfg *SouthboundPoolConfig) e
 	pm.pools[cfg.Name] = pool
 	pm.submitters[cfg.Name] = sub
 	pm.configs[cfg.Name] = cfg
-	if pol != nil && pm.onDeliveryPool != nil {
-		pm.onDeliveryPool(conns*window, pol)
+	if pm.onPool != nil {
+		pm.onPool(cfg.Connections*cfg.WindowSize, pol)
 	}
 	pm.logger.Info("southbound pool added",
 		zap.String("name", cfg.Name),
 		zap.String("host", cfg.Host),
 		zap.Int("port", cfg.Port),
-		zap.Int("connections", conns),
+		zap.Int("connections", cfg.Connections),
+		zap.Int("window", cfg.WindowSize),
 	)
 	return nil
 }

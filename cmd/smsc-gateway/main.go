@@ -194,7 +194,7 @@ func run(ctx context.Context, logger *zap.Logger) error {
 	go router.RunRetryLoop(ctx, cfg.RetryInterval, cfg.MaxRetryAge)
 	go router.RunMetricsUpdater(ctx)
 	go router.CleanupCorrelations(ctx, 5*time.Minute)
-	go router.RunSubmitRetryLoop(ctx, cfg.SubmitRetryInterval)
+	go router.RunSubmitRetryLoop(ctx, time.Second)
 	go server.RunEnquireLink(ctx)
 	go server.RunStaleChecker(ctx)
 

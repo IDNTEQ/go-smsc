@@ -59,6 +59,7 @@ type forwardTask struct {
 	destAddr   string
 	sourceAddr string
 	rawBody    []byte
+	retry      *PendingSubmit // a failed submit that is due again; the other fields are not set
 }
 
 type Router struct {
@@ -94,10 +95,10 @@ type Router struct {
 
 	// Southbound submit retry config.
 	maxSubmitRetries int
+	submitRetryDelay time.Duration // wait before a failed submit is sent again
 
-	// Drain limits per tick.
-	retryDrainLimit       int
-	submitRetryDrainLimit int
+	// Drain limit per tick.
+	retryDrainLimit int
 
 	// MSISDN blacklist: submits to these numbers are rejected.
 	blacklist *ShardMap[struct{}]
@@ -121,31 +122,28 @@ func NewRouter(store *MessageStore, metrics *Metrics, cfg Config, logger *zap.Lo
 	}
 
 	r := &Router{
-		msisdnAffinity:        NewShardMap[string](),
-		smscCorrelation:       NewShardMap[*correlation](),
-		gwCorrelation:         NewShardMap[*correlation](),
-		blacklist:             NewShardMap[struct{}](),
-		mtRoutes:              NewMTRouteTable(),
-		moRoutes:              NewMORouteTable(),
-		store:                 store,
-		metrics:               metrics,
-		logger:                logger,
-		reconnectGrace:        time.Duration(cfg.ReconnectGraceSec) * time.Second,
-		rejectReceiptWait:     time.Duration(cfg.RejectReceiptWaitMs) * time.Millisecond,
-		rejected:              newRejectedSubmits(),
-		early:                 newEarlyReceipts(),
-		earlyReceiptWait:      time.Duration(cfg.EarlyReceiptWaitMs) * time.Millisecond,
-		rateLimitTPS:          cfg.RateLimitTPS,
-		maxSubmitRetries:      cfg.MaxSubmitRetries,
-		forwardCh:             make(chan forwardTask, queueSize),
-		retryDrainLimit:       cfg.RetryDrainLimit,
-		submitRetryDrainLimit: cfg.SubmitRetryDrainLimit,
+		msisdnAffinity:    NewShardMap[string](),
+		smscCorrelation:   NewShardMap[*correlation](),
+		gwCorrelation:     NewShardMap[*correlation](),
+		blacklist:         NewShardMap[struct{}](),
+		mtRoutes:          NewMTRouteTable(),
+		moRoutes:          NewMORouteTable(),
+		store:             store,
+		metrics:           metrics,
+		logger:            logger,
+		reconnectGrace:    time.Duration(cfg.ReconnectGraceSec) * time.Second,
+		rejectReceiptWait: time.Duration(cfg.RejectReceiptWaitMs) * time.Millisecond,
+		rejected:          newRejectedSubmits(),
+		early:             newEarlyReceipts(),
+		earlyReceiptWait:  time.Duration(cfg.EarlyReceiptWaitMs) * time.Millisecond,
+		rateLimitTPS:      cfg.RateLimitTPS,
+		maxSubmitRetries:  cfg.MaxSubmitRetries,
+		forwardCh:         make(chan forwardTask, queueSize),
+		retryDrainLimit:   cfg.RetryDrainLimit,
+		submitRetryDelay:  cfg.SubmitRetryInterval,
 	}
 	if r.retryDrainLimit <= 0 {
 		r.retryDrainLimit = 200
-	}
-	if r.submitRetryDrainLimit <= 0 {
-		r.submitRetryDrainLimit = 100
 	}
 	if r.earlyReceiptWait <= 0 {
 		r.earlyReceiptWait = 5 * time.Second
@@ -217,9 +215,11 @@ func (r *Router) SetSouthboundSubmitter(s Submitter) {
 func (r *Router) SetPoolManager(pm *PoolManager) {
 	r.poolManager = pm
 	pm.onAlert = r.HandleAlert
-	pm.onDeliveryPool = func(slots int, pol *DeliveryPolicy) {
+	pm.onPool = func(slots int, pol *DeliveryPolicy) {
 		r.addForwardWorkers(slots)
-		r.early.allowSubmitTime(pol.Timeout)
+		if pol != nil {
+			r.early.allowSubmitTime(pol.Timeout)
+		}
 	}
 }
 
@@ -261,6 +261,13 @@ func (r *Router) StartForwardWorkers(n int) {
 
 func (r *Router) forwardWorker() {
 	for task := range r.forwardCh {
+		if task.retry != nil {
+			if r.beginDelivery() {
+				r.retrySubmit(task.retry)
+				r.deliveries.Done()
+			}
+			continue
+		}
 		r.forwardSubmitRaw(task.conn, task.connID, task.gwMsgID, task.destAddr, task.sourceAddr, task.rawBody)
 	}
 }
@@ -480,24 +487,32 @@ func (r *Router) HandleSubmit(connID string, seqNum uint32, body []byte) {
 	if c != nil {
 		c.InFlightAdd(1)
 	}
+	r.enqueueForward(forwardTask{conn: c, connID: connID, gwMsgID: gwMsgID, destAddr: destAddr, sourceAddr: sourceAddr, rawBody: body})
+}
+
+// enqueueForward hands an accepted message to the forward workers. If their
+// queue is full, the message waits in the store and RunSubmitRetryLoop brings
+// it back as soon as there is room.
+func (r *Router) enqueueForward(t forwardTask) {
 	select {
-	case r.forwardCh <- forwardTask{conn: c, connID: connID, gwMsgID: gwMsgID, destAddr: destAddr, sourceAddr: sourceAddr, rawBody: body}:
-		// Enqueued successfully.
+	case r.forwardCh <- t:
+		return
 	default:
-		// Queue full — enqueue to Pebble submit-retry so the message is
-		// eventually forwarded (or generates a synthetic failure DLR if
-		// retries are exhausted). The engine already received submit_sm_resp
-		// so we must not silently drop the work.
-		r.logger.Warn("forward queue full, enqueueing submit retry",
-			zap.String("gw_msg_id", gwMsgID),
-		)
-		r.metrics.ThrottledTotal.Inc()
-		r.totalThrottled.Add(1)
-		if c != nil {
-			c.InFlightAdd(-1)
-		}
-		r.enqueueSubmitRetryOrFail(gwMsgID, connID, destAddr, sourceAddr, body, 0)
 	}
+	if t.conn != nil {
+		t.conn.InFlightAdd(-1)
+	}
+	if r.store != nil {
+		err := r.store.EnqueueSubmitRetry(&PendingSubmit{
+			GwMsgID: t.gwMsgID, ConnID: t.connID, MSISDN: t.destAddr, SourceAddr: t.sourceAddr, RawBody: t.rawBody,
+			EnqueuedAt: time.Now(),
+		})
+		if err == nil {
+			return
+		}
+		r.logger.Error("cannot store a message that waits for the forward queue", zap.String("gw_msg_id", t.gwMsgID), zap.Error(err))
+	}
+	r.sendSyntheticDLR(t.connID, t.gwMsgID, t.destAddr, t.sourceAddr)
 }
 
 // forwardSubmitRaw sends the raw submit_sm body byte-for-byte to the downstream
@@ -1086,7 +1101,7 @@ func (r *Router) enqueueSubmitRetryOrFail(gwMsgID, connID, destAddr, sourceAddr 
 			SourceAddr: sourceAddr,
 			RawBody:    rawBody,
 			RetryCount: retryCount + 1,
-			EnqueuedAt: time.Now(),
+			EnqueuedAt: time.Now().Add(r.submitRetryDelay), // when it is due
 		})
 		r.logger.Debug("submit queued for retry",
 			zap.String("gw_msg_id", gwMsgID),
@@ -1168,51 +1183,61 @@ func (r *Router) sendFinalReceipt(connID, gwMsgID, destAddr, sourceAddr string, 
 	r.gwCorrelation.Delete(gwMsgID)
 }
 
-// RunSubmitRetryLoop periodically drains failed southbound submits and retries
-// them. After max retries, generates a synthetic failure DLR.
-func (r *Router) RunSubmitRetryLoop(ctx context.Context, interval time.Duration) {
-	if interval <= 0 {
-		return
-	}
-
-	ticker := time.NewTicker(interval)
+// RunSubmitRetryLoop sends the stored messages that are due: failed submits,
+// messages held by a delivery policy and what did not fit in the forward queue.
+// poll is how often it looks for them.
+func (r *Router) RunSubmitRetryLoop(ctx context.Context, poll time.Duration) {
+	ticker := time.NewTicker(poll)
 	defer ticker.Stop()
 
 	for {
 		select {
 		case <-ticker.C:
-			r.drainSubmitRetries()
+			for r.drainSubmitRetries(ctx) {
+			}
 		case <-ctx.Done():
 			return
 		}
 	}
 }
 
-func (r *Router) drainSubmitRetries() {
-	if r.store == nil {
-		return
-	}
+// submitRetryBatch is how many due messages are read from the store at a time.
+const submitRetryBatch = 500
 
-	if !r.beginDelivery() {
-		return
+// drainSubmitRetries starts one batch of due messages, waiting for room in the
+// forward queue, and returns whether more can be due.
+func (r *Router) drainSubmitRetries(ctx context.Context) bool {
+	if r.store == nil || !r.beginDelivery() {
+		return false
 	}
 	defer r.deliveries.Done()
 
-	pending, err := r.store.DrainSubmitRetries(r.submitRetryDrainLimit)
+	pending, err := r.store.DrainSubmitRetries(submitRetryBatch)
 	if err != nil {
 		r.logger.Warn("drain submit retries error", zap.Error(err))
-		return
+		return false
 	}
 
 	var held []*PendingSubmit
 	for _, p := range pending {
-		if _, pol := r.resolveSouth(p.MSISDN); pol != nil || !p.Deadline.IsZero() {
+		if !p.Deadline.IsZero() {
 			held = append(held, p)
 			continue
 		}
-		r.retrySubmit(p)
+		task := forwardTask{retry: p}
+		if p.RetryCount == 0 { // waited for the forward queue, not sent yet
+			task = forwardTask{connID: p.ConnID, gwMsgID: p.GwMsgID, destAddr: p.MSISDN, sourceAddr: p.SourceAddr, rawBody: p.RawBody}
+		}
+		select {
+		case r.forwardCh <- task:
+		case <-ctx.Done():
+			if err := r.store.EnqueueSubmitRetry(p); err != nil {
+				r.logger.Error("cannot put a message back", zap.String("gw_msg_id", p.GwMsgID), zap.Error(err))
+			}
+		}
 	}
 	r.retryHeld(held)
+	return len(pending) == submitRetryBatch && ctx.Err() == nil
 }
 
 // sendHeld sends a message to a pool with a delivery policy, or holds it on if

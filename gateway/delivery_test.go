@@ -153,7 +153,7 @@ func deliveryGateway(t *testing.T, sc *deliveringSMSC, pool SouthboundPoolConfig
 	pool.Name, pool.Host, pool.Port = "sb", "127.0.0.1", sc.ln.Addr().(*net.TCPAddr).Port
 	pool.SystemID, pool.Password, pool.Connections = "gw", "pw", 1
 	pool.ResponseAfterDelivery = true
-	return startReceiptGateway(t, ctx, Config{MaxSubmitRetries: 3, RejectReceiptWaitMs: 200, SubmitRetryDrainLimit: 100},
+	return startReceiptGateway(t, ctx, Config{MaxSubmitRetries: 3, RejectReceiptWaitMs: 200},
 		func(r *Router) {
 			pm := NewPoolManager(r.HandleDeliver, r.logger)
 			r.SetPoolManager(pm)
