@@ -521,9 +521,9 @@ func (r *Router) forwardSubmitRaw(c *Connection, gwMsgID, destAddr, sourceAddr s
 
 	// Try route table first, fall back to single pool.
 	sub, pol := r.resolveSouth(destAddr)
-	switch {
-	case sub == nil:
-	case sub == r.southbound:
+	switch sub {
+	case nil:
+	case r.southbound:
 		r.metrics.RouteResolutions.WithLabelValues("mt", "fallback").Inc()
 	default:
 		r.metrics.RouteResolutions.WithLabelValues("mt", "routed").Inc()
