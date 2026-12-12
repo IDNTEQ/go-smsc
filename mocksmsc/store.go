@@ -9,6 +9,8 @@ import (
 type StoredMessage struct {
 	MessageID  string
 	SourceAddr string
+	SourceTON  byte
+	SourceNPI  byte
 	DestAddr   string
 	Payload    []byte
 	ReceivedAt time.Time

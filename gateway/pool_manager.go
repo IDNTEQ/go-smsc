@@ -20,6 +20,8 @@ type SouthboundPoolConfig struct {
 	SystemID              string `json:"system_id"`
 	Password              string `json:"password"`
 	SourceAddr            string `json:"source_addr"`
+	SourceAddrTON         *uint8 `json:"source_addr_ton,omitempty"` // default from source_addr: 1 for digits, 5 for text
+	SourceAddrNPI         *uint8 `json:"source_addr_npi,omitempty"` // default from source_addr: 1 for digits, 0 for text
 	Connections           int    `json:"connections"`
 	WindowSize            int    `json:"window_size"`
 	TLSEnabled            bool   `json:"tls_enabled"`
@@ -39,6 +41,19 @@ type SouthboundPoolConfig struct {
 	RetryScheduleSec      []int `json:"retry_schedule_sec,omitempty"`   // default 60, 120, 300, 600, 1800, 3600; the last repeats
 	RetryMaxAgeMin        int   `json:"retry_max_age_min,omitempty"`    // default 1440
 	AlertFallbackMin      int   `json:"alert_fallback_min,omitempty"`   // default 60
+}
+
+// source returns the pool's source_addr with its TON and NPI: derived from
+// the address (see smpp.SourceAddress) unless set in the configuration.
+func (cfg *SouthboundPoolConfig) source() (string, byte, byte) {
+	addr, ton, npi := smpp.SourceAddress(cfg.SourceAddr)
+	if cfg.SourceAddrTON != nil {
+		ton = *cfg.SourceAddrTON
+	}
+	if cfg.SourceAddrNPI != nil {
+		npi = *cfg.SourceAddrNPI
+	}
+	return addr, ton, npi
 }
 
 // PoolHealth reports the health of a named pool.
@@ -144,6 +159,7 @@ func (pm *PoolManager) addSMPP(ctx context.Context, cfg *SouthboundPoolConfig) e
 		ifVersion = 0x34
 	}
 
+	sourceAddr, sourceTON, sourceNPI := cfg.source()
 	smppCfg := smpp.Config{
 		Host:            cfg.Host,
 		Port:            cfg.Port,
@@ -155,9 +171,9 @@ func (pm *PoolManager) addSMPP(ctx context.Context, cfg *SouthboundPoolConfig) e
 				go pm.onAlert(a)
 			}
 		},
-		SourceAddr:            cfg.SourceAddr,
-		SourceAddrTON:         0x05,
-		SourceAddrNPI:         0x00,
+		SourceAddr:            sourceAddr,
+		SourceAddrTON:         sourceTON,
+		SourceAddrNPI:         sourceNPI,
 		EnquireLinkSec:        30,
 		TLSEnabled:            cfg.TLSEnabled,
 		TLSInsecureSkipVerify: cfg.TLSInsecureSkipVerify,

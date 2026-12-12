@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"fmt"
 	"os"
 	"strconv"
 	"strings"
@@ -30,6 +31,10 @@ type Config struct {
 	SMSCSystemID   string
 	SMSCPassword   string
 	SMSCSourceAddr string
+	// SMSCSourceAddrTON / NPI (decimal, 0 to 255) replace the TON and NPI
+	// derived from SMSCSourceAddr; empty keeps the derived values.
+	SMSCSourceAddrTON string
+	SMSCSourceAddrNPI string
 
 	// Pool settings
 	PoolConnections int
@@ -113,11 +118,13 @@ func LoadConfig() Config {
 		BootstrapClients: splitList(getEnv("GW_BOOTSTRAP_CLIENTS", "")),
 		BootstrapFile:    getEnv("GW_BOOTSTRAP_FILE", ""),
 
-		SMSCHost:       getEnv("GW_SMSC_HOST", "localhost"),
-		SMSCPort:       getEnvInt("GW_SMSC_PORT", 2775),
-		SMSCSystemID:   getEnv("GW_SMSC_SYSTEM_ID", "smppclient"),
-		SMSCPassword:   getEnv("GW_SMSC_PASSWORD", "password"),
-		SMSCSourceAddr: getEnv("GW_SMSC_SOURCE_ADDR", ""),
+		SMSCHost:          getEnv("GW_SMSC_HOST", "localhost"),
+		SMSCPort:          getEnvInt("GW_SMSC_PORT", 2775),
+		SMSCSystemID:      getEnv("GW_SMSC_SYSTEM_ID", "smppclient"),
+		SMSCPassword:      getEnv("GW_SMSC_PASSWORD", "password"),
+		SMSCSourceAddr:    getEnv("GW_SMSC_SOURCE_ADDR", ""),
+		SMSCSourceAddrTON: getEnv("GW_SMSC_SOURCE_ADDR_TON", ""),
+		SMSCSourceAddrNPI: getEnv("GW_SMSC_SOURCE_ADDR_NPI", ""),
 
 		PoolConnections: getEnvInt("GW_POOL_CONNECTIONS", 5),
 		PoolWindowSize:  getEnvInt("GW_POOL_WINDOW_SIZE", defaultWindow),
@@ -178,6 +185,20 @@ func LoadConfig() Config {
 			BIPIdle:        getEnvDuration("GW_DEVICE_BIP_IDLE", 5*time.Minute),
 		},
 	}
+}
+
+// ParseAddrByte reads an optional TON or NPI: empty gives nil, otherwise a
+// decimal number from 0 to 255.
+func ParseAddrByte(name, v string) (*uint8, error) {
+	if v == "" {
+		return nil, nil
+	}
+	n, err := strconv.ParseUint(v, 10, 8)
+	if err != nil {
+		return nil, fmt.Errorf("%s %q: a number from 0 to 255", name, v)
+	}
+	b := uint8(n)
+	return &b, nil
 }
 
 // getEnvDuration reads a Go duration ("30s", "5m") or whole seconds.
