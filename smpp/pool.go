@@ -21,6 +21,9 @@ type PoolConfig struct {
 }
 
 // Pool manages multiple SMPP connections with windowed submits.
+//
+// The pool owns its clients and its reconnect loop: Close stops the loop,
+// waits for it, then closes every client.
 type Pool struct {
 	config     Config
 	poolConfig PoolConfig
@@ -29,7 +32,10 @@ type Pool struct {
 	conns      []*poolConn
 	nextConn   uint64 // round-robin counter
 	mu         sync.RWMutex
-	done       chan struct{}
+
+	ctx    context.Context // cancelled by Close
+	cancel context.CancelFunc
+	loops  sync.WaitGroup // the reconnect loop
 }
 
 type poolConn struct {
@@ -74,14 +80,15 @@ func NewPool(smppConfig Config, poolConfig PoolConfig, handler DeliverHandler, l
 		poolConfig: poolConfig,
 		handler:    handler,
 		logger:     logger,
-		done:       make(chan struct{}),
 	}
+	p.ctx, p.cancel = context.WithCancel(context.Background())
 	return p
 }
 
 // Connect creates poolConfig.Connections Client instances and connects each one
 // with staggered delays to avoid thundering herd. It starts the background
-// reconnect loop. Returns an error only if ALL connections fail.
+// reconnect loop. Returns an error only if ALL connections fail; nothing is
+// left running then.
 func (p *Pool) Connect(ctx context.Context) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -94,8 +101,9 @@ func (p *Pool) Connect(ctx context.Context) error {
 		if i > 0 {
 			select {
 			case <-ctx.Done():
+				p.conns = p.conns[:i] // no nil members
 				if successCount > 0 {
-					go p.reconnectLoop()
+					p.startReconnectLoop()
 					return nil
 				}
 				return ctx.Err()
@@ -130,7 +138,7 @@ func (p *Pool) Connect(ctx context.Context) error {
 		return fmt.Errorf("all %d pool connections failed", p.poolConfig.Connections)
 	}
 
-	go p.reconnectLoop()
+	p.startReconnectLoop()
 
 	p.logger.Info("SMPP pool connected",
 		zap.Int("active", successCount),
@@ -230,20 +238,15 @@ func (p *Pool) SubmitRaw(body []byte) (*SubmitResponse, error) {
 	return nil, fmt.Errorf("no bound connections with available window capacity")
 }
 
-// Close shuts down the pool: signals the reconnect loop to stop and closes
-// all client connections. Returns the first error encountered.
+// Close shuts down the pool: stops the reconnect loop (an attempt in progress
+// is cancelled) and waits for it, then closes all client connections.
+// Returns the first error encountered.
 func (p *Pool) Close() error {
-	// Signal reconnect loop to stop.
-	select {
-	case <-p.done:
-		// Already closed.
-	default:
-		close(p.done)
-	}
-
-	p.mu.RLock()
+	p.cancel()
+	p.mu.Lock() // a Connect in progress finishes first
 	conns := p.conns
-	p.mu.RUnlock()
+	p.mu.Unlock()
+	p.loops.Wait()
 
 	var firstErr error
 	for _, conn := range conns {
@@ -255,15 +258,26 @@ func (p *Pool) Close() error {
 	return firstErr
 }
 
+// startReconnectLoop runs the reconnect loop unless the pool is closed.
+// Callers hold p.mu, which Close takes after cancelling.
+func (p *Pool) startReconnectLoop() {
+	if p.ctx.Err() != nil {
+		return
+	}
+	p.loops.Add(1)
+	go p.reconnectLoop()
+}
+
 // reconnectLoop runs in the background, periodically checking each connection
 // and attempting to reconnect any that have become unbound.
 func (p *Pool) reconnectLoop() {
+	defer p.loops.Done()
 	ticker := time.NewTicker(p.poolConfig.ReconnectDelay)
 	defer ticker.Stop()
 
 	for {
 		select {
-		case <-p.done:
+		case <-p.ctx.Done():
 			return
 		case <-ticker.C:
 			p.mu.RLock()
@@ -279,7 +293,7 @@ func (p *Pool) reconnectLoop() {
 					zap.Int("index", conn.index),
 				)
 
-				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				ctx, cancel := context.WithTimeout(p.ctx, 15*time.Second)
 				if err := conn.client.Connect(ctx); err != nil {
 					p.logger.Warn("reconnect failed",
 						zap.Int("index", conn.index),
