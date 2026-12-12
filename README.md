@@ -241,6 +241,8 @@ All settings via environment variables:
 | `GW_SMSC_PORT` | `2775` | Upstream SMSC port |
 | `GW_SMSC_SYSTEM_ID` | `smppclient` | Upstream SMSC system_id |
 | `GW_SMSC_PASSWORD` | `password` | Upstream SMSC password |
+| `GW_SMSC_SOURCE_ADDR` | | source_addr of the gateway's own submit_sm. Digits (with or without `+`) go out as an international number (TON 1, NPI 1), text as alphanumeric (TON 5, NPI 0) |
+| `GW_SMSC_SOURCE_ADDR_TON` / `_NPI` | | Replace the derived TON / NPI (0 to 255), e.g. TON 2 for a national short code. In a pool configuration: `source_addr_ton`, `source_addr_npi` |
 | `GW_POOL_CONNECTIONS` | `5` | Southbound connections per pool |
 | `GW_POOL_WINDOW_SIZE` | `100` | Submit window per connection. Throughput is at most window / response time: with 100 ms, 1,000 messages/s per connection. Set it to what your SMSC allows |
 | `GW_DATA_DIR` | `/tmp/smscgw-data` | Pebble data directory |

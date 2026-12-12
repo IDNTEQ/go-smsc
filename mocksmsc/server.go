@@ -257,6 +257,10 @@ func (s *Server) handleConnection(conn net.Conn) {
 			}
 
 			sourceAddr, destAddr, _, shortMessage := smpp.ParseDeliverSM(pdu.Body)
+			var sourceTON, sourceNPI byte
+			if _, off := smpp.ReadCString(pdu.Body, 0); off+1 < len(pdu.Body) {
+				sourceTON, sourceNPI = pdu.Body[off], pdu.Body[off+1]
+			}
 
 			// Generate a unique message ID.
 			s.mu.Lock()
@@ -269,6 +273,8 @@ func (s *Server) handleConnection(conn net.Conn) {
 			storedMsg := &StoredMessage{
 				MessageID:  messageID,
 				SourceAddr: sourceAddr,
+				SourceTON:  sourceTON,
+				SourceNPI:  sourceNPI,
 				DestAddr:   destAddr,
 				Payload:    shortMessage,
 				ReceivedAt: time.Now(),

@@ -580,7 +580,8 @@ func BuildDeliverSMBody(sourceAddr, destAddr string, esmClass byte, shortMessage
 
 // BuildSubmitSMBody constructs a minimal submit_sm body from source/dest
 // addresses and message text. Used by the REST API to inject messages into
-// the forwarding pipeline.
+// the forwarding pipeline. The source TON and NPI follow the address (see
+// smpp.SourceAddress).
 // TODO: refactor to use smpp.TLVSet for the message_payload TLV instead of raw byte
 // manipulation. This would require changing the return type or approach since
 // TLVs should ideally be set on the PDU's TLVs field rather than embedded in Body.
@@ -588,8 +589,9 @@ func BuildSubmitSMBody(sourceAddr, destAddr string, message []byte) []byte {
 	size := len(sourceAddr) + len(destAddr) + 20 + len(message)
 	buf := make([]byte, 0, size)
 
+	sourceAddr, ton, npi := smpp.SourceAddress(sourceAddr)
 	buf = appendCString(buf, "")         // service_type
-	buf = append(buf, 0x00, 0x00)        // source_addr_ton, source_addr_npi
+	buf = append(buf, ton, npi)          // source_addr_ton, source_addr_npi
 	buf = appendCString(buf, sourceAddr) // source_addr
 	buf = append(buf, 0x01, 0x01)        // dest_addr_ton (international), dest_addr_npi (ISDN)
 	buf = appendCString(buf, destAddr)   // destination_addr

@@ -122,6 +122,14 @@ func run(ctx context.Context, cfg gateway.Config, logger *zap.Logger) error {
 			zap.Strings("pools_created", res.PoolsCreated), zap.Strings("mt_routes", res.MTRoutes),
 			zap.Strings("devices", res.Devices))
 	} else if len(poolConfigs) == 0 && cfg.SMSCHost != "" {
+		sourceTON, err := gateway.ParseAddrByte("GW_SMSC_SOURCE_ADDR_TON", cfg.SMSCSourceAddrTON)
+		if err != nil {
+			return err
+		}
+		sourceNPI, err := gateway.ParseAddrByte("GW_SMSC_SOURCE_ADDR_NPI", cfg.SMSCSourceAddrNPI)
+		if err != nil {
+			return err
+		}
 		defaultPoolCfg := &gateway.SouthboundPoolConfig{
 			Name:             "default",
 			Host:             cfg.SMSCHost,
@@ -129,6 +137,8 @@ func run(ctx context.Context, cfg gateway.Config, logger *zap.Logger) error {
 			SystemID:         cfg.SMSCSystemID,
 			Password:         cfg.SMSCPassword,
 			SourceAddr:       cfg.SMSCSourceAddr,
+			SourceAddrTON:    sourceTON,
+			SourceAddrNPI:    sourceNPI,
 			Connections:      cfg.PoolConnections,
 			WindowSize:       cfg.PoolWindowSize,
 			BindMode:         cfg.BindMode,
