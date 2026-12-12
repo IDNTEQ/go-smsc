@@ -218,6 +218,7 @@ func TestReceiptBackToBack(t *testing.T) {
 func TestUnknownReceiptDropped(t *testing.T) {
 	core, logs := observer.New(zapcore.DebugLevel)
 	r := NewRouter(openTestStore(t), newTestMetrics(), Config{ForwardQueueSize: 10, EarlyReceiptWaitMs: 50}, zap.New(core))
+	r.SetServer(NewServer(Config{}, newTestMetrics(), zap.NewNop()))
 	d, err := smpp.ParseDeliver(receipt("99910000001", "99900060", "SMSC-X", "DELIVRD", nil))
 	if err != nil {
 		t.Fatal(err)
@@ -282,6 +283,7 @@ func TestEarlyFailureNotTakenByRefusedSubmit(t *testing.T) {
 func TestRefusalsMatchHeldReceiptsInOrder(t *testing.T) {
 	r := NewRouter(openTestStore(t), newTestMetrics(),
 		Config{ForwardQueueSize: 10, RejectReceiptWaitMs: 60000, EarlyReceiptWaitMs: 60000}, zaptest.NewLogger(t))
+	r.SetServer(NewServer(Config{}, newTestMetrics(), zap.NewNop()))
 	const dst = "99910000088"
 	r.awaitRejectReceipt("GW-A", "engine", dst, "99900060", 0x45)
 	r.awaitRejectReceipt("GW-B", "engine", dst, "99900060", 0x45)

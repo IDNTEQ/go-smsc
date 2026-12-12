@@ -3,6 +3,7 @@ package gateway
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -624,6 +625,10 @@ func (r *Router) forwarded(corr *correlation, smscMsgID, sourceAddr string, rawB
 	r.correlate(smscMsgID, corr)
 }
 
+// errNoServer: a receipt or MO came before SetServer. The SMSC gets a NACK
+// and sends it again.
+var errNoServer = errors.New("router has no northbound server yet")
+
 // HandleDeliver is the DeliverHandler for the southbound SMPP pool.
 // Called when the downstream SMSC sends deliver_sm (DLR or MO).
 // Returns nil to ACK the downstream SMSC immediately.
@@ -631,7 +636,13 @@ func (r *Router) forwarded(corr *correlation, smscMsgID, sourceAddr string, rawB
 // The PDU goes north unchanged (protocol_id, data_coding, esm_class and every
 // TLV, e.g. an SMS-DELIVER-REPORT in a vendor TLV of a receipt). The only
 // change is the message id in a receipt, from the SMSC's id to the gateway's.
+//
+// SetServer must come before the first pool connects; until then every
+// deliver_sm is refused.
 func (r *Router) HandleDeliver(d *smpp.Deliver) error {
+	if r.server == nil {
+		return errNoServer
+	}
 	start := time.Now()
 
 	if smpp.IsDLR(d.ESMClass) {

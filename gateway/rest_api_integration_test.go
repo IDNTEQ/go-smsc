@@ -497,6 +497,7 @@ func TestIntegration_MORouteTable(t *testing.T) {
 	}
 
 	router := NewRouter(store, metrics, cfg, logger)
+	router.SetServer(NewServer(cfg, metrics, logger))
 
 	// Set up a mock HTTP callback server
 	var mu sync.Mutex
