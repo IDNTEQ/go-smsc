@@ -182,3 +182,37 @@ func TestStageDeliveryOutcomes(t *testing.T) {
 		t.Errorf("inflight %d after the deliveries", f.inflight)
 	}
 }
+
+// A message refused with back-pressure has no outcome yet; when it is not sent
+// again after all (no retries left, or past its deadline) it counts as failed.
+func TestStageBackpressureGiveUpCountsFailed(t *testing.T) {
+	r, _ := newTestRouter(t)
+	r.SetServer(NewServer(Config{}, newTestMetrics(), zaptest.NewLogger(t)))
+	failed := func() float64 { return testutil.ToFloat64(r.metrics.Stage.messages.WithLabelValues(stageFailed)) }
+
+	r.enqueueSubmitRetryOrFail("gw-1", "conn", "491700000001", "1234", []byte{0}, r.maxSubmitRetries, true)
+	if got := failed(); got != 1 {
+		t.Fatalf("retries exhausted after back-pressure: failed = %v, want 1", got)
+	}
+	// an attempt that counted its own outcome is not counted again
+	r.enqueueSubmitRetryOrFail("gw-2", "conn", "491700000001", "1234", []byte{0}, r.maxSubmitRetries, false)
+	if got := failed(); got != 1 {
+		t.Fatalf("retries exhausted after a counted attempt: failed = %v, want 1", got)
+	}
+	// queued again while retries are left: no outcome
+	r.enqueueSubmitRetryOrFail("gw-3", "conn", "491700000001", "1234", []byte{0}, 0, true)
+	if got := failed(); got != 1 {
+		t.Fatalf("queued for a retry: failed = %v, want 1", got)
+	}
+
+	past := &PendingSubmit{GwMsgID: "gw-4", ConnID: "conn", MSISDN: "491700000001", Deadline: time.Now().Add(-time.Second)}
+	r.holdSubmit(past, time.Second, "throttled", true)
+	if got := failed(); got != 2 {
+		t.Fatalf("held past its deadline after back-pressure: failed = %v, want 2", got)
+	}
+	past2 := &PendingSubmit{GwMsgID: "gw-5", ConnID: "conn", MSISDN: "491700000001", Deadline: time.Now().Add(-time.Second)}
+	r.holdSubmit(past2, time.Second, "absent", false)
+	if got := failed(); got != 2 {
+		t.Fatalf("held past its deadline after a counted attempt: failed = %v, want 2", got)
+	}
+}

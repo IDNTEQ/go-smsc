@@ -121,14 +121,17 @@ func (s *StageMetrics) Collect(ch chan<- prometheus.Metric) {
 func (s *StageMetrics) count(outcome string) { s.messages.WithLabelValues(outcome).Inc() }
 
 // attempt counts the result of one submit to the next SMSC. afterDelivery: the
-// pool answers when the delivery has ended.
-func (s *StageMetrics) attempt(resp *smpp.SubmitResponse, err error, afterDelivery bool) {
+// pool answers when the delivery has ended. It returns true for back-pressure,
+// which is no outcome: if the message is not sent again after all, the caller
+// counts it as failed.
+func (s *StageMetrics) attempt(resp *smpp.SubmitResponse, err error, afterDelivery bool) (backpressure bool) {
 	outcome, backpressure := attemptOutcome(resp, err, afterDelivery)
 	if backpressure {
 		s.backpressure.Inc()
-		return
+		return true
 	}
 	s.count(outcome)
+	return false
 }
 
 // MAP errors (TS 29.002 17.6.6) in a network_error_code of type GSM.

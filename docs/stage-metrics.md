@@ -24,7 +24,9 @@ traffic through all of them and find the stage that limits it. The series of thi
 
 ## Outcomes
 
-Each attempt has one outcome. A message that is tried again counts once per attempt.
+Each attempt has one outcome. A message that is tried again counts once per attempt. A refusal with
+back-pressure is not an outcome, because the message is sent again; if it is not sent again after all (no
+retries left, or the next attempt would be past its validity period), it counts as `failed`.
 
 | `outcome` | The attempt ended because |
 |---|---|
@@ -34,7 +36,7 @@ Each attempt has one outcome. A message that is tried again counts once per atte
 | `unknown_subscriber` | the answer had a `network_error_code` of type GSM with MAP error 1 |
 | `absent_subscriber` | the same with MAP error 5, 6 or 27 |
 | `rejected` | the source address, the blacklist or the prefix filter of the client refused it, or a REST request had no number or text |
-| `failed` | any other error: no route, no answer, an error response, the store could not keep it, the validity period ended |
+| `failed` | any other error: no route, no answer, an error response, the store could not keep it, the validity period ended, or back-pressure and no further attempt |
 
 All outcomes are reported from the start, at 0.
 

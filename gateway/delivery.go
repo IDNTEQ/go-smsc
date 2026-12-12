@@ -186,7 +186,7 @@ func (r *Router) deliverSouth(sub Submitter, pol *DeliveryPolicy, p *PendingSubm
 	_ = r.recordDelivery(&sent)
 	resp, release, err := r.submitSouth(sub, p.MSISDN, p.RawBody)
 	defer release()
-	r.metrics.Stage.attempt(resp, err, true)
+	_ = r.metrics.Stage.attempt(resp, err, true) // back-pressure is outcomeThrottled below
 	result, se := deliveryOutcome(resp, err)
 
 	if result == outcomeDelivered {
@@ -238,7 +238,7 @@ func (r *Router) deliverSouth(sub Submitter, pol *DeliveryPolicy, p *PendingSubm
 		}
 		fallthrough
 	case outcomeThrottled:
-		r.holdSubmit(p, delay, reason)
+		r.holdSubmit(p, delay, reason, result == outcomeThrottled)
 	}
 	if r.endAttempt(p.MSISDN, start) {
 		// The handset came back while this attempt was still running.
@@ -297,16 +297,23 @@ func (p *PendingSubmit) setDeadline(pol *DeliveryPolicy) {
 }
 
 // holdSubmit queues a message for its next attempt after about delay, or ends
-// it if that is past its deadline.
-func (r *Router) holdSubmit(p *PendingSubmit, delay time.Duration, reason string) {
+// it if that is past its deadline. noOutcome: the last attempt counted no stage
+// outcome (back-pressure), so ending the message counts it as failed.
+func (r *Router) holdSubmit(p *PendingSubmit, delay time.Duration, reason string, noOutcome bool) {
 	p.NextAttempt = time.Now().Add(delay + rand.N(delay/5+1))
+	end := func(stat string) {
+		if noOutcome {
+			r.metrics.Stage.count(stageFailed)
+		}
+		r.giveUp(p, stat, p.LastError, reason)
+	}
 	if r.store == nil || p.NextAttempt.After(p.Deadline) {
-		r.giveUp(p, "EXPIRED", p.LastError, reason)
+		end("EXPIRED")
 		return
 	}
 	if err := r.store.EnqueueSubmitRetry(p); err != nil {
 		r.logger.Error("cannot store a message for its next attempt", zap.String("gw_msg_id", p.GwMsgID), zap.Error(err))
-		r.giveUp(p, "UNDELIV", p.LastError, reason)
+		end("UNDELIV")
 		return
 	}
 	_ = r.store.UpdateMessageLog(p.GwMsgID, func(e *MessageLogEntry) { e.Reason = reason })
