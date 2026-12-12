@@ -30,14 +30,19 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
-	if err := run(ctx, logger); err != nil {
+	if err := run(ctx, gateway.LoadConfig(), logger); err != nil {
 		logger.Fatal("smsc-gateway failed", zap.Error(err))
 	}
 }
 
-func run(ctx context.Context, logger *zap.Logger) error {
-	cfg := gateway.LoadConfig()
-
+// run starts the gateway and blocks until ctx is done.
+//
+// Order matters: a southbound pool hands receipts and MO to the router as
+// soon as it is bound (an SMSC flushes what it queued right after the bind),
+// and the router passes them to the northbound server. So the server, the
+// client accounts and the MO routes are wired before the first pool connects.
+// The listeners open last, once everything a submit needs is in place.
+func run(ctx context.Context, cfg gateway.Config, logger *zap.Logger) error {
 	// 1. Metrics
 	metrics := gateway.NewMetrics()
 
@@ -58,6 +63,24 @@ func run(ctx context.Context, logger *zap.Logger) error {
 	// 5. Pool Manager (manages multiple named southbound pools)
 	poolManager := gateway.NewPoolManager(router.HandleDeliver, logger.Named("pool-mgr"))
 	router.SetPoolManager(poolManager)
+
+	// 6. Northbound server, wired to the router (not listening yet).
+	server := gateway.NewServer(cfg, metrics, logger.Named("server"))
+	server.SetRouter(router)
+	router.SetServer(server)
+
+	// Client accounts must exist before the listener accepts binds.
+	connConfigStore := gateway.NewConnectionConfigStore(store)
+	server.SetConnConfigStore(connConfigStore)
+	if created, err := gateway.BootstrapClients(connConfigStore, cfg.BootstrapClients); err != nil {
+		return err
+	} else if len(created) > 0 {
+		logger.Info("bootstrap: created northbound client accounts", zap.Strings("system_ids", created))
+	}
+
+	// MO routes decide where an MO goes, so they are loaded before the pools.
+	moRoutes, _ := routeConfig.LoadAllMORoutes()
+	router.SetMORoutes(moRoutes)
 
 	// Load persisted pool configs from Pebble and connect each.
 	poolConfigs, _ := routeConfig.LoadAllPoolConfigs()
@@ -146,25 +169,10 @@ func run(ctx context.Context, logger *zap.Logger) error {
 	defer router.StopDeliveries() // after the pools are closed, before the store is
 	defer poolManager.Close()
 
-	// Load route tables from Pebble.
+	// MT routes only steer submits, which arrive once the listener is open.
+	// They are loaded after the bootstrap, which can add some.
 	mtRoutes, _ := routeConfig.LoadAllMTRoutes()
-	moRoutes, _ := routeConfig.LoadAllMORoutes()
 	router.SetMTRoutes(mtRoutes)
-	router.SetMORoutes(moRoutes)
-
-	// 6. Northbound server
-	server := gateway.NewServer(cfg, metrics, logger.Named("server"))
-	server.SetRouter(router)
-	router.SetServer(server)
-
-	// Client accounts must exist before the listener accepts binds.
-	connConfigStore := gateway.NewConnectionConfigStore(store)
-	server.SetConnConfigStore(connConfigStore)
-	if created, err := gateway.BootstrapClients(connConfigStore, cfg.BootstrapClients); err != nil {
-		return err
-	} else if len(created) > 0 {
-		logger.Info("bootstrap: created northbound client accounts", zap.Strings("system_ids", created))
-	}
 
 	// Before any new message can arrive.
 	if err := router.RecoverDeliveries(); err != nil {
@@ -177,8 +185,7 @@ func run(ctx context.Context, logger *zap.Logger) error {
 	}
 	defer server.Stop()
 
-	// Device gateway listeners (receipts and MO go through the router, which
-	// now has its northbound server).
+	// Device gateway listeners (receipts and MO go through the router).
 	if deviceGW != nil {
 		if err := deviceGW.Start(); err != nil {
 			return err
