@@ -44,7 +44,7 @@ func main() {
 // The listeners open last, once everything a submit needs is in place.
 func run(ctx context.Context, cfg gateway.Config, logger *zap.Logger) error {
 	// 1. Metrics
-	metrics := gateway.NewMetrics()
+	metrics := gateway.NewMetrics(cfg.InstanceName())
 
 	// 2. Pebble message store
 	store, err := gateway.NewMessageStore(cfg.DataDir, logger.Named("store"))

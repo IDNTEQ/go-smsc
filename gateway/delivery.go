@@ -176,6 +176,7 @@ func (r *Router) deliverSouth(sub Submitter, pol *DeliveryPolicy, p *PendingSubm
 	p.RawBody = r.withAlertRequest(p, pol)
 	p.setDeadline(pol)
 	if time.Now().After(p.Deadline) {
+		r.metrics.Stage.count(stageFailed)
 		r.giveUp(p, "EXPIRED", p.LastError, "validity period over")
 		return
 	}
@@ -185,6 +186,7 @@ func (r *Router) deliverSouth(sub Submitter, pol *DeliveryPolicy, p *PendingSubm
 	_ = r.recordDelivery(&sent)
 	resp, release, err := r.submitSouth(sub, p.MSISDN, p.RawBody)
 	defer release()
+	r.metrics.Stage.attempt(resp, err, true)
 	result, se := deliveryOutcome(resp, err)
 
 	if result == outcomeDelivered {
@@ -213,6 +215,7 @@ func (r *Router) deliverSouth(sub Submitter, pol *DeliveryPolicy, p *PendingSubm
 	)
 
 	delay := throttleDelay
+	p.AwaitHandset = false
 	switch result {
 	case outcomePermanent:
 		r.giveUp(p, "UNDELIV", se, reason)
@@ -225,6 +228,8 @@ func (r *Router) deliverSouth(sub Submitter, pol *DeliveryPolicy, p *PendingSubm
 		p.RetryCount++
 		if se != nil {
 			p.LastError = se
+			dfr, ok := se.TLVs.GetUint8(smpp.TagDeliveryFailureReason)
+			p.AwaitHandset = ok && dfr == failureDestUnavailable
 			if set, _ := se.TLVs.GetUint8(smpp.TagDPFResult); set == 1 {
 				// The network tells us when the handset is back. The timer is
 				// only there for an alert that gets lost.

@@ -132,7 +132,7 @@ CGO_ENABLED=0 go build -o smsc-gateway ./cmd/smsc-gateway
 - **API key auth** — SHA-256 hashed API keys with per-key rate limits
 - **Admin auth** — bcrypt passwords with JWT sessions
 - **TLS** — optional TLS for both SMPP and HTTP
-- **Prometheus metrics** — 20+ gauges and counters
+- **Prometheus metrics** — 20+ gauges and counters, plus the stage metrics that every process of a message chain shares: how full the gateway is and how each message left it ([docs/stage-metrics.md](docs/stage-metrics.md))
 - **Retry with backoff** — automatic retry for failed southbound submits
 - **Delivery retries** — schedule, alert-triggered retry and outcome handling for SMSCs without a message store ([docs/delivery-retry.md](docs/delivery-retry.md))
 - **Rate limiting** — per-connection TPS limits
@@ -157,7 +157,7 @@ func main() {
     ctx := context.Background()
 
     cfg := gateway.LoadConfig()                        // reads GW_* env vars
-    metrics := gateway.NewMetrics()
+    metrics := gateway.NewMetrics(cfg.InstanceName())
     store, _ := gateway.NewMessageStore(cfg.DataDir, logger)
     defer store.Close()
 
@@ -236,6 +236,7 @@ All settings via environment variables:
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `GW_LISTEN_ADDR` | `:2776` | Northbound SMPP listen address |
+| `GW_INSTANCE` | the listen address | Name of this gateway in the stage metrics (`instance` label). Without a host in the listen address, the host name is used |
 | `GW_SERVER_PASSWORD` | `password` | Password for SMPP client auth |
 | `GW_SMSC_HOST` | `localhost` | Upstream SMSC host |
 | `GW_SMSC_PORT` | `2775` | Upstream SMSC port |

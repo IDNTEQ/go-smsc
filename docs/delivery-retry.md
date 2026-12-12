@@ -108,3 +108,6 @@ The store is written to the disk every 10 ms. A crash can lose what was accepted
 
 - `smscgw_submit_total{status="failed_temporary|failed_throttled|failed_permanent|failed_unknown"}`
 - `smscgw_alert_total{result="released|nothing_held"}`
+- The stage metrics ([stage-metrics.md](stage-metrics.md)) count each attempt as `delivered`, `absent_subscriber`,
+  `unknown_subscriber` or `failed`, and a refusal with `ESME_RTHROTTLED` or `ESME_RMSGQFUL` as back-pressure received.
+  `pipeline_stage_queue_depth{queue="coverage"}` are the messages that wait for the handset to come back.
