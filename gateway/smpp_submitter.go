@@ -27,6 +27,12 @@ func (s *SMPPSubmitter) IsHealthy() bool {
 	return s.pool.ActiveConnections() > 0
 }
 
+// Window returns the submits waiting for their response and the window size
+// of the pool.
+func (s *SMPPSubmitter) Window() (used, size int) {
+	return s.pool.Window()
+}
+
 // Close shuts down the underlying SMPP pool.
 func (s *SMPPSubmitter) Close() error {
 	return s.pool.Close()

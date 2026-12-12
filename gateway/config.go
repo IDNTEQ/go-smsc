@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"fmt"
+	"net"
 	"os"
 	"strconv"
 	"strings"
@@ -10,6 +11,10 @@ import (
 
 // Config holds all SMSC Gateway configuration.
 type Config struct {
+	// Instance names this gateway in the stage metrics (GW_INSTANCE). Empty:
+	// the SMPP listen address, with the host name if it has no host.
+	Instance string
+
 	// Northbound (server) — accepts engine connections
 	ListenAddr     string
 	AllowedEngines []string // system_id whitelist (empty = allow all)
@@ -105,11 +110,30 @@ type Config struct {
 	Device DeviceConfig
 }
 
+// InstanceName is the instance label of the stage metrics: GW_INSTANCE, else
+// the SMPP listen address with the host name where it has no host.
+func (c Config) InstanceName() string {
+	if c.Instance != "" {
+		return c.Instance
+	}
+	host, port, err := net.SplitHostPort(c.ListenAddr)
+	if err != nil {
+		return c.ListenAddr
+	}
+	if ip := net.ParseIP(host); host == "" || (ip != nil && ip.IsUnspecified()) {
+		if h, err := os.Hostname(); err == nil {
+			host = h
+		}
+	}
+	return net.JoinHostPort(host, port)
+}
+
 // LoadConfig reads configuration from environment variables.
 func LoadConfig() Config {
 	allowed := splitList(getEnv("GW_ALLOWED_ENGINES", ""))
 
 	return Config{
+		Instance:       getEnv("GW_INSTANCE", ""),
 		ListenAddr:     getEnv("GW_LISTEN_ADDR", ":2776"),
 		AllowedEngines: allowed,
 		ServerSystemID: getEnv("GW_SERVER_SYSTEM_ID", "smscgw"),

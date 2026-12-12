@@ -39,10 +39,14 @@ type Metrics struct {
 	DeviceMOTotal      *prometheus.CounterVec // labels: outcome
 	DeviceBIPBytes     *prometheus.CounterVec // labels: direction (up = device to target, down)
 	DeviceAuthFailures prometheus.Counter
+
+	// Stage metrics of the message chain (stage.go)
+	Stage *StageMetrics
 }
 
-// NewMetrics creates and registers all gateway metrics.
-func NewMetrics() *Metrics {
+// NewMetrics creates and registers all gateway metrics. instance names this
+// gateway in the stage metrics.
+func NewMetrics(instance string) *Metrics {
 	m := &Metrics{
 		NorthboundConnections: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "smscgw_northbound_connections",
@@ -146,6 +150,7 @@ func NewMetrics() *Metrics {
 			Name: "smscgw_device_auth_failures_total",
 			Help: "Failed device authentications",
 		}),
+		Stage: newStageMetrics(instance),
 	}
 
 	prometheus.MustRegister(
@@ -175,6 +180,7 @@ func NewMetrics() *Metrics {
 		m.DeviceBIPBytes,
 		m.DeviceAuthFailures,
 	)
+	m.Stage.register(prometheus.DefaultRegisterer)
 
 	return m
 }

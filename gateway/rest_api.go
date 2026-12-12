@@ -57,6 +57,7 @@ func (r *Router) HandleHTTPSubmit(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	if body.To == "" || body.Body == "" {
+		r.metrics.Stage.count(stageRejected)
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "to and body are required"})
 		return
 	}
@@ -79,6 +80,7 @@ func (r *Router) HandleHTTPSubmit(w http.ResponseWriter, req *http.Request) {
 	// What is accepted must survive a crash.
 	stored := &PendingSubmit{GwMsgID: gwMsgID, ConnID: "rest-api", MSISDN: body.To, SourceAddr: body.From, RawBody: rawBody, EnqueuedAt: time.Now()}
 	if err := r.recordDelivery(stored); err != nil {
+		r.metrics.Stage.count(stageFailed)
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "cannot store the message"})
 		return
 	}
@@ -155,6 +157,7 @@ func (r *Router) HandleHTTPBatchSubmit(w http.ResponseWriter, req *http.Request)
 
 		stored := &PendingSubmit{GwMsgID: gwMsgID, ConnID: "rest-api", MSISDN: msg.To, SourceAddr: msg.From, RawBody: rawBody, EnqueuedAt: time.Now()}
 		if err := r.recordDelivery(stored); err != nil {
+			r.metrics.Stage.count(stageFailed)
 			results = append(results, SMSSubmitResponse{ID: gwMsgID, Status: "failed", To: msg.To, Reference: msg.Reference})
 			continue
 		}

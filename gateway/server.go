@@ -333,6 +333,19 @@ func (s *Server) RoundRobinConnID() string {
 	return ""
 }
 
+// boundConnections returns the bound connections.
+func (s *Server) boundConnections() []*Connection {
+	s.connMu.RLock()
+	defer s.connMu.RUnlock()
+	out := make([]*Connection, 0, len(s.conns))
+	for _, c := range s.conns {
+		if c.IsBound() {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
 // BoundConnectionIDs returns a list of all currently bound connection IDs.
 func (s *Server) BoundConnectionIDs() []string {
 	s.connMu.RLock()

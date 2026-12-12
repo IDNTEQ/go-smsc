@@ -141,6 +141,7 @@ func NewRouter(store *MessageStore, metrics *Metrics, cfg Config, logger *zap.Lo
 	if r.retryDrainLimit <= 0 {
 		r.retryDrainLimit = 200
 	}
+	metrics.Stage.setFill(r.stageFill)
 	if r.earlyReceiptWait <= 0 {
 		r.earlyReceiptWait = 5 * time.Second
 	}
@@ -321,6 +322,7 @@ func (r *Router) HandleSubmit(connID string, seqNum uint32, body []byte) {
 					}
 				}
 				if !allowed {
+					r.metrics.Stage.count(stageRejected)
 					r.logger.Debug("submit blocked by source address whitelist",
 						zap.String("conn_id", connID),
 						zap.String("source", sourceAddr),
@@ -352,6 +354,7 @@ func (r *Router) HandleSubmit(connID string, seqNum uint32, body []byte) {
 				zap.String("dest", destAddr),
 			)
 			r.metrics.BlacklistedTotal.Inc()
+			r.metrics.Stage.count(stageRejected)
 			if r.store != nil {
 				_ = r.store.LogMessage(&MessageLogEntry{
 					GwMsgID:    fmt.Sprintf("rejected-%d", r.msgSeq.Add(1)),
@@ -381,6 +384,7 @@ func (r *Router) HandleSubmit(connID string, seqNum uint32, body []byte) {
 			}
 		}
 		if !allowed {
+			r.metrics.Stage.count(stageRejected)
 			r.logger.Debug("submit blocked by prefix filter",
 				zap.String("conn_id", connID),
 				zap.String("dest", destAddr),
@@ -415,6 +419,7 @@ func (r *Router) HandleSubmit(connID string, seqNum uint32, body []byte) {
 				zap.Int("limit", effectiveTPS),
 			)
 			r.metrics.ThrottledTotal.Inc()
+			r.metrics.Stage.count(stageThrottled)
 			r.totalThrottled.Add(1)
 			if r.store != nil {
 				_ = r.store.LogMessage(&MessageLogEntry{
@@ -443,6 +448,7 @@ func (r *Router) HandleSubmit(connID string, seqNum uint32, body []byte) {
 	msg := &PendingSubmit{GwMsgID: gwMsgID, ConnID: connID, MSISDN: destAddr, SourceAddr: sourceAddr, RawBody: body, EnqueuedAt: start}
 	if err := r.recordDelivery(msg); err != nil {
 		r.metrics.SubmitTotal.WithLabelValues("store_error").Inc()
+		r.metrics.Stage.count(stageFailed)
 		if c != nil {
 			_ = c.SendSubmitSMResp(seqNum, smpp.StatusSysErr, "")
 		}
@@ -506,6 +512,7 @@ func (r *Router) enqueueForward(t forwardTask) {
 		}
 		r.logger.Error("cannot store a message that waits for the forward queue", zap.String("gw_msg_id", t.msg.GwMsgID), zap.Error(err))
 	}
+	r.metrics.Stage.count(stageFailed)
 	r.sendSyntheticDLR(t.msg.ConnID, t.msg.GwMsgID, t.msg.MSISDN, t.msg.SourceAddr)
 }
 
@@ -535,12 +542,14 @@ func (r *Router) forwardSubmitRaw(p *PendingSubmit) {
 		)
 		r.metrics.RouteResolutions.WithLabelValues("mt", "no_route").Inc()
 		r.metrics.SubmitTotal.WithLabelValues("forward_error").Inc()
-		r.enqueueSubmitRetryOrFail(gwMsgID, connID, destAddr, sourceAddr, rawBody, 0)
+		r.metrics.Stage.count(stageFailed)
+		r.enqueueSubmitRetryOrFail(gwMsgID, connID, destAddr, sourceAddr, rawBody, 0, false)
 		return
 	}
 
 	resp, release, err := r.submitSouth(sub, destAddr, rawBody)
 	defer release()
+	bp := r.metrics.Stage.attempt(resp, err, false)
 	if err != nil {
 		r.logger.Warn("southbound submit failed",
 			zap.String("conn_id", connID),
@@ -549,7 +558,7 @@ func (r *Router) forwardSubmitRaw(p *PendingSubmit) {
 			zap.Error(err),
 		)
 		r.metrics.SubmitTotal.WithLabelValues("forward_error").Inc()
-		r.enqueueSubmitRetryOrFail(gwMsgID, connID, destAddr, sourceAddr, rawBody, 0)
+		r.enqueueSubmitRetryOrFail(gwMsgID, connID, destAddr, sourceAddr, rawBody, 0, false)
 		return
 	}
 
@@ -565,7 +574,7 @@ func (r *Router) forwardSubmitRaw(p *PendingSubmit) {
 			r.awaitRejectReceipt(gwMsgID, connID, destAddr, sourceAddr, se.Status)
 			return
 		}
-		r.enqueueSubmitRetryOrFail(gwMsgID, connID, destAddr, sourceAddr, rawBody, 0)
+		r.enqueueSubmitRetryOrFail(gwMsgID, connID, destAddr, sourceAddr, rawBody, 0, bp)
 		return
 	}
 
@@ -1081,8 +1090,9 @@ func (r *Router) TotalThrottled() int64 { return r.totalThrottled.Load() }
 // enqueueSubmitRetryOrFail either queues a failed submit for retry, or sends
 // a synthetic failure DLR if retries are exhausted. This ensures the engine
 // always learns about delivery failures — without this, cards would stay
-// stuck in awaiting_dlr forever.
-func (r *Router) enqueueSubmitRetryOrFail(gwMsgID, connID, destAddr, sourceAddr string, rawBody []byte, retryCount int) {
+// stuck in awaiting_dlr forever. noOutcome: the last attempt counted no stage
+// outcome (back-pressure), so giving up counts it as failed.
+func (r *Router) enqueueSubmitRetryOrFail(gwMsgID, connID, destAddr, sourceAddr string, rawBody []byte, retryCount int, noOutcome bool) {
 	if r.maxSubmitRetries > 0 && retryCount < r.maxSubmitRetries && r.store != nil {
 		err := r.store.EnqueueSubmitRetry(&PendingSubmit{
 			GwMsgID:    gwMsgID,
@@ -1105,6 +1115,9 @@ func (r *Router) enqueueSubmitRetryOrFail(gwMsgID, connID, destAddr, sourceAddr 
 	}
 
 	// Retries exhausted — send synthetic failure DLR to the engine.
+	if noOutcome {
+		r.metrics.Stage.count(stageFailed)
+	}
 	r.sendSyntheticDLR(connID, gwMsgID, destAddr, sourceAddr)
 }
 
@@ -1235,8 +1248,10 @@ func (r *Router) sendHeld(sub Submitter, pol *DeliveryPolicy, p *PendingSubmit) 
 		r.deliverSouth(sub, pol, p)
 		return
 	}
+	r.metrics.Stage.count(stageFailed)
+	p.AwaitHandset = false
 	p.setDeadline(pol)
-	r.holdSubmit(p, unroutedDelay, "no connection to the SMSC")
+	r.holdSubmit(p, unroutedDelay, "no connection to the SMSC", false)
 }
 
 // retrySubmit sends one queued submit south again.
@@ -1255,12 +1270,14 @@ func (r *Router) retrySubmit(p *PendingSubmit) {
 		return
 	}
 	if sub == nil {
-		r.enqueueSubmitRetryOrFail(p.GwMsgID, p.ConnID, p.MSISDN, p.SourceAddr, p.RawBody, p.RetryCount)
+		r.metrics.Stage.count(stageFailed)
+		r.enqueueSubmitRetryOrFail(p.GwMsgID, p.ConnID, p.MSISDN, p.SourceAddr, p.RawBody, p.RetryCount, false)
 		return
 	}
 
 	resp, release, err := r.submitSouth(sub, p.MSISDN, p.RawBody)
 	defer release()
+	bp := r.metrics.Stage.attempt(resp, err, false)
 	if err == nil && resp.Error != nil {
 		if se, ok := resp.Error.(*smpp.StatusError); ok && !se.Transient() {
 			r.awaitRejectReceipt(p.GwMsgID, p.ConnID, p.MSISDN, p.SourceAddr, se.Status)
@@ -1269,7 +1286,7 @@ func (r *Router) retrySubmit(p *PendingSubmit) {
 	}
 	if err != nil || resp.Error != nil {
 		// Still failing: retry or give up.
-		r.enqueueSubmitRetryOrFail(p.GwMsgID, p.ConnID, p.MSISDN, p.SourceAddr, p.RawBody, p.RetryCount)
+		r.enqueueSubmitRetryOrFail(p.GwMsgID, p.ConnID, p.MSISDN, p.SourceAddr, p.RawBody, p.RetryCount, bp)
 		return
 	}
 

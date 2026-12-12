@@ -103,6 +103,7 @@ func newTestMetrics() *Metrics {
 			Name: "test_smscgw_device_bip_bytes_total",
 		}, []string{"direction"}),
 		DeviceAuthFailures: prometheus.NewCounter(prometheus.CounterOpts{Name: "test_smscgw_device_auth_failures_total"}),
+		Stage:              newStageMetrics("test"),
 	}
 }
 

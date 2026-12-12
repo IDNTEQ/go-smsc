@@ -325,28 +325,26 @@ func (p *Pool) ActiveConnections() int {
 	return count
 }
 
-// WindowUtilization returns the ratio of used window slots to total window
-// capacity across all connections. Useful for observability and metrics.
-func (p *Pool) WindowUtilization() float64 {
+// Window returns the submits waiting for their response and the window size,
+// both summed over all connections of the pool, bound or not.
+func (p *Pool) Window() (used, size int) {
 	p.mu.RLock()
 	conns := p.conns
 	p.mu.RUnlock()
 
-	if len(conns) == 0 {
-		return 0
-	}
-
-	totalCapacity := 0
-	totalUsed := 0
 	for _, conn := range conns {
-		cap := cap(conn.window)
-		totalCapacity += cap
-		totalUsed += len(conn.window)
+		size += cap(conn.window)
+		used += len(conn.window)
 	}
+	return used, size
+}
 
-	if totalCapacity == 0 {
+// WindowUtilization returns the ratio of used window slots to total window
+// capacity across all connections. Useful for observability and metrics.
+func (p *Pool) WindowUtilization() float64 {
+	used, size := p.Window()
+	if size == 0 {
 		return 0
 	}
-
-	return float64(totalUsed) / float64(totalCapacity)
+	return float64(used) / float64(size)
 }

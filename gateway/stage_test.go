@@ -1,0 +1,218 @@
+package gateway
+
+import (
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	"go.uber.org/zap/zaptest"
+
+	"github.com/idnteq/go-smsc/smpp"
+)
+
+func TestStageAttemptOutcome(t *testing.T) {
+	refused := func(status uint32, tlvs smpp.TLVSet) *smpp.SubmitResponse {
+		return &smpp.SubmitResponse{Error: &smpp.StatusError{Status: status, TLVs: tlvs}}
+	}
+	nec := func(code byte) smpp.TLVSet { return smpp.TLVSet{smpp.TagNetworkErrorCode: {networkTypeGSM, 0, code}} }
+	for _, tc := range []struct {
+		name          string
+		resp          *smpp.SubmitResponse
+		err           error
+		afterDelivery bool
+		want          string
+		backpressure  bool
+	}{
+		{"accepted", &smpp.SubmitResponse{MessageID: "1"}, nil, false, stageForwarded, false},
+		{"delivered", &smpp.SubmitResponse{MessageID: "1"}, nil, true, stageDelivered, false},
+		{"not sent", nil, errors.New("no connection"), false, stageFailed, false},
+		{"timeout", nil, smpp.ErrResponseTimeout, true, stageFailed, false},
+		{"throttled", refused(smpp.StatusThrottled, nil), nil, true, "", true},
+		{"queue full", refused(smpp.StatusMsgQFull, nil), nil, false, "", true},
+		{"unknown subscriber", refused(smpp.StatusSysErr, nec(1)), nil, true, stageUnknownSubscriber, false},
+		{"unidentified subscriber", refused(smpp.StatusSysErr, nec(5)), nil, true, stageAbsentSubscriber, false},
+		{"absent subscriber SM", refused(smpp.StatusSysErr, nec(6)), nil, true, stageAbsentSubscriber, false},
+		{"absent subscriber", refused(smpp.StatusSysErr, nec(27)), nil, true, stageAbsentSubscriber, false},
+		{"other MAP error", refused(smpp.StatusSysErr, nec(32)), nil, true, stageFailed, false},
+		{"not a GSM code", refused(smpp.StatusSysErr, smpp.TLVSet{smpp.TagNetworkErrorCode: {8, 0, 1}}), nil, true, stageFailed, false},
+		{"connection lost", &smpp.SubmitResponse{Error: &smpp.StatusError{Status: smpp.StatusThrottled, ConnectionLost: true}}, nil, true, stageFailed, false},
+	} {
+		got, bp := attemptOutcome(tc.resp, tc.err, tc.afterDelivery)
+		if got != tc.want || bp != tc.backpressure {
+			t.Errorf("%s: %q %v, want %q %v", tc.name, got, bp, tc.want, tc.backpressure)
+		}
+	}
+}
+
+func TestStageMetricsExposition(t *testing.T) {
+	s := newStageMetrics("smsc-1")
+	reg := prometheus.NewRegistry()
+	s.register(reg)
+	s.setFill(func() stageFill {
+		return stageFill{inflight: 7, capacity: 5000, rateLimit: 200, queues: [queueCount]int{3, 2, 1}}
+	})
+	s.attempt(&smpp.SubmitResponse{Error: &smpp.StatusError{Status: smpp.StatusThrottled}}, nil, true)
+	s.count(stageThrottled)
+
+	want := `
+# HELP pipeline_stage_backpressure_received_total Submits the next SMSC refused with ESME_RTHROTTLED or ESME_RMSGQFUL; they are sent again
+# TYPE pipeline_stage_backpressure_received_total counter
+pipeline_stage_backpressure_received_total{instance="smsc-1",stage="go_smsc"} 1
+# HELP pipeline_stage_capacity SMPP window size times connections, summed over the southbound pools
+# TYPE pipeline_stage_capacity gauge
+pipeline_stage_capacity{instance="smsc-1",stage="go_smsc"} 5000
+# HELP pipeline_stage_inflight Submits sent to the next SMSC and not answered yet (SMPP window in use, all pools)
+# TYPE pipeline_stage_inflight gauge
+pipeline_stage_inflight{instance="smsc-1",stage="go_smsc"} 7
+# HELP pipeline_stage_messages_total Message attempts by how they left the stage: forwarded, delivered, throttled, unknown_subscriber, absent_subscriber, rejected, failed
+# TYPE pipeline_stage_messages_total counter
+pipeline_stage_messages_total{instance="smsc-1",outcome="absent_subscriber",stage="go_smsc"} 0
+pipeline_stage_messages_total{instance="smsc-1",outcome="delivered",stage="go_smsc"} 0
+pipeline_stage_messages_total{instance="smsc-1",outcome="failed",stage="go_smsc"} 0
+pipeline_stage_messages_total{instance="smsc-1",outcome="forwarded",stage="go_smsc"} 0
+pipeline_stage_messages_total{instance="smsc-1",outcome="rejected",stage="go_smsc"} 0
+pipeline_stage_messages_total{instance="smsc-1",outcome="throttled",stage="go_smsc"} 1
+pipeline_stage_messages_total{instance="smsc-1",outcome="unknown_subscriber",stage="go_smsc"} 0
+# HELP pipeline_stage_queue_depth Messages waiting: ready (for a forward worker), retry (for the next attempt), coverage (for the handset to come back)
+# TYPE pipeline_stage_queue_depth gauge
+pipeline_stage_queue_depth{instance="smsc-1",queue="coverage",stage="go_smsc"} 1
+pipeline_stage_queue_depth{instance="smsc-1",queue="ready",stage="go_smsc"} 3
+pipeline_stage_queue_depth{instance="smsc-1",queue="retry",stage="go_smsc"} 2
+# HELP pipeline_stage_rate_limit_per_second Sum of the submit rate limits of the bound clients; 0 if none is bound or one has no limit
+# TYPE pipeline_stage_rate_limit_per_second gauge
+pipeline_stage_rate_limit_per_second{instance="smsc-1",stage="go_smsc"} 200
+`
+	if err := testutil.GatherAndCompare(reg, strings.NewReader(want)); err != nil {
+		t.Error(err)
+	}
+}
+
+func TestStageInstanceName(t *testing.T) {
+	if got := (Config{Instance: "ota1-smsc", ListenAddr: "127.0.0.1:2775"}).InstanceName(); got != "ota1-smsc" {
+		t.Errorf("configured: %q", got)
+	}
+	if got := (Config{ListenAddr: "127.0.10.20:2775"}).InstanceName(); got != "127.0.10.20:2775" {
+		t.Errorf("listen address: %q", got)
+	}
+	if got := (Config{ListenAddr: ":2776"}).InstanceName(); strings.HasPrefix(got, ":") || !strings.HasSuffix(got, ":2776") {
+		t.Errorf("no host: %q", got)
+	}
+}
+
+// The store counts its queues by what the messages wait for, also after a restart.
+func TestStageSubmitQueuesSurviveARestart(t *testing.T) {
+	dir := t.TempDir()
+	open := func() *MessageStore {
+		s, err := NewMessageStore(dir, zaptest.NewLogger(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	s := open()
+	now := time.Now()
+	for _, p := range []*PendingSubmit{
+		{GwMsgID: "ready", EnqueuedAt: now},
+		{GwMsgID: "retry", RetryCount: 1, EnqueuedAt: now},
+		{GwMsgID: "throttled", MSISDN: "1", EnqueuedAt: now, NextAttempt: now.Add(time.Hour), Deadline: now.Add(2 * time.Hour)},
+		{GwMsgID: "absent", MSISDN: "2", EnqueuedAt: now, NextAttempt: now.Add(time.Hour), Deadline: now.Add(2 * time.Hour), AwaitHandset: true},
+	} {
+		if err := s.EnqueueSubmitRetry(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := [queueCount]int{1, 2, 1}
+	if got := s.SubmitQueues(); got != want {
+		t.Fatalf("queues %v, want %v", got, want)
+	}
+	_ = s.Close()
+	s = open()
+	defer func() { _ = s.Close() }()
+	if got := s.SubmitQueues(); got != want {
+		t.Fatalf("after a restart %v, want %v", got, want)
+	}
+	// "ready" and "retry" are due now
+	if due, err := s.DrainSubmitRetries(0); err != nil || len(due) != 2 {
+		t.Fatalf("drained %d %v", len(due), err)
+	}
+	if got := s.SubmitQueues(); got != [queueCount]int{0, 1, 1} || s.PendingSubmitRetryCount() != 2 {
+		t.Fatalf("after the drain %v", got)
+	}
+}
+
+// Outcomes and queues of a pool that answers after the delivery: an absent
+// handset waits in the coverage queue until its alert, then is delivered; an
+// unknown number ends at once.
+func TestStageDeliveryOutcomes(t *testing.T) {
+	const unknown = "99910000102"
+	sc := startDeliveringSMSC(t)
+	sc.plans[testDest] = []answer{absentAlertSet, delivered}
+	sc.plans[unknown] = []answer{{status: smpp.StatusInvDstAdr, tlvs: smpp.TLVSet{
+		smpp.TagDeliveryFailureReason: {1},
+		smpp.TagNetworkErrorCode:      {3, 0, 1},
+	}}}
+	g := deliveryGateway(t, sc, SouthboundPoolConfig{RetryScheduleSec: []int{1}, RequestAlert: true})
+	stage := g.router.metrics.Stage
+	outcome := func(o string) float64 { return testutil.ToFloat64(stage.messages.WithLabelValues(o)) }
+
+	if f := g.router.stageFill(); f.capacity != defaultDeliveryWindow {
+		t.Errorf("capacity %d, want %d", f.capacity, defaultDeliveryWindow)
+	}
+	g.submit(t, testDest)
+	waitUntil(t, "message waits for the handset", func() bool { return g.router.stageFill().queues[queueCoverage] == 1 })
+	if outcome(stageAbsentSubscriber) != 1 {
+		t.Errorf("absent_subscriber %v", outcome(stageAbsentSubscriber))
+	}
+	sc.alert(testDest, 0)
+	g.collect(1, alertSpread+5*time.Second)
+	if outcome(stageDelivered) != 1 || g.router.stageFill().queues != [queueCount]int{} {
+		t.Errorf("delivered %v, queues %v", outcome(stageDelivered), g.router.stageFill().queues)
+	}
+
+	g.submit(t, unknown)
+	g.collect(1, 5*time.Second)
+	if outcome(stageUnknownSubscriber) != 1 || outcome(stageFailed) != 0 || outcome(stageForwarded) != 0 {
+		t.Errorf("unknown_subscriber %v failed %v forwarded %v", outcome(stageUnknownSubscriber),
+			outcome(stageFailed), outcome(stageForwarded))
+	}
+	if f := g.router.stageFill(); f.inflight != 0 {
+		t.Errorf("inflight %d after the deliveries", f.inflight)
+	}
+}
+
+// A message refused with back-pressure has no outcome yet; when it is not sent
+// again after all (no retries left, or past its deadline) it counts as failed.
+func TestStageBackpressureGiveUpCountsFailed(t *testing.T) {
+	r, _ := newTestRouter(t)
+	r.SetServer(NewServer(Config{}, newTestMetrics(), zaptest.NewLogger(t)))
+	failed := func() float64 { return testutil.ToFloat64(r.metrics.Stage.messages.WithLabelValues(stageFailed)) }
+
+	r.enqueueSubmitRetryOrFail("gw-1", "conn", "491700000001", "1234", []byte{0}, r.maxSubmitRetries, true)
+	if got := failed(); got != 1 {
+		t.Fatalf("retries exhausted after back-pressure: failed = %v, want 1", got)
+	}
+	// an attempt that counted its own outcome is not counted again
+	r.enqueueSubmitRetryOrFail("gw-2", "conn", "491700000001", "1234", []byte{0}, r.maxSubmitRetries, false)
+	if got := failed(); got != 1 {
+		t.Fatalf("retries exhausted after a counted attempt: failed = %v, want 1", got)
+	}
+	// queued again while retries are left: no outcome
+	r.enqueueSubmitRetryOrFail("gw-3", "conn", "491700000001", "1234", []byte{0}, 0, true)
+	if got := failed(); got != 1 {
+		t.Fatalf("queued for a retry: failed = %v, want 1", got)
+	}
+
+	past := &PendingSubmit{GwMsgID: "gw-4", ConnID: "conn", MSISDN: "491700000001", Deadline: time.Now().Add(-time.Second)}
+	r.holdSubmit(past, time.Second, "throttled", true)
+	if got := failed(); got != 2 {
+		t.Fatalf("held past its deadline after back-pressure: failed = %v, want 2", got)
+	}
+	past2 := &PendingSubmit{GwMsgID: "gw-5", ConnID: "conn", MSISDN: "491700000001", Deadline: time.Now().Add(-time.Second)}
+	r.holdSubmit(past2, time.Second, "absent", false)
+	if got := failed(); got != 2 {
+		t.Fatalf("held past its deadline after a counted attempt: failed = %v, want 2", got)
+	}
+}

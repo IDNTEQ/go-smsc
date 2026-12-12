@@ -251,6 +251,17 @@ func (pm *PoolManager) GetSubmitter(name string) (Submitter, bool) {
 	return s, ok
 }
 
+// Submitters returns every registered submitter.
+func (pm *PoolManager) Submitters() []Submitter {
+	pm.mu.RLock()
+	defer pm.mu.RUnlock()
+	out := make([]Submitter, 0, len(pm.submitters))
+	for _, s := range pm.submitters {
+		out = append(out, s)
+	}
+	return out
+}
+
 // Remove closes and removes the named pool. Returns an error if not found.
 func (pm *PoolManager) Remove(name string) error {
 	pm.mu.Lock()

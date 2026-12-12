@@ -45,6 +45,9 @@ type PendingSubmit struct {
 	Deadline    time.Time `json:"deadline,omitzero"`
 	// LastError is the last negative response, for the receipt at the end.
 	LastError *smpp.StatusError `json:"last_error,omitempty"`
+	// AwaitHandset: the last attempt found the handset unavailable
+	// (delivery_failure_reason 0); the message waits for it to come back.
+	AwaitHandset bool `json:"await_handset,omitempty"`
 	// Only in an active record: how far the delivery has come.
 	Sent      bool          `json:"sent,omitempty"`        // the SMSC may have the message
 	SmscMsgID string        `json:"smsc_msg_id,omitempty"` // it was delivered
@@ -78,10 +81,10 @@ type MessageStore struct {
 	logger *zap.Logger
 
 	// Incremental counters -- updated on write/delete, read via Load().
-	msgCount         atomic.Int64 // msg: entries (approximate)
-	retryCount       atomic.Int64 // retry: entries (approximate)
-	submitRetryCount atomic.Int64 // submit-retry: entries (approximate)
-	logCount         atomic.Int64 // log: entries (approximate)
+	msgCount     atomic.Int64             // msg: entries (approximate)
+	retryCount   atomic.Int64             // retry: entries (approximate)
+	submitQueued [queueCount]atomic.Int64 // submit-retry: entries by PendingSubmit.queue
+	logCount     atomic.Int64             // log: entries (approximate)
 
 	// submitRetryMu: draining the submit retry queue and moving messages in it
 	// exclude each other.
@@ -106,6 +109,10 @@ func NewMessageStore(dataDir string, logger *zap.Logger) (*MessageStore, error) 
 	}
 
 	s := &MessageStore{db: db, logger: logger, stop: make(chan struct{})}
+	if err := s.countSubmitQueues(); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("count the submit retry queue: %w", err)
+	}
 	s.syncer.Add(1)
 	go s.syncLoop()
 	return s, nil
@@ -258,6 +265,18 @@ func (p *PendingSubmit) retryKeys() (queue, wait []byte) {
 	return []byte(fmt.Sprintf("submit-retry:%020d:%s", due.UnixNano(), p.GwMsgID)), wait
 }
 
+// queue is what a message in the submit retry queue waits for.
+func (p *PendingSubmit) queue() int {
+	switch {
+	case p.AwaitHandset:
+		return queueCoverage
+	case p.NextAttempt.IsZero() && p.RetryCount == 0:
+		return queueReady // did not fit in the forward queue
+	default:
+		return queueRetry
+	}
+}
+
 func (p *PendingSubmit) activeKey() []byte { return []byte("submit-active:" + p.GwMsgID) }
 
 // RecordDelivery records how far the delivery has come, for ActiveDeliveries.
@@ -316,7 +335,7 @@ func (s *MessageStore) EnqueueSubmitRetry(pending *PendingSubmit) error {
 	if err := batch.Commit(pebble.NoSync); err != nil {
 		return err
 	}
-	s.submitRetryCount.Add(1)
+	s.submitQueued[pending.queue()].Add(1)
 	return nil
 }
 
@@ -407,7 +426,9 @@ func (s *MessageStore) DrainSubmitRetries(limit int) ([]*PendingSubmit, error) {
 	if err := batch.Commit(pebble.NoSync); err != nil {
 		return nil, fmt.Errorf("commit submit retry drain batch: %w", err)
 	}
-	s.submitRetryCount.Add(int64(-deleted))
+	for _, p := range results {
+		s.submitQueued[p.queue()].Add(-1)
+	}
 
 	return results, nil
 }
@@ -417,9 +438,34 @@ func (s *MessageStore) PendingRetryCount() int {
 	return int(s.retryCount.Load())
 }
 
-// PendingSubmitRetryCount returns the approximate number of entries in the submit retry queue. O(1).
+// PendingSubmitRetryCount returns the number of entries in the submit retry queue. O(1).
 func (s *MessageStore) PendingSubmitRetryCount() int {
-	return int(s.submitRetryCount.Load())
+	n := 0
+	for _, q := range s.SubmitQueues() {
+		n += q
+	}
+	return n
+}
+
+// SubmitQueues returns the entries of the submit retry queue by what they wait
+// for (queueReady, queueRetry, queueCoverage). O(1).
+func (s *MessageStore) SubmitQueues() (q [queueCount]int) {
+	for i := range q {
+		q[i] = int(s.submitQueued[i].Load())
+	}
+	return q
+}
+
+// countSubmitQueues counts the submit retry queue when the store opens.
+func (s *MessageStore) countSubmitQueues() error {
+	return s.ScanPrefix("submit-retry:", func(_ string, data []byte) error {
+		var p PendingSubmit
+		if err := json.Unmarshal(data, &p); err != nil {
+			return nil // DrainSubmitRetries skips it as well
+		}
+		s.submitQueued[p.queue()].Add(1)
+		return nil
+	})
 }
 
 // Cleanup removes submit records older than ttl
