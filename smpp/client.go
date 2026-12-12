@@ -27,7 +27,15 @@ type Config struct {
 	SourceAddr     string
 	SourceAddrTON  byte
 	SourceAddrNPI  byte
-	EnquireLinkSec int
+	EnquireLinkSec int // seconds between enquire_link requests (default 30)
+
+	// EnquireLinkTimeout is how long an enquire_link waits for its response
+	// (default 10 s). Without one the link is dead: the session ends, and its
+	// pending requests get a ConnectionLost error.
+	EnquireLinkTimeout time.Duration
+	// WriteTimeout bounds each PDU write (default 10 s). A write that does not
+	// finish in time ends the session.
+	WriteTimeout time.Duration
 
 	// TLS
 	TLSEnabled            bool
@@ -81,30 +89,46 @@ type QuerySMResponse struct {
 // ErrResponseTimeout means that the SMSC did not answer a submit_sm in time.
 var ErrResponseTimeout = errors.New("submit_sm response timeout")
 
-// connectionLost answers the pending requests of a connection that broke.
+// errNotBound: there is no session, or it ended before the request was sent.
+var errNotBound = errors.New("not bound to SMSC")
+
+// errTimeout: a request got no response in time.
+var errTimeout = errors.New("response timeout")
+
+// errCanceled: the caller stopped waiting for the response.
+var errCanceled = errors.New("canceled")
+
+// connectionLost answers the pending requests of a session that ended.
 var connectionLost = &PDU{CommandID: CmdGenericNack, CommandStatus: StatusSysErr}
 
-// Client manages an SMPP transceiver connection over raw TCP.
-type Client struct {
-	config            Config
-	handler           DeliverHandler
-	deliverWorkers    int
-	deliverQueueSize  int
-	negotiatedVersion byte
-	logger            *zap.Logger
-	mu                sync.Mutex
-	conn              net.Conn
-	bound             bool
-	seqNum            uint32
-	pending           map[uint32]chan *PDU
-	pendingMu         sync.Mutex
-	done              chan struct{}
-	deliverQ          chan deliverMessage
+const (
+	bindTimeout      = 15 * time.Second
+	operationTimeout = 30 * time.Second
+)
 
-	deliverQueueDepth    metric.Int64ObservableGauge
-	deliverBackpressure  metric.Int64Counter
-	deliverQueueDrops    metric.Int64Counter
-	deliverQueueDepthReg metric.Registration
+// Client is an SMPP client (ESME) to one SMSC.
+//
+// Each successful Connect runs one session: a TCP connection and the
+// goroutines that serve it (a reader, the deliver workers and, once bound,
+// the enquire_link loop). The session owns all of them. It ends on Close, an
+// unbind from the SMSC, a read or write error, a missed enquire_link_resp or
+// a failed bind; then the connection is closed, its pending requests get a
+// ConnectionLost error and its goroutines return. A Client can Connect again
+// after its session ended.
+type Client struct {
+	config           Config
+	handler          DeliverHandler
+	deliverWorkers   int
+	deliverQueueSize int
+	logger           *zap.Logger
+
+	mu                sync.Mutex // serialises Connect and Close
+	sess              atomic.Pointer[session]
+	seqNum            atomic.Uint32
+	negotiatedVersion atomic.Uint32
+
+	deliverQueueDepth   metric.Int64ObservableGauge
+	deliverBackpressure metric.Int64Counter
 }
 
 type deliverMessage struct {
@@ -122,6 +146,12 @@ func NewClient(config Config, handler DeliverHandler, logger *zap.Logger) *Clien
 func NewClientWithWorkers(config Config, handler DeliverHandler, deliverWorkers, deliverQueueSize int, logger *zap.Logger) *Client {
 	if config.EnquireLinkSec <= 0 {
 		config.EnquireLinkSec = 30
+	}
+	if config.EnquireLinkTimeout <= 0 {
+		config.EnquireLinkTimeout = 10 * time.Second
+	}
+	if config.WriteTimeout <= 0 {
+		config.WriteTimeout = 10 * time.Second
 	}
 	if config.InterfaceVersion == 0 {
 		config.InterfaceVersion = 0x34
@@ -141,22 +171,19 @@ func NewClientWithWorkers(config Config, handler DeliverHandler, deliverWorkers,
 		deliverWorkers:   deliverWorkers,
 		deliverQueueSize: deliverQueueSize,
 		logger:           logger,
-		pending:          make(map[uint32]chan *PDU),
-		done:             make(chan struct{}),
-		deliverQ:         make(chan deliverMessage, deliverQueueSize),
 	}
 
 	meter := otel.Meter("smpp-client")
 	c.deliverBackpressure, _ = meter.Int64Counter("smpp.deliver_backpressure",
 		metric.WithDescription("Times deliver queue enqueue was delayed by backpressure"))
-	c.deliverQueueDrops, _ = meter.Int64Counter("smpp.deliver_queue_drops",
-		metric.WithDescription("Deliver messages dropped after backpressure timeout"))
 	c.deliverQueueDepth, _ = meter.Int64ObservableGauge("smpp.deliver_queue_depth",
 		metric.WithDescription("Current deliver queue depth"))
 	if c.deliverQueueDepth != nil {
-		c.deliverQueueDepthReg, _ = meter.RegisterCallback(
+		_, _ = meter.RegisterCallback(
 			func(_ context.Context, o metric.Observer) error {
-				o.ObserveInt64(c.deliverQueueDepth, int64(len(c.deliverQ)))
+				if s := c.sess.Load(); s != nil {
+					o.ObserveInt64(c.deliverQueueDepth, int64(len(s.deliverQ)))
+				}
 				return nil
 			}, c.deliverQueueDepth)
 	}
@@ -166,115 +193,113 @@ func NewClientWithWorkers(config Config, handler DeliverHandler, deliverWorkers,
 
 // nextSeq returns the next sequence number (1-based, wrapping).
 func (c *Client) nextSeq() uint32 {
-	return atomic.AddUint32(&c.seqNum, 1)
+	return c.seqNum.Add(1)
 }
 
-// Connect establishes the TCP connection and performs the SMPP bind_transceiver handshake.
+// Connect dials the SMSC and binds. On any failure everything the attempt
+// started is stopped before Connect returns.
 func (c *Client) Connect(ctx context.Context) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if c.bound {
-		return fmt.Errorf("already bound")
+	if old := c.sess.Load(); old != nil {
+		if !old.isEnded() {
+			return fmt.Errorf("already bound")
+		}
+		old.wg.Wait() // the session ended by itself: reap its goroutines
+		c.sess.Store(nil)
 	}
 
 	addr := fmt.Sprintf("%s:%d", c.config.Host, c.config.Port)
 	c.logger.Info("connecting to SMSC", zap.String("addr", addr))
 
-	dialer := net.Dialer{Timeout: 10 * time.Second}
+	dialer := &net.Dialer{Timeout: 10 * time.Second}
 	var conn net.Conn
 	var err error
 	if c.config.TLSEnabled {
-		tlsCfg := &tls.Config{
+		td := &tls.Dialer{NetDialer: dialer, Config: &tls.Config{
 			InsecureSkipVerify: c.config.TLSInsecureSkipVerify,
 			ServerName:         c.config.Host,
-		}
-		conn, err = tls.DialWithDialer(&dialer, "tcp", addr, tlsCfg)
+		}}
+		conn, err = td.DialContext(ctx, "tcp", addr)
 	} else {
 		conn, err = dialer.DialContext(ctx, "tcp", addr)
 	}
 	if err != nil {
 		return fmt.Errorf("dial SMSC at %s: %w", addr, err)
 	}
-	c.conn = conn
-	c.done = make(chan struct{})
-	c.deliverQ = make(chan deliverMessage, c.deliverQueueSize)
 
-	// Start the reader goroutine before sending bind so we can receive the response.
-	c.startDeliverLoop()
-	go c.ReadLoop()
-
-	// Send bind PDU (transceiver, transmitter, or receiver).
-	seq := c.nextSeq()
-	cmdID := bindCommandID(c.config.BindMode)
-	bindBody := EncodeBind(c.config.BindMode, c.config.SystemID, c.config.Password, c.config.SystemType, c.config.InterfaceVersion)
-	bindPDU := &PDU{
-		CommandID:      cmdID,
-		CommandStatus:  StatusOK,
-		SequenceNumber: seq,
-		Body:           bindBody,
+	s := c.startSession(conn)
+	smscID, err := s.bind(ctx)
+	if err != nil {
+		s.end(err)
+		s.wg.Wait()
+		return err
 	}
-
-	respCh := c.registerPending(seq)
-	cmdName := CommandName(cmdID)
-
-	if err := c.writePDU(bindPDU); err != nil {
-		c.unregisterPending(seq)
-		_ = conn.Close()
-		return fmt.Errorf("send %s: %w", cmdName, err)
-	}
-
-	// Wait for bind response.
-	respCmdID := bindRespCommandID(c.config.BindMode)
-	select {
-	case resp := <-respCh:
-		if resp.CommandStatus != StatusOK {
-			_ = conn.Close()
-			return fmt.Errorf("%s failed with status 0x%08X", cmdName, resp.CommandStatus)
-		}
-		// Parse bind response to extract system_id and TLVs.
-		smscID, tlvs := ParseBindResp(respCmdID, resp.Body)
-		c.negotiatedVersion = c.config.InterfaceVersion
-		if tlvs != nil {
-			if ver, ok := tlvs.GetUint8(TagSCInterfaceVersion); ok {
-				c.negotiatedVersion = ver
-			}
-		}
-		c.bound = true
-		c.logger.Info("SMPP bind successful",
-			zap.String("system_id", c.config.SystemID),
-			zap.String("smsc_system_id", smscID),
-			zap.String("bind_mode", cmdName),
-			zap.Uint8("negotiated_version", c.negotiatedVersion),
-		)
-	case <-time.After(15 * time.Second):
-		_ = conn.Close()
-		return fmt.Errorf("%s response timeout", cmdName)
-	case <-ctx.Done():
-		_ = conn.Close()
-		return ctx.Err()
-	}
-
-	// Start enquire_link keepalive loop.
-	go c.enquireLinkLoop()
-
+	c.logger.Info("SMPP bind successful",
+		zap.String("system_id", c.config.SystemID),
+		zap.String("smsc_system_id", smscID),
+		zap.String("bind_mode", CommandName(bindCommandID(c.config.BindMode))),
+		zap.Uint32("negotiated_version", c.negotiatedVersion.Load()),
+	)
+	s.wg.Add(1)
+	go s.enquireLinkLoop()
+	c.sess.Store(s)
 	return nil
+}
+
+// Close unbinds from the SMSC, ends the session and waits for its goroutines.
+// Requests still waiting for a response get a ConnectionLost error.
+func (c *Client) Close() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	s := c.sess.Swap(nil)
+	if s == nil {
+		return nil
+	}
+	if !s.isEnded() {
+		c.logger.Info("unbinding from SMSC")
+		// Best effort; the response is not awaited.
+		_ = s.write(&PDU{CommandID: CmdUnbind, CommandStatus: StatusOK, SequenceNumber: c.nextSeq()})
+	}
+	s.end(errClosed)
+	s.wg.Wait()
+	return nil
+}
+
+// errClosed ends a session on Close.
+var errClosed = errors.New("closed")
+
+// IsBound returns whether the client is currently bound to the SMSC.
+func (c *Client) IsBound() bool {
+	s := c.sess.Load()
+	return s != nil && !s.isEnded()
+}
+
+// NegotiatedVersion returns the SMPP interface version negotiated during bind.
+// Returns 0 if the client has not yet bound.
+func (c *Client) NegotiatedVersion() byte {
+	return byte(c.negotiatedVersion.Load())
+}
+
+// call sends a request on the bound session and waits for its response:
+// the matching *_resp, a generic_nack, or connectionLost when the session
+// ends first. errNotBound and write errors mean that the request was not sent.
+func (c *Client) call(commandID uint32, body []byte, tlvs TLVSet, timeout time.Duration) (*PDU, error) {
+	s := c.sess.Load()
+	if s == nil {
+		return nil, errNotBound
+	}
+	return s.call(&PDU{CommandID: commandID, CommandStatus: StatusOK, SequenceNumber: c.nextSeq(), Body: body, TLVs: tlvs}, timeout, nil)
 }
 
 // Submit sends an SMS via SMPP submit_sm and waits for the response.
 func (c *Client) Submit(req *SubmitRequest) (*SubmitResponse, error) {
-	c.mu.Lock()
-	if !c.bound {
-		c.mu.Unlock()
-		return nil, fmt.Errorf("not bound to SMSC")
-	}
-	c.mu.Unlock()
-
 	var registeredDelivery byte
 	if req.RegisterDLR {
 		registeredDelivery = 0x01
 	}
-
 	body := EncodeSubmitSM(
 		c.config.SourceAddr,
 		c.config.SourceAddrTON,
@@ -288,46 +313,7 @@ func (c *Client) Submit(req *SubmitRequest) (*SubmitResponse, error) {
 		registeredDelivery,
 		req.Payload,
 	)
-
-	seq := c.nextSeq()
-	pdu := &PDU{
-		CommandID:      CmdSubmitSM,
-		CommandStatus:  StatusOK,
-		SequenceNumber: seq,
-		Body:           body,
-	}
-
-	respCh := c.registerPending(seq)
-
-	if err := c.writePDU(pdu); err != nil {
-		c.unregisterPending(seq)
-		return nil, fmt.Errorf("send submit_sm: %w", err)
-	}
-
-	return c.awaitSubmitResp(seq, respCh)
-}
-
-// awaitSubmitResp waits for the submit_sm_resp of seq.
-func (c *Client) awaitSubmitResp(seq uint32, respCh chan *PDU) (*SubmitResponse, error) {
-	timeout := time.NewTimer(c.config.ResponseTimeout)
-	defer timeout.Stop()
-	select {
-	case resp := <-respCh:
-		if resp == connectionLost {
-			return &SubmitResponse{
-				Error: &StatusError{Command: "submit_sm", Status: StatusSysErr, ConnectionLost: true},
-			}, nil
-		}
-		if resp.CommandStatus != StatusOK {
-			return &SubmitResponse{
-				Error: &StatusError{Command: "submit_sm", Status: resp.CommandStatus, TLVs: parseSubmitRespTLVs(resp.Body)},
-			}, nil
-		}
-		return &SubmitResponse{MessageID: ParseSubmitSMResp(resp.Body)}, nil
-	case <-timeout.C:
-		c.unregisterPending(seq)
-		return nil, ErrResponseTimeout
-	}
+	return c.submit(body)
 }
 
 // SubmitRaw sends a pre-built submit_sm body as-is and waits for the response.
@@ -335,117 +321,68 @@ func (c *Client) awaitSubmitResp(seq uint32, respCh chan *PDU) (*SubmitResponse,
 // byte-for-byte. Used by the SMSC Gateway to transparently proxy submit_sm
 // without parsing/rebuilding the PDU.
 func (c *Client) SubmitRaw(body []byte) (*SubmitResponse, error) {
-	c.mu.Lock()
-	if !c.bound {
-		c.mu.Unlock()
-		return nil, fmt.Errorf("not bound to SMSC")
-	}
-	c.mu.Unlock()
-
-	seq := c.nextSeq()
-	pdu := &PDU{
-		CommandID:      CmdSubmitSM,
-		CommandStatus:  StatusOK,
-		SequenceNumber: seq,
-		Body:           body,
-	}
-
-	respCh := c.registerPending(seq)
-
-	if err := c.writePDU(pdu); err != nil {
-		c.unregisterPending(seq)
-		return nil, fmt.Errorf("send submit_sm (raw): %w", err)
-	}
-
-	return c.awaitSubmitResp(seq, respCh)
+	return c.submit(body)
 }
 
-// NegotiatedVersion returns the SMPP interface version negotiated during bind.
-// Returns 0 if the client has not yet bound.
-func (c *Client) NegotiatedVersion() byte {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.negotiatedVersion
+// submit sends a submit_sm body. A response, a generic_nack or the end of
+// the session after the request was sent is a SubmitResponse; an error means
+// that the request was not sent, or ErrResponseTimeout.
+func (c *Client) submit(body []byte) (*SubmitResponse, error) {
+	resp, err := c.call(CmdSubmitSM, body, nil, c.config.ResponseTimeout)
+	switch {
+	case errors.Is(err, errTimeout):
+		return nil, ErrResponseTimeout
+	case err != nil:
+		return nil, fmt.Errorf("send submit_sm: %w", err)
+	case resp == connectionLost:
+		return &SubmitResponse{
+			Error: &StatusError{Command: "submit_sm", Status: StatusSysErr, ConnectionLost: true},
+		}, nil
+	case resp.CommandStatus != StatusOK:
+		return &SubmitResponse{
+			Error: &StatusError{Command: "submit_sm", Status: resp.CommandStatus, TLVs: parseSubmitRespTLVs(resp.Body)},
+		}, nil
+	}
+	return &SubmitResponse{MessageID: ParseSubmitSMResp(resp.Body)}, nil
+}
+
+// operation sends a request other than submit_sm and returns its response
+// body, or an error for a negative response, a lost connection or a timeout.
+func (c *Client) operation(commandID uint32, body []byte, tlvs TLVSet) (*PDU, error) {
+	name := CommandName(commandID)
+	resp, err := c.call(commandID, body, tlvs, operationTimeout)
+	switch {
+	case errors.Is(err, errTimeout):
+		return nil, fmt.Errorf("%s response timeout", name)
+	case err != nil:
+		return nil, fmt.Errorf("send %s: %w", name, err)
+	case resp == connectionLost:
+		return nil, &StatusError{Command: name, Status: StatusSysErr, ConnectionLost: true}
+	case resp.CommandStatus != StatusOK:
+		return nil, fmt.Errorf("%s failed with status 0x%08X", name, resp.CommandStatus)
+	}
+	return resp, nil
 }
 
 // QuerySM sends a query_sm PDU and waits for the response.
 func (c *Client) QuerySM(messageID, sourceAddr string, sourceTON, sourceNPI byte) (*QuerySMResponse, error) {
-	c.mu.Lock()
-	if !c.bound {
-		c.mu.Unlock()
-		return nil, fmt.Errorf("not bound to SMSC")
+	resp, err := c.operation(CmdQuerySM, EncodeQuerySM(messageID, sourceAddr, sourceTON, sourceNPI), nil)
+	if err != nil {
+		return nil, err
 	}
-	c.mu.Unlock()
-
-	body := EncodeQuerySM(messageID, sourceAddr, sourceTON, sourceNPI)
-	seq := c.nextSeq()
-	pdu := &PDU{
-		CommandID:      CmdQuerySM,
-		CommandStatus:  StatusOK,
-		SequenceNumber: seq,
-		Body:           body,
-	}
-
-	respCh := c.registerPending(seq)
-
-	if err := c.writePDU(pdu); err != nil {
-		c.unregisterPending(seq)
-		return nil, fmt.Errorf("send query_sm: %w", err)
-	}
-
-	select {
-	case resp := <-respCh:
-		if resp.CommandStatus != StatusOK {
-			return nil, fmt.Errorf("query_sm failed with status 0x%08X", resp.CommandStatus)
-		}
-		msgID, finalDate, msgState, errCode := ParseQuerySMResp(resp.Body)
-		return &QuerySMResponse{
-			MessageID:    msgID,
-			FinalDate:    finalDate,
-			MessageState: msgState,
-			ErrorCode:    errCode,
-		}, nil
-	case <-time.After(30 * time.Second):
-		c.unregisterPending(seq)
-		return nil, fmt.Errorf("query_sm response timeout")
-	}
+	msgID, finalDate, msgState, errCode := ParseQuerySMResp(resp.Body)
+	return &QuerySMResponse{
+		MessageID:    msgID,
+		FinalDate:    finalDate,
+		MessageState: msgState,
+		ErrorCode:    errCode,
+	}, nil
 }
 
 // CancelSM sends a cancel_sm PDU and waits for the response.
 func (c *Client) CancelSM(serviceType, messageID, sourceAddr string, sourceTON, sourceNPI byte, destAddr string, destTON, destNPI byte) error {
-	c.mu.Lock()
-	if !c.bound {
-		c.mu.Unlock()
-		return fmt.Errorf("not bound to SMSC")
-	}
-	c.mu.Unlock()
-
-	body := EncodeCancelSM(serviceType, messageID, sourceAddr, sourceTON, sourceNPI, destAddr, destTON, destNPI)
-	seq := c.nextSeq()
-	pdu := &PDU{
-		CommandID:      CmdCancelSM,
-		CommandStatus:  StatusOK,
-		SequenceNumber: seq,
-		Body:           body,
-	}
-
-	respCh := c.registerPending(seq)
-
-	if err := c.writePDU(pdu); err != nil {
-		c.unregisterPending(seq)
-		return fmt.Errorf("send cancel_sm: %w", err)
-	}
-
-	select {
-	case resp := <-respCh:
-		if resp.CommandStatus != StatusOK {
-			return fmt.Errorf("cancel_sm failed with status 0x%08X", resp.CommandStatus)
-		}
-		return nil
-	case <-time.After(30 * time.Second):
-		c.unregisterPending(seq)
-		return fmt.Errorf("cancel_sm response timeout")
-	}
+	_, err := c.operation(CmdCancelSM, EncodeCancelSM(serviceType, messageID, sourceAddr, sourceTON, sourceNPI, destAddr, destTON, destNPI), nil)
+	return err
 }
 
 // ReplaceSM sends a replace_sm PDU and waits for the response.
@@ -453,42 +390,12 @@ func (c *Client) ReplaceSM(messageID, sourceAddr string, sourceTON, sourceNPI by
 	scheduleDeliveryTime, validityPeriod string,
 	registeredDelivery, dataCoding byte, shortMessage []byte) error {
 
-	c.mu.Lock()
-	if !c.bound {
-		c.mu.Unlock()
-		return fmt.Errorf("not bound to SMSC")
-	}
-	c.mu.Unlock()
-
 	smLength := byte(len(shortMessage))
 	body := EncodeReplaceSM(messageID, sourceAddr, sourceTON, sourceNPI,
 		scheduleDeliveryTime, validityPeriod,
 		registeredDelivery, dataCoding, smLength, shortMessage)
-	seq := c.nextSeq()
-	pdu := &PDU{
-		CommandID:      CmdReplaceSM,
-		CommandStatus:  StatusOK,
-		SequenceNumber: seq,
-		Body:           body,
-	}
-
-	respCh := c.registerPending(seq)
-
-	if err := c.writePDU(pdu); err != nil {
-		c.unregisterPending(seq)
-		return fmt.Errorf("send replace_sm: %w", err)
-	}
-
-	select {
-	case resp := <-respCh:
-		if resp.CommandStatus != StatusOK {
-			return fmt.Errorf("replace_sm failed with status 0x%08X", resp.CommandStatus)
-		}
-		return nil
-	case <-time.After(30 * time.Second):
-		c.unregisterPending(seq)
-		return fmt.Errorf("replace_sm response timeout")
-	}
+	_, err := c.operation(CmdReplaceSM, body, nil)
+	return err
 }
 
 // BroadcastSMResponse contains the SMSC's response to a broadcast_sm.
@@ -506,45 +413,15 @@ func (c *Client) BroadcastSM(serviceType string, sourceTON, sourceNPI byte,
 	replaceIfPresent, dataCoding, smDefaultMsgID byte,
 	tlvs TLVSet) (*BroadcastSMResponse, error) {
 
-	c.mu.Lock()
-	if !c.bound {
-		c.mu.Unlock()
-		return nil, fmt.Errorf("not bound to SMSC")
-	}
-	c.mu.Unlock()
-
 	body := EncodeBroadcastSM(serviceType, sourceTON, sourceNPI,
 		sourceAddr, messageID, priorityFlag,
 		scheduleDeliveryTime, validityPeriod,
 		replaceIfPresent, dataCoding, smDefaultMsgID)
-
-	seq := c.nextSeq()
-	pdu := &PDU{
-		CommandID:      CmdBroadcastSM,
-		CommandStatus:  StatusOK,
-		SequenceNumber: seq,
-		Body:           body,
-		TLVs:           tlvs,
+	resp, err := c.operation(CmdBroadcastSM, body, tlvs)
+	if err != nil {
+		return nil, err
 	}
-
-	respCh := c.registerPending(seq)
-
-	if err := c.writePDU(pdu); err != nil {
-		c.unregisterPending(seq)
-		return nil, fmt.Errorf("send broadcast_sm: %w", err)
-	}
-
-	select {
-	case resp := <-respCh:
-		if resp.CommandStatus != StatusOK {
-			return nil, fmt.Errorf("broadcast_sm failed with status 0x%08X", resp.CommandStatus)
-		}
-		msgID := ParseBroadcastSMResp(resp.Body)
-		return &BroadcastSMResponse{MessageID: msgID}, nil
-	case <-time.After(30 * time.Second):
-		c.unregisterPending(seq)
-		return nil, fmt.Errorf("broadcast_sm response timeout")
-	}
+	return &BroadcastSMResponse{MessageID: ParseBroadcastSMResp(resp.Body)}, nil
 }
 
 // QueryBroadcastSMResponse contains the SMSC's response to a query_broadcast_sm.
@@ -555,396 +432,360 @@ type QueryBroadcastSMResponse struct {
 
 // QueryBroadcastSM sends a query_broadcast_sm PDU and waits for the response.
 func (c *Client) QueryBroadcastSM(messageID string, sourceTON, sourceNPI byte, sourceAddr string) (*QueryBroadcastSMResponse, error) {
-	c.mu.Lock()
-	if !c.bound {
-		c.mu.Unlock()
-		return nil, fmt.Errorf("not bound to SMSC")
+	resp, err := c.operation(CmdQueryBroadcastSM, EncodeQueryBroadcastSM(messageID, sourceTON, sourceNPI, sourceAddr), nil)
+	if err != nil {
+		return nil, err
 	}
-	c.mu.Unlock()
-
-	body := EncodeQueryBroadcastSM(messageID, sourceTON, sourceNPI, sourceAddr)
-	seq := c.nextSeq()
-	pdu := &PDU{
-		CommandID:      CmdQueryBroadcastSM,
-		CommandStatus:  StatusOK,
-		SequenceNumber: seq,
-		Body:           body,
-	}
-
-	respCh := c.registerPending(seq)
-
-	if err := c.writePDU(pdu); err != nil {
-		c.unregisterPending(seq)
-		return nil, fmt.Errorf("send query_broadcast_sm: %w", err)
-	}
-
-	select {
-	case resp := <-respCh:
-		if resp.CommandStatus != StatusOK {
-			return nil, fmt.Errorf("query_broadcast_sm failed with status 0x%08X", resp.CommandStatus)
-		}
-		msgID, msgState := ParseQueryBroadcastSMResp(resp.Body)
-		return &QueryBroadcastSMResponse{
-			MessageID:    msgID,
-			MessageState: msgState,
-		}, nil
-	case <-time.After(30 * time.Second):
-		c.unregisterPending(seq)
-		return nil, fmt.Errorf("query_broadcast_sm response timeout")
-	}
+	msgID, msgState := ParseQueryBroadcastSMResp(resp.Body)
+	return &QueryBroadcastSMResponse{
+		MessageID:    msgID,
+		MessageState: msgState,
+	}, nil
 }
 
 // CancelBroadcastSM sends a cancel_broadcast_sm PDU and waits for the response.
 func (c *Client) CancelBroadcastSM(serviceType, messageID string, sourceTON, sourceNPI byte, sourceAddr string) error {
-	c.mu.Lock()
-	if !c.bound {
-		c.mu.Unlock()
-		return fmt.Errorf("not bound to SMSC")
+	_, err := c.operation(CmdCancelBroadcastSM, EncodeCancelBroadcastSM(serviceType, messageID, sourceTON, sourceNPI, sourceAddr), nil)
+	return err
+}
+
+// session is one TCP connection to the SMSC and everything that serves it.
+// end stops it; wg counts its goroutines.
+type session struct {
+	c    *Client
+	conn net.Conn
+	log  *zap.Logger
+
+	writeMu sync.Mutex
+
+	done    chan struct{} // closed by end
+	endOnce sync.Once
+	wg      sync.WaitGroup
+
+	pendingMu sync.Mutex
+	pending   map[uint32]chan *PDU
+	ended     bool // under pendingMu: no new requests
+
+	deliverQ      chan deliverMessage
+	backpressured atomic.Bool // the reader waits for room in deliverQ
+}
+
+// startSession starts the reader and the deliver workers on conn.
+func (c *Client) startSession(conn net.Conn) *session {
+	s := &session{
+		c:        c,
+		conn:     conn,
+		log:      c.logger,
+		done:     make(chan struct{}),
+		pending:  make(map[uint32]chan *PDU),
+		deliverQ: make(chan deliverMessage, c.deliverQueueSize),
 	}
-	c.mu.Unlock()
-
-	body := EncodeCancelBroadcastSM(serviceType, messageID, sourceTON, sourceNPI, sourceAddr)
-	seq := c.nextSeq()
-	pdu := &PDU{
-		CommandID:      CmdCancelBroadcastSM,
-		CommandStatus:  StatusOK,
-		SequenceNumber: seq,
-		Body:           body,
+	s.wg.Add(1 + c.deliverWorkers)
+	go s.readLoop()
+	for range c.deliverWorkers {
+		go s.deliverWorker()
 	}
+	return s
+}
 
-	respCh := c.registerPending(seq)
-
-	if err := c.writePDU(pdu); err != nil {
-		c.unregisterPending(seq)
-		return fmt.Errorf("send cancel_broadcast_sm: %w", err)
+// bind sends the bind request and waits for a positive response.
+func (s *session) bind(ctx context.Context) (string, error) {
+	cfg := s.c.config
+	cmdID := bindCommandID(cfg.BindMode)
+	name := CommandName(cmdID)
+	body := EncodeBind(cfg.BindMode, cfg.SystemID, cfg.Password, cfg.SystemType, cfg.InterfaceVersion)
+	resp, err := s.call(&PDU{CommandID: cmdID, CommandStatus: StatusOK, SequenceNumber: s.c.nextSeq(), Body: body}, bindTimeout, ctx.Done())
+	switch {
+	case errors.Is(err, errTimeout):
+		return "", fmt.Errorf("%s response timeout", name)
+	case errors.Is(err, errCanceled):
+		return "", ctx.Err()
+	case err != nil:
+		return "", fmt.Errorf("send %s: %w", name, err)
+	case resp == connectionLost:
+		return "", fmt.Errorf("%s: connection lost", name)
+	case resp.CommandStatus != StatusOK:
+		return "", fmt.Errorf("%s failed with status 0x%08X", name, resp.CommandStatus)
 	}
-
-	select {
-	case resp := <-respCh:
-		if resp.CommandStatus != StatusOK {
-			return fmt.Errorf("cancel_broadcast_sm failed with status 0x%08X", resp.CommandStatus)
+	smscID, tlvs := ParseBindResp(bindRespCommandID(cfg.BindMode), resp.Body)
+	version := cfg.InterfaceVersion
+	if tlvs != nil {
+		if v, ok := tlvs.GetUint8(TagSCInterfaceVersion); ok {
+			version = v
 		}
-		return nil
-	case <-time.After(30 * time.Second):
-		c.unregisterPending(seq)
-		return fmt.Errorf("cancel_broadcast_sm response timeout")
+	}
+	s.c.negotiatedVersion.Store(uint32(version))
+	return smscID, nil
+}
+
+// call sends req and waits up to timeout for its response. cancel (may be
+// nil) aborts the wait.
+func (s *session) call(req *PDU, timeout time.Duration, cancel <-chan struct{}) (*PDU, error) {
+	ch, ok := s.register(req.SequenceNumber)
+	if !ok {
+		return nil, errNotBound
+	}
+	if err := s.write(req); err != nil {
+		s.unregister(req.SequenceNumber)
+		return nil, err
+	}
+	t := time.NewTimer(timeout)
+	defer t.Stop()
+	select {
+	case resp := <-ch:
+		return resp, nil
+	case <-t.C:
+		s.unregister(req.SequenceNumber)
+		return nil, errTimeout
+	case <-cancel:
+		s.unregister(req.SequenceNumber)
+		return nil, errCanceled
 	}
 }
 
-// Close unbinds from the SMSC and closes the TCP connection.
-func (c *Client) Close() error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	if !c.bound {
-		return nil
+// register adds a pending request; false once the session has ended.
+func (s *session) register(seq uint32) (chan *PDU, bool) {
+	s.pendingMu.Lock()
+	defer s.pendingMu.Unlock()
+	if s.ended {
+		return nil, false
 	}
+	ch := make(chan *PDU, 1)
+	s.pending[seq] = ch
+	return ch, true
+}
 
-	c.logger.Info("unbinding from SMSC")
+func (s *session) unregister(seq uint32) chan *PDU {
+	s.pendingMu.Lock()
+	defer s.pendingMu.Unlock()
+	ch := s.pending[seq]
+	delete(s.pending, seq)
+	return ch
+}
 
-	seq := c.nextSeq()
-	unbindPDU := &PDU{
-		CommandID:      CmdUnbind,
-		CommandStatus:  StatusOK,
-		SequenceNumber: seq,
-		Body:           nil,
+// isEnded reports whether end was called.
+func (s *session) isEnded() bool {
+	select {
+	case <-s.done:
+		return true
+	default:
+		return false
 	}
-	// Best-effort unbind; don't wait for response.
-	_ = c.writePDU(unbindPDU)
+}
 
-	c.bound = false
-	close(c.done)
+// end stops the session: the goroutines return, the connection is closed and
+// every pending request gets connectionLost. It does not wait; the owner
+// waits on wg. Only the first reason is logged.
+func (s *session) end(reason error) {
+	s.endOnce.Do(func() {
+		if reason != errClosed {
+			s.log.Warn("SMPP session ended", zap.Error(reason))
+		}
+		close(s.done)
+		_ = s.conn.Close()
+		s.pendingMu.Lock()
+		s.ended = true
+		for seq, ch := range s.pending {
+			ch <- connectionLost
+			delete(s.pending, seq)
+		}
+		s.pendingMu.Unlock()
+	})
+}
 
-	if c.conn != nil {
-		return c.conn.Close()
+// write sends one PDU within the write timeout. A failed write ends the
+// session: part of the PDU may be on the wire.
+func (s *session) write(pdu *PDU) error {
+	data := EncodePDU(pdu)
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	if s.isEnded() {
+		return errNotBound
+	}
+	_ = s.conn.SetWriteDeadline(time.Now().Add(s.c.config.WriteTimeout))
+	if _, err := s.conn.Write(data); err != nil {
+		s.end(fmt.Errorf("write %s: %w", CommandName(pdu.CommandID), err))
+		return err
 	}
 	return nil
 }
 
-// IsBound returns whether the client is currently bound to the SMSC.
-func (c *Client) IsBound() bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.bound
-}
-
-// writePDU encodes and writes a PDU to the connection. Caller must handle locking
-// if exclusive access is needed; this method is safe for concurrent use because
-// net.Conn.Write is thread-safe per the Go docs.
-func (c *Client) writePDU(pdu *PDU) error {
-	data := EncodePDU(pdu)
-	_, err := c.conn.Write(data)
-	if err != nil {
-		c.logger.Error("failed to write PDU",
-			zap.Uint32("command_id", pdu.CommandID),
-			zap.Error(err),
-		)
-	}
-	return err
-}
-
-// registerPending creates a channel for receiving the response to a request
-// with the given sequence number.
-func (c *Client) registerPending(seq uint32) chan *PDU {
-	ch := make(chan *PDU, 1)
-	c.pendingMu.Lock()
-	c.pending[seq] = ch
-	c.pendingMu.Unlock()
-	return ch
-}
-
-// unregisterPending removes and returns the pending response channel for a
-// given sequence number.
-func (c *Client) unregisterPending(seq uint32) chan *PDU {
-	c.pendingMu.Lock()
-	ch := c.pending[seq]
-	delete(c.pending, seq)
-	c.pendingMu.Unlock()
-	return ch
-}
-
-// ReadLoop continuously reads PDUs from the connection and dispatches them.
-func (c *Client) ReadLoop() {
-	headerBuf := make([]byte, pduHeaderLen)
-
+// readLoop reads PDUs until the connection fails or the session ends.
+func (s *session) readLoop() {
+	defer s.wg.Done()
+	header := make([]byte, pduHeaderLen)
 	for {
-		select {
-		case <-c.done:
-			return
-		default:
-		}
-
-		// Read PDU header (16 bytes).
-		_, err := io.ReadFull(c.conn, headerBuf)
-		if err != nil {
-			select {
-			case <-c.done:
-				return // connection closed intentionally
-			default:
-			}
-			c.logger.Error("failed to read PDU header", zap.Error(err))
-			c.handleDisconnect()
+		if _, err := io.ReadFull(s.conn, header); err != nil {
+			s.end(fmt.Errorf("read: %w", err))
 			return
 		}
-
-		cmdLen := binary.BigEndian.Uint32(headerBuf[0:4])
+		cmdLen := binary.BigEndian.Uint32(header[0:4])
 		if cmdLen < pduHeaderLen || cmdLen > MaxPDULength {
-			c.logger.Error("invalid PDU command_length", zap.Uint32("length", cmdLen))
-			c.handleDisconnect()
+			s.end(fmt.Errorf("invalid command_length %d", cmdLen))
 			return
 		}
-
-		// Read the rest of the PDU body.
-		fullPDU := make([]byte, cmdLen)
-		copy(fullPDU, headerBuf)
-		if cmdLen > pduHeaderLen {
-			_, err := io.ReadFull(c.conn, fullPDU[pduHeaderLen:])
-			if err != nil {
-				c.logger.Error("failed to read PDU body", zap.Error(err))
-				c.handleDisconnect()
-				return
-			}
+		full := make([]byte, cmdLen)
+		copy(full, header)
+		if _, err := io.ReadFull(s.conn, full[pduHeaderLen:]); err != nil {
+			s.end(fmt.Errorf("read: %w", err))
+			return
 		}
-
-		pdu, err := DecodePDU(fullPDU)
+		pdu, err := DecodePDU(full)
 		if err != nil {
-			c.logger.Error("failed to decode PDU", zap.Error(err))
+			s.log.Error("failed to decode PDU", zap.Error(err))
 			continue
 		}
-
-		c.dispatchPDU(pdu)
+		s.dispatch(pdu)
 	}
 }
 
-// dispatchPDU routes an incoming PDU to the correct handler.
-func (c *Client) dispatchPDU(pdu *PDU) {
+// dispatch handles one PDU from the SMSC.
+func (s *session) dispatch(pdu *PDU) {
 	switch pdu.CommandID {
 	case CmdBindTransceiverResp, CmdBindTransmitterResp, CmdBindReceiverResp,
-		CmdSubmitSMResp, CmdUnbindResp,
+		CmdSubmitSMResp, CmdUnbindResp, CmdEnquireLinkResp,
 		CmdQuerySMResp, CmdCancelSMResp, CmdReplaceSMResp,
 		CmdDataSMResp, CmdSubmitMultiResp,
-		CmdBroadcastSMResp, CmdQueryBroadcastSMResp, CmdCancelBroadcastSMResp:
-		// Response to a request we sent -- deliver to the pending channel.
-		ch := c.unregisterPending(pdu.SequenceNumber)
-		if ch != nil {
+		CmdBroadcastSMResp, CmdQueryBroadcastSMResp, CmdCancelBroadcastSMResp,
+		CmdGenericNack:
+		// The response to a request: a generic_nack answers the request
+		// with its sequence number, like a negative *_resp.
+		if ch := s.unregister(pdu.SequenceNumber); ch != nil {
+			if pdu.CommandID == CmdGenericNack && pdu.CommandStatus == StatusOK {
+				pdu.CommandStatus = StatusSysErr // a generic_nack is never a success
+			}
 			ch <- pdu
-		} else {
-			c.logger.Warn("received response for unknown sequence",
-				zap.Uint32("command_id", pdu.CommandID),
+		} else if pdu.CommandID != CmdUnbindResp {
+			s.log.Warn("received response for unknown sequence",
+				zap.String("command", CommandName(pdu.CommandID)),
 				zap.Uint32("sequence", pdu.SequenceNumber),
+				zap.Uint32("status", pdu.CommandStatus),
 			)
 		}
 
 	case CmdDeliverSM:
-		// Incoming deliver_sm: queue for handler. The deliver_sm_resp is sent
-		// AFTER the handler completes, so data is durable before we ACK the SMSC.
+		// Queued for the handler. The deliver_sm_resp is sent after the
+		// handler returned, so what it stored is durable before the ACK.
 		d, err := ParseDeliver(append([]byte(nil), pdu.Body...))
 		if err != nil {
-			c.logger.Warn("malformed deliver_sm, NACKing", zap.Uint32("seq", pdu.SequenceNumber), zap.Error(err))
-			if werr := c.writePDU(EncodeDeliverSMRespWithStatus(pdu.SequenceNumber, StatusSysErr)); werr != nil {
-				c.logger.Error("failed to send deliver_sm_resp", zap.Error(werr))
-			}
+			s.log.Warn("malformed deliver_sm, NACKing", zap.Uint32("seq", pdu.SequenceNumber), zap.Error(err))
+			_ = s.write(EncodeDeliverSMRespWithStatus(pdu.SequenceNumber, StatusSysErr))
 			return
 		}
-		c.enqueueDeliver(deliverMessage{deliver: d, seqNum: pdu.SequenceNumber})
+		s.enqueueDeliver(deliverMessage{deliver: d, seqNum: pdu.SequenceNumber})
 
 	case CmdAlertNotification:
 		a, err := ParseAlert(pdu.Body)
 		if err != nil {
-			c.logger.Warn("malformed alert_notification", zap.Error(err))
+			s.log.Warn("malformed alert_notification", zap.Error(err))
 			return
 		}
-		if c.config.OnAlert != nil {
-			c.config.OnAlert(a)
+		if s.c.config.OnAlert != nil {
+			s.c.config.OnAlert(a)
 		}
 
 	case CmdEnquireLink:
-		// Respond to enquire_link from SMSC.
-		resp := &PDU{
-			CommandID:      CmdEnquireLinkResp,
-			CommandStatus:  StatusOK,
-			SequenceNumber: pdu.SequenceNumber,
-		}
-		if err := c.writePDU(resp); err != nil {
-			c.logger.Error("failed to send enquire_link_resp", zap.Error(err))
-		}
-
-	case CmdEnquireLinkResp:
-		// Response to our enquire_link; nothing to do, connection is alive.
-		c.logger.Debug("enquire_link_resp received")
+		_ = s.write(&PDU{CommandID: CmdEnquireLinkResp, CommandStatus: StatusOK, SequenceNumber: pdu.SequenceNumber})
 
 	case CmdUnbind:
-		// SMSC is unbinding us.
-		resp := &PDU{
-			CommandID:      CmdUnbindResp,
-			CommandStatus:  StatusOK,
-			SequenceNumber: pdu.SequenceNumber,
-		}
-		_ = c.writePDU(resp)
-		c.handleDisconnect()
+		_ = s.write(&PDU{CommandID: CmdUnbindResp, CommandStatus: StatusOK, SequenceNumber: pdu.SequenceNumber})
+		s.end(errors.New("unbound by the SMSC"))
 
 	default:
-		c.logger.Warn("unhandled PDU command",
+		if pdu.CommandID&CmdGenericNack != 0 {
+			s.log.Warn("unhandled response",
+				zap.Uint32("command_id", pdu.CommandID),
+				zap.Uint32("sequence", pdu.SequenceNumber),
+			)
+			return
+		}
+		// An unknown or unsupported request: SMPP 3.4 section 3.3.
+		s.log.Warn("unsupported request, answering with generic_nack",
 			zap.Uint32("command_id", pdu.CommandID),
 			zap.Uint32("sequence", pdu.SequenceNumber),
 		)
+		_ = s.write(&PDU{CommandID: CmdGenericNack, CommandStatus: StatusInvCmdID, SequenceNumber: pdu.SequenceNumber})
 	}
 }
 
-// enquireLinkLoop sends periodic enquire_link PDUs to keep the connection alive.
-func (c *Client) enquireLinkLoop() {
-	ticker := time.NewTicker(time.Duration(c.config.EnquireLinkSec) * time.Second)
+// enquireLinkLoop sends an enquire_link every EnquireLinkSec. Without a
+// response within EnquireLinkTimeout the link is dead and the session ends,
+// unless this side stopped reading because its deliver queue is full.
+func (s *session) enquireLinkLoop() {
+	defer s.wg.Done()
+	cfg := s.c.config
+	ticker := time.NewTicker(time.Duration(cfg.EnquireLinkSec) * time.Second)
 	defer ticker.Stop()
-
 	for {
 		select {
-		case <-c.done:
+		case <-s.done:
 			return
 		case <-ticker.C:
-			seq := c.nextSeq()
-			pdu := &PDU{
-				CommandID:      CmdEnquireLink,
-				CommandStatus:  StatusOK,
-				SequenceNumber: seq,
+		}
+		_, err := s.call(&PDU{CommandID: CmdEnquireLink, CommandStatus: StatusOK, SequenceNumber: s.c.nextSeq()},
+			cfg.EnquireLinkTimeout, s.done)
+		switch {
+		case errors.Is(err, errTimeout):
+			if s.backpressured.Load() {
+				continue
 			}
-			if err := c.writePDU(pdu); err != nil {
-				c.logger.Error("failed to send enquire_link", zap.Error(err))
-				return
-			}
-			c.logger.Debug("enquire_link sent", zap.Uint32("sequence", seq))
+			s.end(fmt.Errorf("no enquire_link_resp within %s", cfg.EnquireLinkTimeout))
+			return
+		case err != nil:
+			return // the session ended
 		}
 	}
 }
 
-func (c *Client) startDeliverLoop() {
-	for i := 0; i < c.deliverWorkers; i++ {
-		go func(done <-chan struct{}, q <-chan deliverMessage) {
-			for {
-				select {
-				case <-done:
-					return
-				case msg := <-q:
-					var handlerErr error
-					if c.handler != nil {
-						handlerErr = c.handler(msg.deliver)
-					}
-
-					// Send deliver_sm_resp AFTER handler completes.
-					status := StatusOK
-					if handlerErr != nil {
-						status = StatusSysErr
-						c.logger.Warn("deliver handler failed, NACKing SMSC",
-							zap.Uint32("seq", msg.seqNum),
-							zap.Error(handlerErr),
-						)
-					}
-					resp := EncodeDeliverSMRespWithStatus(msg.seqNum, status)
-					if err := c.writePDU(resp); err != nil {
-						c.logger.Error("failed to send deliver_sm_resp", zap.Error(err))
-					}
-				}
+// deliverWorker runs the handler for queued deliver_sm and answers each.
+func (s *session) deliverWorker() {
+	defer s.wg.Done()
+	for {
+		select {
+		case <-s.done:
+			return
+		case msg := <-s.deliverQ:
+			var handlerErr error
+			if s.c.handler != nil {
+				handlerErr = s.c.handler(msg.deliver)
 			}
-		}(c.done, c.deliverQ)
+			status := StatusOK
+			if handlerErr != nil {
+				status = StatusSysErr
+				s.log.Warn("deliver handler failed, NACKing SMSC",
+					zap.Uint32("seq", msg.seqNum),
+					zap.Error(handlerErr),
+				)
+			}
+			_ = s.write(EncodeDeliverSMRespWithStatus(msg.seqNum, status))
+		}
 	}
 }
 
-func (c *Client) enqueueDeliver(msg deliverMessage) {
+// enqueueDeliver queues a deliver_sm for the workers. When the queue is full
+// the reader waits: TCP backpressure makes the SMSC slow down, and nothing
+// is dropped. A deliver_sm not answered when the session ends is sent again
+// by the SMSC.
+func (s *session) enqueueDeliver(msg deliverMessage) {
 	select {
-	case <-c.done:
+	case <-s.done:
 		return
-	case c.deliverQ <- msg:
+	case s.deliverQ <- msg:
 		return
 	default:
 	}
 
-	// Queue is full — block until space is available. This applies natural
-	// TCP backpressure to the SMSC: the read loop stalls, the TCP window
-	// fills, and the SMSC throttles delivery. This is the correct behavior
-	// for a lossless return path — DLR/MO messages must never be dropped.
-	if c.deliverBackpressure != nil {
-		c.deliverBackpressure.Add(context.Background(), 1)
+	if s.c.deliverBackpressure != nil {
+		s.c.deliverBackpressure.Add(context.Background(), 1)
 	}
-	c.logger.Warn("deliver queue full, blocking until space available",
-		zap.Int("queue_len", len(c.deliverQ)),
-		zap.Int("queue_cap", cap(c.deliverQ)),
+	s.log.Warn("deliver queue full, blocking until space available",
+		zap.Int("queue_len", len(s.deliverQ)),
+		zap.Int("queue_cap", cap(s.deliverQ)),
 	)
-
+	s.backpressured.Store(true)
+	defer s.backpressured.Store(false)
 	select {
-	case <-c.done:
-		return
-	case c.deliverQ <- msg:
-		return
-	}
-}
-
-func (c *Client) handleDisconnect() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	if !c.bound {
-		return
-	}
-
-	c.logger.Warn("SMPP connection lost")
-	c.bound = false
-
-	// Signal all goroutines to stop.
-	select {
-	case <-c.done:
-		// Already closed.
-	default:
-		close(c.done)
-	}
-
-	// Drain all pending requests with an error.
-	c.pendingMu.Lock()
-	for seq, ch := range c.pending {
-		ch <- connectionLost
-		delete(c.pending, seq)
-	}
-	c.pendingMu.Unlock()
-
-	if c.conn != nil {
-		_ = c.conn.Close()
+	case <-s.done:
+	case s.deliverQ <- msg:
 	}
 }
