@@ -60,8 +60,11 @@ export function live(ctx, fn) {
 /** "–" for empty values, else the value. */
 export const or = (v) => (v == null || v === "" || (Array.isArray(v) && !v.length) ? k.dim("–") : Array.isArray(v) ? v.join(", ") : v);
 
+/** Messages per second: whole numbers from 10, one decimal below, 0 when idle. */
+export const rate = (v) => (!v ? "0" : v >= 10 ? k.num(Math.round(v)) : v.toFixed(1));
+
 /** Rate per second, "–" when unknown. */
-export const perSec = (v) => (v == null ? "–" : `${k.rate(v)}/s`);
+export const perSec = (v) => (v == null ? "–" : `${rate(v)}/s`);
 
 /** The product root URL (where /ui/widgets.js and /admin/api live), for the widgets' base. */
 export const productBase = () => new URL("../", document.baseURI).pathname;

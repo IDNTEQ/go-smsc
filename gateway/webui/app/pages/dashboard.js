@@ -1,6 +1,6 @@
 // Dashboard: board 04 "session orbit" from the same widgets the IDNTEQ console shows, the
 // headline numbers, and the object picked in the orbit with links to its management page.
-import { k, h, seg, live, productBase, perSec } from "../lib.js";
+import { k, h, seg, live, productBase, perSec, rate } from "../lib.js";
 import "../../widgets.js";
 
 export default function dashboard(ctx) {
@@ -69,8 +69,8 @@ export default function dashboard(ctx) {
     tiles.replaceChildren(k.stats([
       { label: "ESMEs bound", value: k.num((d.esmes ?? []).filter((e) => e.sessions).length), sub: `${k.num((d.esmes ?? []).length)} accounts` },
       { label: "Next hops up", value: `${els.length - down} of ${els.length}`, tone: down ? "crit" : els.length ? "ok" : "none" },
-      { label: "In", value: k.rate(q.in_rate ?? 0), unit: "per s" },
-      { label: "Out", value: k.rate(q.out_rate ?? 0), unit: "per s" },
+      { label: "In", value: rate(q.in_rate), unit: "per s" },
+      { label: "Out", value: rate(q.out_rate), unit: "per s" },
       { label: "Queued", value: k.num((q.ready ?? 0) + (q.retry ?? 0) + (q.coverage ?? 0)), tone: q.retry ? "warn" : "" },
     ]));
     showPick();

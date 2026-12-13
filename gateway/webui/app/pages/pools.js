@@ -1,6 +1,6 @@
 // Next-hop pools: the SMPP binds go-smsc opens to the next network element (an SMSC, the SS7
 // gateway, an IP-SM-GW). pools/<name> shows one pool with its live window and its routes.
-import { k, h, seg, section, act, live, or, perSec } from "../lib.js";
+import { k, h, seg, section, act, live, or, perSec, rate } from "../lib.js";
 
 const sections = (edit) => [
   {
@@ -146,7 +146,7 @@ function detail(ctx, name) {
       { label: "State", value: e.healthy ? (e.active < e.connections ? "partial" : "up") : "down", tone: e.healthy ? (e.active < e.connections ? "warn" : "ok") : "crit" },
       { label: "Connections up", value: `${e.active} of ${e.connections}` },
       { label: "Window in use", value: e.window_size ? `${k.num(e.window_used)} of ${k.num(e.window_size)}` : "–" },
-      { label: "Sent", value: k.rate(e.tps), unit: "per s" },
+      { label: "Sent", value: rate(e.tps), unit: "per s" },
     ]) : k.empty("This pool is not running. It may have failed to connect at start; edit it to try again."));
   });
   section(ctx, used, (s) => k.get("api/routes/mt", s), (routes) => k.table({

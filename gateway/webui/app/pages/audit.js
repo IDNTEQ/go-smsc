@@ -1,6 +1,21 @@
 // Audit log: who changed what, and when, newest first. Sign-ins are listed too.
 import { k, h, section } from "../lib.js";
 
+/** Audit actions in words. */
+const ACTIONS = {
+  "account.create": "account created", "account.update": "account changed", "account.delete": "account deleted",
+  "apikey.create": "API key created", "apikey.revoke": "API key revoked",
+  "device.create": "device created", "device.revoke": "device revoked",
+  "login": "signed in", "login.failed": "sign-in failed", "logout": "signed out",
+  "pool.create": "pool created", "pool.update": "pool changed", "pool.delete": "pool deleted",
+  "queue.pause": "queue paused", "queue.resume": "queue resumed", "queue.purge": "queue purged",
+  "route.mt.create": "MT route created", "route.mt.update": "MT route changed", "route.mt.delete": "MT route deleted",
+  "route.mo.create": "MO route created", "route.mo.update": "MO route changed", "route.mo.delete": "MO route deleted",
+  "session.kick": "session kicked",
+  "user.create": "user created", "user.update": "user changed", "user.delete": "user deleted",
+  "user.password": "password changed", "user.password.reset": "password reset",
+};
+
 export default function audit(ctx) {
   const slot = h("div");
   const more = h("div");
@@ -32,7 +47,7 @@ export default function audit(ctx) {
     columns: [
       { key: "ts", label: "Time", render: (e) => k.datetime(e.ts), mono: true },
       { key: "user", label: "User", render: (e) => h("span", null, e.user || "–", " ", k.dim(`${e.role || ""}${e.via && e.via !== "local" ? ` · ${e.via}` : ""}`)) },
-      { key: "action", label: "Action" },
+      { key: "action", label: "Action", render: (e) => ACTIONS[e.action] ?? e.action },
       { key: "target", label: "Object", mono: true },
       { key: "detail", label: "Change", render: (e) => (e.detail ? h("span", { class: "kit-small" }, e.detail) : null) },
       { key: "remote", label: "From", mono: true, wide: true },

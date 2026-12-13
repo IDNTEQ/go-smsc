@@ -3,12 +3,12 @@
 // events) and draw board 04 "session orbit": ESMEs above go-smsc, next-hop network elements
 // below, never handsets; the queue as a glass tower; throttling per account; session events.
 // The same elements make go-smsc's own dashboard and its screen in the IDNTEQ console.
-import { IdnteqWidget, define, esc, rate, plural, nodata } from "./kit/widget.js";
+import { IdnteqWidget, define, esc, plural, nodata } from "./kit/widget.js";
 
 const PATH = "admin/api/live";
 const num = (n) => (n == null ? "–" : Math.round(n).toLocaleString("en-US"));
 /** Messages per second: one decimal below 10. */
-const tps = (v) => (v == null ? "–" : v >= 10 ? Math.round(v).toLocaleString("en-US") : v.toFixed(1));
+const tps = (v) => (v == null ? "–" : !v ? "0" : v >= 10 ? Math.round(v).toLocaleString("en-US") : v.toFixed(1));
 /** A round scale above n: 1, 2 or 5 times a power of ten. */
 function nice(n) {
   const p = 10 ** Math.floor(Math.log10(Math.max(1, n)));
@@ -70,7 +70,7 @@ class Orbit extends SmscWidget {
       const moving = e.tps > 0.01;
       links.push(`<path d="M${p.x} ${p.y + 34} L${CX + (p.x - CX) * 0.3} ${CY - 66 + Math.abs(p.x - CX) * 0.05}" stroke="var(--c-accent)" stroke-width="2" class="${moving ? "flow" : "flow-slow"}" opacity="${moving ? 1 : 0.45}"/>`);
       const sub = `ESME · ${tps(e.tps)}/s${e.max_tps ? ` of ${num(e.max_tps)}` : ""}${e.sessions > 1 ? ` · ${e.sessions} binds` : ""}`;
-      const label = `${e.id}: ESME, ${plural(e.sessions, "session")}, ${rate(e.tps)} messages per second${e.max_tps ? ` of ${e.max_tps}` : ""}${e.paused ? ", queue paused" : ""}`;
+      const label = `${e.id}: ESME, ${plural(e.sessions, "session")}, ${tps(e.tps)} messages per second${e.max_tps ? ` of ${e.max_tps}` : ""}${e.paused ? ", queue paused" : ""}`;
       nodes.push(node(p, { name: e.id, sub: e.paused ? "queue paused" : sub, fill, color: "var(--c-accent)", live: true, sign: -1, small: shownE.length > 5, attrs: this.selectable({ kind: "esme", id: e.id, instance: inst, label: e.id }, label) }));
     });
     shownP.forEach((e, i) => {
@@ -82,7 +82,7 @@ class Orbit extends SmscWidget {
         ? `<path d="M${CX + (p.x - CX) * 0.3} ${CY + 66} L${p.x} ${p.y - 34}" stroke="var(--c-crit)" stroke-width="2" stroke-dasharray="4 6"/>`
         : `<path d="M${CX + (p.x - CX) * 0.3} ${CY + 66} L${p.x} ${p.y - 34}" stroke="var(--c-violet)" stroke-width="2" class="${moving ? "flow" : "flow-slow"}" opacity="${moving ? 1 : 0.45}"/>`);
       const sub = isDown ? `down · ${e.active} of ${e.connections}` : e.window_size ? `${num(e.window_used)}/${num(e.window_size)} · ${tps(e.tps)}/s` : `${tps(e.tps)}/s`;
-      const label = `${e.name}: next hop ${e.kind === "device" ? "device gateway" : e.host}, ${isDown ? "down" : `${e.active} of ${e.connections} connections up`}, window ${e.window_used} of ${e.window_size}, ${rate(e.tps)} messages per second`;
+      const label = `${e.name}: next hop ${e.kind === "device" ? "device gateway" : e.host}, ${isDown ? "down" : `${e.active} of ${e.connections} connections up`}, window ${e.window_used} of ${e.window_size}, ${tps(e.tps)} messages per second`;
       nodes.push(node(p, { name: e.name, sub, fill, color: "var(--c-violet)", live: !isDown && e.active === e.connections, down: isDown, sign: 1, small: shownP.length > 5, attrs: this.selectable({ kind: "pool", id: e.name, instance: inst, label: e.name }, label) }));
     });
     const more = [];
@@ -149,7 +149,7 @@ class QueueTower extends SmscWidget {
 <span class="sub">Queue · kept on disk</span>
 <span class="big">${num(total)}</span>
 ${rows}
-<div class="qrow qfoot"><span class="muted">in ${rate(q.in_rate ?? 0)}/s · out ${rate(q.out_rate ?? 0)}/s</span><span class="${tone}">${trend}</span></div>
+<div class="qrow qfoot"><span class="muted">in ${tps(q.in_rate ?? 0)}/s · out ${tps(q.out_rate ?? 0)}/s</span><span class="${tone}">${trend}</span></div>
 <div class="sub">${q.receipts ? `Receipts waiting for their client: ${num(q.receipts)}` : "No receipts waiting"}</div>
 </div></div>`;
   }
@@ -166,7 +166,7 @@ class Throttle extends SmscWidget {
       ? `<table><thead><tr><th>ESME</th><th>Rate</th><th style="text-align:right">Per second</th></tr></thead><tbody>${rows.map((a) => {
         const f = a.max_tps ? a.tps / a.max_tps : 0;
         const tone = f >= 0.98 ? "crit" : f >= 0.8 ? "warn" : "";
-        return `<tr><td><span ${this.selectable({ kind: "esme", id: a.id, instance: this.getAttribute("instance") || d.instance, label: a.id }, `${a.id}: ${rate(a.tps)} of ${a.max_tps || "no limit"} per second`)}>${esc(a.id)}</span></td>
+        return `<tr><td><span ${this.selectable({ kind: "esme", id: a.id, instance: this.getAttribute("instance") || d.instance, label: a.id }, `${a.id}: ${tps(a.tps)} of ${a.max_tps || "no limit"} per second`)}>${esc(a.id)}</span></td>
 <td style="width:45%"><div class="bar ${tone}" role="meter" aria-label="${esc(a.id)} rate" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(clamp(f) * 100)}"><i style="width:${(clamp(f) * 100).toFixed(1)}%"></i></div></td>
 <td class="mono" style="text-align:right">${tps(a.tps)}${a.max_tps ? ` / ${num(a.max_tps)}` : ' <span class="dim">no limit</span>'}</td></tr>`;
       }).join("")}</tbody></table>`
@@ -176,7 +176,7 @@ class Throttle extends SmscWidget {
 <div class="stats three">
 <div class="tile"><div class="stat-l">Ceiling</div><div class="stat-v ${t.ceiling ? "" : "none"}">${t.ceiling ? num(t.ceiling) : "none"}<small>${t.ceiling ? "per s" : ""}</small></div></div>
 <div class="tile"><div class="stat-l">Global limit</div><div class="stat-v ${t.global_tps ? "" : "none"}">${t.global_tps ? num(t.global_tps) : "none"}<small>${t.global_tps ? "per s" : ""}</small></div></div>
-<div class="tile"><div class="stat-l">Throttled now</div><div class="stat-v ${thr > 0 ? "warn" : "ok"}">${rate(thr)}<small>per s</small></div></div>
+<div class="tile"><div class="stat-l">Throttled now</div><div class="stat-v ${thr > 0 ? "warn" : "ok"}">${tps(thr)}<small>per s</small></div></div>
 </div>${body}
 <div class="sub">${num(t.throttled_total ?? 0)} submits throttled since the start. A throttled client gets ESME_RTHROTTLED and sends again.</div></div>`;
   }

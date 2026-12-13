@@ -133,6 +133,7 @@ func Manifest(instance string, identity bool) idnteq.Manifest {
 			{Tag: "idnteq-smsc-orbit", Name: "Session orbit", Size: "wide", Attributes: attrs},
 			{Tag: "idnteq-smsc-queue-tower", Name: "Queue", Size: "medium", Attributes: attrs},
 			{Tag: "idnteq-smsc-throttle", Name: "Throttling", Size: "medium", Attributes: attrs},
+			{Tag: "idnteq-smsc-events", Name: "Session events", Size: "medium", Attributes: attrs},
 		},
 	}
 }
