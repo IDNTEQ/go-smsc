@@ -76,7 +76,7 @@ async function deletePool(name, done) {
   if (ok) await act(() => k.del(`api/pools/${seg(name)}`), `${name} deleted`, done);
 }
 
-const state = (p) => (p.healthy ? (p.active_connections < p.connections ? k.chip("partial", `${p.active_connections} of ${p.connections} up`) : k.chip("up")) : k.chip("down"));
+const state = (p) => (!p.host && !p.connections ? k.dim("no device connected") : p.healthy ? (p.active_connections < p.connections ? k.chip("partial", `${p.active_connections} of ${p.connections} up`) : k.chip("up")) : k.chip("down"));
 
 function list(ctx) {
   const slot = h("div");
@@ -95,7 +95,8 @@ function list(ctx) {
     label: "Pools",
     rows,
     sortBy: "name",
-    href: (p) => k.href(`pools/${seg(p.name)}`),
+    // the device gateway is not an SMPP pool: its page is Devices
+    href: (p) => k.href(p.host ? `pools/${seg(p.name)}` : "devices"),
     empty: "No pools yet. Without a pool no message leaves go-smsc.",
     columns: [
       { key: "name", label: "Name", sort: true },
