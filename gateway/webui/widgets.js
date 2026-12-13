@@ -28,6 +28,9 @@ class SmscWidget extends IdnteqWidget {
 
 const CX = 320, CY = 300, R = 228, TRACK = 214;
 
+/** The device gateway with no handset connected: waiting, not down. */
+export const idleDevice = (e) => e.kind === "device" && !e.connections;
+
 /** Positions of n nodes on the upper (sign -1) or lower (sign 1) arc. */
 function arc(n, sign) {
   if (!n) return [];
@@ -75,22 +78,23 @@ class Orbit extends SmscWidget {
     });
     shownP.forEach((e, i) => {
       const p = down[i];
-      const isDown = !e.healthy || !e.active;
+      const waiting = idleDevice(e);
+      const isDown = !waiting && (!e.healthy || !e.active);
       const fill = e.window_size ? e.window_used / e.window_size : 0;
       const moving = e.tps > 0.01;
       links.push(isDown
         ? `<path d="M${CX + (p.x - CX) * 0.3} ${CY + 66} L${p.x} ${p.y - 34}" stroke="var(--c-crit)" stroke-width="2" stroke-dasharray="4 6"/>`
         : `<path d="M${CX + (p.x - CX) * 0.3} ${CY + 66} L${p.x} ${p.y - 34}" stroke="var(--c-violet)" stroke-width="2" class="${moving ? "flow" : "flow-slow"}" opacity="${moving ? 1 : 0.45}"/>`);
-      const sub = isDown ? `down · ${e.active} of ${e.connections}` : e.window_size ? `${num(e.window_used)}/${num(e.window_size)} · ${tps(e.tps)}/s` : `${tps(e.tps)}/s`;
-      const label = `${e.name}: next hop ${e.kind === "device" ? "device gateway" : e.host}, ${isDown ? "down" : `${e.active} of ${e.connections} connections up`}, window ${e.window_used} of ${e.window_size}, ${tps(e.tps)} messages per second`;
-      nodes.push(node(p, { name: e.name, sub, fill, color: "var(--c-violet)", live: !isDown && e.active === e.connections, down: isDown, sign: 1, small: shownP.length > 5, attrs: this.selectable({ kind: "pool", id: e.name, instance: inst, label: e.name }, label) }));
+      const sub = waiting ? "no device connected" : isDown ? `down · ${e.active} of ${e.connections}` : e.window_size ? `${num(e.window_used)}/${num(e.window_size)} · ${tps(e.tps)}/s` : `${tps(e.tps)}/s`;
+      const label = `${e.name}: next hop ${e.kind === "device" ? "device gateway" : e.host}, ${waiting ? "no device connected" : isDown ? "down" : `${e.active} of ${e.connections} connections up`}, window ${e.window_used} of ${e.window_size}, ${tps(e.tps)} messages per second`;
+      nodes.push(node(p, { name: e.name, sub, fill, color: "var(--c-violet)", live: !isDown && !waiting && e.active === e.connections, down: isDown, idle: waiting, sign: 1, small: shownP.length > 5, attrs: this.selectable({ kind: "pool", id: e.name, instance: inst, label: e.name }, label) }));
     });
     const more = [];
     if (esmes.length > MAX) more.push(`<text x="${CX}" y="22" text-anchor="middle" class="note">+ ${esmes.length - MAX} more ESMEs bound</text>`);
     if (els.length > MAX) more.push(`<text x="${CX}" y="598" text-anchor="middle" class="note">+ ${els.length - MAX} more pools</text>`);
     if (!esmes.length) more.push(`<text x="${CX}" y="92" text-anchor="middle" class="note">no ESME bound</text>`);
     if (!els.length) more.push(`<text x="${CX}" y="520" text-anchor="middle" class="note">no next-hop pool</text>`);
-    const anyDown = els.some((e) => !e.healthy || !e.active);
+    const anyDown = els.some((e) => !idleDevice(e) && (!e.healthy || !e.active));
     return `<svg class="orbit" viewBox="0 0 640 610" role="group" aria-label="go-smsc ${esc(inst)}: ${plural(esmes.length, "ESME")} bound above, ${plural(els.length, "next-hop pool")} below">
 <circle class="spin" cx="${CX}" cy="${CY}" r="${TRACK + 16}" fill="none" stroke="var(--c-line)" stroke-dasharray="2 8"/>
 <circle cx="${CX}" cy="${CY}" r="150" fill="none" stroke="var(--c-track)"/>
@@ -213,7 +217,7 @@ svg.orbit { width: 100%; height: auto; display: block; max-height: 640px; }
 .qrow { display: flex; justify-content: space-between; gap: 8px; font-size: 13px; white-space: nowrap; }
 .qrow i { display: inline-block; width: 9px; height: 9px; border-radius: 2px; margin-right: 8px; }
 .qfoot { border-top: 1px solid var(--c-line); padding-top: 8px; }
-.stats.three { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.stats.three { grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); }
 .events li { display: flex; gap: 8px; }
 `);
 

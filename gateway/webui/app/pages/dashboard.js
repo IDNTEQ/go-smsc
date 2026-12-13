@@ -1,7 +1,7 @@
 // Dashboard: board 04 "session orbit" from the same widgets the IDNTEQ console shows, the
 // headline numbers, and the object picked in the orbit with links to its management page.
 import { k, h, seg, live, productBase, perSec, rate } from "../lib.js";
-import "../../widgets.js";
+import { idleDevice } from "../../widgets.js";
 
 export default function dashboard(ctx) {
   const base = productBase();
@@ -49,7 +49,7 @@ export default function dashboard(ctx) {
       picked.replaceChildren(k.panel({ title: "Next hop" },
         h("h2", { class: "smsc-pick" }, p.name),
         k.kv([
-          ["State", p.healthy && p.active ? (p.active < p.connections ? "partial" : "up") : "down"],
+          ["State", idleDevice(p) ? "no device connected" : p.healthy && p.active ? (p.active < p.connections ? "partial" : "up") : "down"],
           ["Address", p.kind === "device" ? "device gateway" : p.host],
           ["Connections up", `${p.active} of ${p.connections}`],
           ["Window in use", p.window_size ? `${k.num(p.window_used)} of ${k.num(p.window_size)}` : "–"],
@@ -65,10 +65,11 @@ export default function dashboard(ctx) {
     for (const el of ctx.main.querySelectorAll("[instance='']")) el.setAttribute("instance", d.instance ?? "");
     const q = d.queue ?? {};
     const els = d.elements ?? [];
-    const down = els.filter((e) => !e.healthy || !e.active).length;
+    const hops = els.filter((e) => !idleDevice(e));
+    const down = hops.filter((e) => !e.healthy || !e.active).length;
     tiles.replaceChildren(k.stats([
       { label: "ESMEs bound", value: k.num((d.esmes ?? []).filter((e) => e.sessions).length), sub: `${k.num((d.esmes ?? []).length)} accounts` },
-      { label: "Next hops up", value: `${els.length - down} of ${els.length}`, tone: down ? "crit" : els.length ? "ok" : "none" },
+      { label: "Next hops up", value: `${hops.length - down} of ${hops.length}`, tone: down ? "crit" : hops.length ? "ok" : "none" },
       { label: "In", value: rate(q.in_rate), unit: "per s" },
       { label: "Out", value: rate(q.out_rate), unit: "per s" },
       { label: "Queued", value: k.num((q.ready ?? 0) + (q.retry ?? 0) + (q.coverage ?? 0)), tone: q.retry ? "warn" : "" },
