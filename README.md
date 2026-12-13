@@ -129,7 +129,10 @@ CGO_ENABLED=0 go build -o smsc-gateway ./cmd/smsc-gateway
 - **MO routing** — route incoming messages to specific clients by pattern
 - **REST API** — HTTP API for SMS submission with DLR webhook callbacks
 - **Admin UI** — management pages for accounts, sessions, pools, routes, queues, messages, users and the audit log, plus a live dashboard; all embedded in the binary, nothing loaded from outside ([docs/admin.md](docs/admin.md))
-- **Roles and audit log** — viewer, operator and admin, enforced by the admin API; every change recorded with who made it
+- **Roles and audit log** — viewer, operator and admin, enforced by the admin API, plus a billing role that sees only the CDRs; every change recorded with who made it
+- **Filters** — blocked numbers, sender ID rules and keyword rules for every submit, managed in the admin UI ([docs/admin.md](docs/admin.md#filters))
+- **CDRs** — a record per submit and delivery receipt with account, route, pool and cost, with a CSV download for billing ([docs/admin.md](docs/admin.md#cdrs))
+- **Configuration export and import** — the whole configuration as one file, passwords sealed; an import shows its changes before it applies them
 - **IDNTEQ console** — a manifest, dashboard widgets and signed sign-in for the IDNTEQ console; go-smsc works the same without it
 - **API key auth** — SHA-256 hashed API keys with per-key rate limits
 - **Admin auth** — bcrypt passwords, sessions in an HttpOnly cookie, sign-in limits
@@ -198,6 +201,8 @@ curl -X POST http://localhost:8080/api/v1/sms \
 # Query message status
 curl http://localhost:8080/api/v1/sms/{id} \
   -H "Authorization: Bearer sk_live_..."
+
+# A message a filter refuses gets 422 with {"status": "rejected", "reason": ...}
 
 # Batch submit
 curl -X POST http://localhost:8080/api/v1/sms/batch \

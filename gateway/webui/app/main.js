@@ -12,6 +12,9 @@ import audit from "./pages/audit.js";
 import keys from "./pages/keys.js";
 import devices from "./pages/devices.js";
 import users from "./pages/users.js";
+import filters from "./pages/filters.js";
+import config from "./pages/config.js";
+import cdrs from "./pages/cdrs.js";
 import password from "./pages/password.js";
 
 const nav = [
@@ -22,12 +25,18 @@ const nav = [
   { path: "routes", label: "Routes" },
   { path: "queues", label: "Queues" },
   { path: "messages", label: "Messages" },
+  { path: "cdrs", label: "CDRs" },
+  { path: "filters", label: "Filters" },
   { path: "audit", label: "Audit log" },
   { path: "keys", label: "API keys", role: "admin" },
   { path: "devices", label: "Devices" },
   { path: "users", label: "Users", role: "admin" },
+  { path: "config", label: "Configuration", role: "admin" },
 ];
-const pages = { "": dashboard, accounts, sessions, pools, routes, queues, messages, audit, keys, devices, users, password };
+const pages = { "": dashboard, accounts, sessions, pools, routes, queues, messages, cdrs, filters, audit, keys, devices, users, config, password };
+// The billing role (go-smsc's own, given by the console or to a local user) sees the CDRs only.
+const billingNav = [{ path: "cdrs", label: "CDRs" }];
+const billingPages = { "": cdrs, cdrs, password };
 // Users signed in here have a password of their own; those the console signs in do not.
 const ownPassword = { path: "password", label: "Your password" };
 
@@ -80,8 +89,8 @@ async function boot() {
     mode: modeOf(me),
     user: { name: me.user, role: me.role },
     onSignOut: me.via === "local" ? async () => { await k.post("api/logout").catch(() => undefined); location.reload(); } : undefined,
-    nav: me.via === "local" ? [...nav, ownPassword] : nav,
-    pages,
+    nav: [...(me.role === "billing" ? billingNav : nav), ...(me.via === "local" ? [ownPassword] : [])],
+    pages: me.role === "billing" ? billingPages : pages,
   });
 }
 

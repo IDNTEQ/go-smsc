@@ -1,12 +1,10 @@
 package gateway
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"fmt"
 	"net/http"
-	"os"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -97,8 +95,12 @@ type Router struct {
 	// Drain limit per tick.
 	retryDrainLimit int
 
-	// MSISDN blacklist: submits to these numbers are rejected.
-	blacklist *ShardMap[struct{}]
+	// Blocked numbers, sender ID and keyword rules (filters.go).
+	filters *Filters
+
+	// The gateway's settings and the CDRs written from the message log.
+	settings *SettingsStore
+	cdrs     *CDRLog
 
 	// Where HTTP callbacks may go, and the client that sends them.
 	callbacks      *CallbackPolicy
@@ -126,7 +128,6 @@ func NewRouter(store *MessageStore, metrics *Metrics, cfg Config, logger *zap.Lo
 		msisdnAffinity:    NewShardMap[string](),
 		smscCorrelation:   NewShardMap[*correlation](),
 		gwCorrelation:     NewShardMap[*correlation](),
-		blacklist:         NewShardMap[struct{}](),
 		mtRoutes:          NewMTRouteTable(),
 		moRoutes:          NewMORouteTable(),
 		store:             store,
@@ -162,44 +163,53 @@ func NewRouter(store *MessageStore, metrics *Metrics, cfg Config, logger *zap.Lo
 	// again after a restart.
 	r.msgSeq.Store(uint64(time.Now().UnixMicro()))
 
-	// Load blacklist file if configured.
-	if cfg.BlacklistFile != "" {
-		count, err := r.LoadBlacklist(cfg.BlacklistFile)
-		if err != nil {
-			logger.Warn("failed to load blacklist file",
-				zap.String("file", cfg.BlacklistFile),
-				zap.Error(err),
-			)
-		} else {
-			logger.Info("loaded MSISDN blacklist",
-				zap.String("file", cfg.BlacklistFile),
-				zap.Int("entries", count),
-			)
-		}
-	}
-
 	return r
 }
 
-// LoadBlacklist loads MSISDNs from a file (one per line, # comments allowed).
-func (r *Router) LoadBlacklist(path string) (int, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return 0, err
-	}
-	defer func() { _ = f.Close() }()
+// SetFilters sets the filters every submit passes (filters.go).
+func (r *Router) SetFilters(f *Filters) { r.filters = f }
 
-	count := 0
-	scanner := bufio.NewScanner(f)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		r.blacklist.Set(line, struct{}{})
-		count++
+// Filters returns the router's filters.
+func (r *Router) Filters() *Filters { return r.filters }
+
+// SetSettings sets the gateway's settings and starts writing CDRs from the
+// message log (cdr.go).
+func (r *Router) SetSettings(s *SettingsStore) {
+	r.settings = s
+	r.cdrs = NewCDRLog(r.store, s, r.accountCost)
+	if r.store != nil {
+		r.store.SetLogHook(r.cdrs.observe)
 	}
-	return count, scanner.Err()
+}
+
+// accountCost is the cost_per_sms of an ESME account, 0 for none.
+func (r *Router) accountCost(account string) float64 {
+	if r.server == nil || r.server.connConfigStore == nil {
+		return 0
+	}
+	cfg, err := r.server.connConfigStore.Get(account)
+	if err != nil || cfg == nil {
+		return 0
+	}
+	return cfg.CostPerSMS
+}
+
+// refuse answers a submit the gateway does not accept: the message log (and
+// so the CDRs) get it as rejected with reason, the client gets status.
+func (r *Router) refuse(c *Connection, connID string, seqNum, status uint32, sourceAddr, destAddr, reason string) {
+	if r.store != nil {
+		_ = r.store.LogMessage(&MessageLogEntry{
+			GwMsgID:    fmt.Sprintf("rejected-%d", r.msgSeq.Add(1)),
+			ConnID:     connID,
+			SourceAddr: sourceAddr,
+			DestAddr:   destAddr,
+			Status:     "rejected",
+			Reason:     reason,
+		})
+	}
+	if c != nil {
+		_ = c.SendSubmitSMResp(seqNum, status, "")
+	}
 }
 
 // SetServer sets the northbound server.
@@ -292,7 +302,8 @@ func (r *Router) nextMsgID() string {
 }
 
 // HandleSubmit is called when an engine sends submit_sm.
-// It checks the blacklist and rate limit, then immediately ACKs the engine
+// It checks the account's address rules, the filters and the rate limit,
+// then immediately ACKs the engine
 // with a gateway-generated message ID, and asynchronously forwards the raw
 // submit_sm body byte-for-byte to the downstream SMSC via SubmitRaw.
 //
@@ -339,18 +350,7 @@ func (r *Router) HandleSubmit(connID string, seqNum uint32, body []byte) {
 						zap.String("conn_id", connID),
 						zap.String("source", sourceAddr),
 					)
-					if r.store != nil {
-						_ = r.store.LogMessage(&MessageLogEntry{
-							GwMsgID:    fmt.Sprintf("rejected-%d", r.msgSeq.Add(1)),
-							ConnID:     connID,
-							SourceAddr: sourceAddr,
-							DestAddr:   destAddr,
-							Status:     "rejected",
-						})
-					}
-					if c != nil {
-						_ = c.SendSubmitSMResp(seqNum, smpp.StatusSubmitFail, "")
-					}
+					r.refuse(c, connID, seqNum, smpp.StatusSubmitFail, sourceAddr, destAddr, "source address not allowed for the account")
 					return
 				}
 			}
@@ -358,29 +358,17 @@ func (r *Router) HandleSubmit(connID string, seqNum uint32, body []byte) {
 		// SourceAddrModePassthrough (default): do nothing, forward as-is.
 	}
 
-	// Check MSISDN blacklist.
-	if destAddr != "" {
-		if _, blocked := r.blacklist.Get(destAddr); blocked {
-			r.logger.Debug("submit blocked by blacklist",
-				zap.String("conn_id", connID),
-				zap.String("dest", destAddr),
-			)
-			r.metrics.BlacklistedTotal.Inc()
-			r.metrics.Stage.count(stageRejected)
-			if r.store != nil {
-				_ = r.store.LogMessage(&MessageLogEntry{
-					GwMsgID:    fmt.Sprintf("rejected-%d", r.msgSeq.Add(1)),
-					ConnID:     connID,
-					SourceAddr: sourceAddr,
-					DestAddr:   destAddr,
-					Status:     "rejected",
-				})
-			}
-			if c != nil {
-				_ = c.SendSubmitSMResp(seqNum, smpp.StatusSubmitFail, "")
-			}
-			return
-		}
+	// Blocked numbers, sender ID and keyword rules.
+	if hit := r.filters.Check(connID, sourceAddr, destAddr, func() (string, bool) { return SubmitText(body) }); hit != nil {
+		r.logger.Debug("submit blocked by a filter",
+			zap.String("conn_id", connID),
+			zap.String("filter", hit.Filter),
+			zap.String("dest", destAddr),
+		)
+		r.metrics.FilteredTotal.WithLabelValues(hit.Filter).Inc()
+		r.metrics.Stage.count(stageRejected)
+		r.refuse(c, connID, seqNum, hit.SMPPStatus(), sourceAddr, destAddr, hit.Reason())
+		return
 	}
 
 	// Per-connection prefix filtering.
@@ -401,18 +389,7 @@ func (r *Router) HandleSubmit(connID string, seqNum uint32, body []byte) {
 				zap.String("conn_id", connID),
 				zap.String("dest", destAddr),
 			)
-			if r.store != nil {
-				_ = r.store.LogMessage(&MessageLogEntry{
-					GwMsgID:    fmt.Sprintf("rejected-%d", r.msgSeq.Add(1)),
-					ConnID:     connID,
-					SourceAddr: sourceAddr,
-					DestAddr:   destAddr,
-					Status:     "rejected",
-				})
-			}
-			if c != nil {
-				_ = c.SendSubmitSMResp(seqNum, smpp.StatusSubmitFail, "")
-			}
+			r.refuse(c, connID, seqNum, smpp.StatusSubmitFail, sourceAddr, destAddr, "destination not allowed for the account")
 			return
 		}
 	}
@@ -433,16 +410,7 @@ func (r *Router) HandleSubmit(connID string, seqNum uint32, body []byte) {
 			r.metrics.ThrottledTotal.Inc()
 			r.metrics.Stage.count(stageThrottled)
 			r.totalThrottled.Add(1)
-			if r.store != nil {
-				_ = r.store.LogMessage(&MessageLogEntry{
-					GwMsgID:    fmt.Sprintf("rejected-%d", r.msgSeq.Add(1)),
-					ConnID:     connID,
-					SourceAddr: sourceAddr,
-					DestAddr:   destAddr,
-					Status:     "rejected",
-				})
-			}
-			_ = c.SendSubmitSMResp(seqNum, smpp.StatusThrottled, "")
+			r.refuse(c, connID, seqNum, smpp.StatusThrottled, sourceAddr, destAddr, "throttled")
 			return
 		}
 	}
@@ -540,7 +508,7 @@ func (r *Router) forwardSubmitRaw(p *PendingSubmit) {
 	gwMsgID, connID, destAddr, sourceAddr, rawBody := p.GwMsgID, p.ConnID, p.MSISDN, p.SourceAddr, p.RawBody
 
 	// Try route table first, fall back to single pool.
-	sub, pol := r.resolveSouth(destAddr)
+	sub, pol := r.resolveSouth(p)
 	switch sub {
 	case nil:
 	case r.southbound:
@@ -604,22 +572,22 @@ func (r *Router) forwardSubmitRaw(p *PendingSubmit) {
 			SubmittedAt: time.Now(),
 		}
 	}
-	r.forwarded(corr, resp.MessageID, sourceAddr, rawBody)
+	r.forwarded(corr, resp.MessageID, p)
 }
 
-// forwarded records a submit the SMSC accepted: the Pebble record keyed by
+// forwarded records a submit p the SMSC accepted: the Pebble record keyed by
 // the SMSC id (replacing the one of an active delivery), the REST status and the message log. Only then is the SMSC id ->
 // gateway id correlation published, so a receipt that follows at once finds
 // everything in place; a receipt that came even earlier is routed now.
-func (r *Router) forwarded(corr *correlation, smscMsgID, sourceAddr string, rawBody []byte) {
+func (r *Router) forwarded(corr *correlation, smscMsgID string, p *PendingSubmit) {
 	if r.store != nil {
 		_ = r.store.StoreSubmit(&SubmitRecord{
 			GwMsgID:     corr.GwMsgID,
 			SmscMsgID:   smscMsgID,
 			NorthConnID: corr.NorthConnID,
 			MSISDN:      corr.MSISDN,
-			SourceAddr:  sourceAddr,
-			Payload:     rawBody,
+			SourceAddr:  p.SourceAddr,
+			Payload:     p.RawBody,
 			SubmittedAt: corr.SubmittedAt,
 		})
 		r.store.EndDelivery(corr.GwMsgID)
@@ -635,6 +603,7 @@ func (r *Router) forwarded(corr *correlation, smscMsgID, sourceAddr string, rawB
 		_ = r.store.UpdateMessageLog(corr.GwMsgID, func(e *MessageLogEntry) {
 			e.Status = "forwarded"
 			e.SmscMsgID = smscMsgID
+			e.Route, e.Pool = p.Route, p.Pool
 		})
 	}
 
@@ -1276,7 +1245,7 @@ func (r *Router) retrySubmit(p *PendingSubmit) {
 	r.metrics.SubmitRetryTotal.Inc()
 
 	// Try route table first, fall back to single pool.
-	sub, pol := r.resolveSouth(p.MSISDN)
+	sub, pol := r.resolveSouth(p)
 	if pol == nil && !p.Deadline.IsZero() {
 		// The message was held by a delivery policy and its route has changed
 		// since. An unknown outcome still must not lead to a second copy.
@@ -1312,7 +1281,7 @@ func (r *Router) retrySubmit(p *PendingSubmit) {
 		NorthConnID: p.ConnID,
 		MSISDN:      p.MSISDN,
 		SubmittedAt: time.Now(),
-	}, resp.MessageID, p.SourceAddr, p.RawBody)
+	}, resp.MessageID, p)
 
 	r.logger.Debug("submit retry succeeded",
 		zap.String("gw_msg_id", p.GwMsgID),

@@ -25,11 +25,14 @@ Every object has its own address, so a link can point at one account or one pool
 | Next-hop pools | `/admin/pools`, `/admin/pools/<name>` | create, edit (reconnects with the new settings, keeps the old pool when that fails), delete; live window and rate | viewer (changes: admin) |
 | Routes | `/admin/routes` | MT and MO routes: create, edit, delete; route test ("which pool would this number take now") | viewer (changes: admin) |
 | Queues | `/admin/queues` | per account: ready, waiting to retry, waiting for coverage, receipts to deliver; pause, resume, purge | viewer (actions: operator) |
-| Messages | `/admin/messages` | search the message log by account, status, numbers and time | viewer |
+| Messages | `/admin/messages` | search the message log by account, status, numbers and time; a refused message shows why | viewer |
+| CDRs | `/admin/cdrs` | records for billing per account, with a summary and a CSV download; how long they are kept and what is charged | viewer or billing (settings: admin) |
+| Filters | `/admin/filters` | blocked numbers; sender ID and keyword rules; check whether a message would pass | viewer (numbers: operator, rules: admin) |
 | Audit log | `/admin/audit` | who changed what, and every sign-in | viewer |
 | API keys | `/admin/keys` | REST API keys: create (shown once), revoke | admin |
 | Devices | `/admin/devices` | device route tokens: create (shown once), revoke; live connection | viewer (changes: admin) |
 | Users | `/admin/users` | users and roles, reset a password | admin |
+| Configuration | `/admin/config` | export the configuration to a file; import one with a preview of its changes | admin |
 | Your password | `/admin/password` | change your own password (with the current one); not shown to users the console signs in | viewer |
 
 ## Roles
@@ -37,9 +40,15 @@ Every object has its own address, so a link can point at one account or one pool
 The same three roles as every IDNTEQ product, enforced by the API (the UI only hides what a role
 cannot do):
 
-- **viewer** sees every page except users and API keys.
-- **operator** also kicks sessions and pauses, resumes and purges queues.
-- **admin** also changes configuration: accounts, pools, routes, API keys, devices and users.
+- **viewer** sees every page except users, API keys and configuration.
+- **operator** also kicks sessions, pauses, resumes and purges queues, and blocks and unblocks
+  numbers.
+- **admin** also changes configuration: accounts, pools, routes, filter rules, settings, API keys,
+  devices and users, and exports and imports it.
+
+go-smsc has one role of its own, **billing**: it sees the CDRs page (records, summary, CSV
+download and the settings) and nothing else. Give it to a local user on the Users page, or in the
+IDNTEQ console as the user's product role for go-smsc.
 
 ## Signing in
 
@@ -68,6 +77,75 @@ in (own user, token or console), the address, the action, the object and what ch
 too. Entries cannot be changed through the API; they are removed after `GW_AUDIT_RETENTION_DAYS`
 (default 400).
 
+## Filters
+
+Every submit passes the filters, from an SMPP account or the REST API, before it is accepted:
+
+- **Blocked numbers**: a message to a listed number is refused with `ESME_RINVDSTADR`. The
+  number is compared as digits (a leading `+` and spaces do not count). Operators keep this list;
+  a large list is best loaded with a configuration import.
+- **Sender IDs**: a message from a listed sender ID is refused with `ESME_RINVSRCADR`. A rule is
+  a sender ID (case does not count) or digits ending in `*` for every number that starts with
+  them.
+- **Keywords**: a text message containing a listed word or phrase is refused with
+  `ESME_RSUBMITFAIL`. A rule matches whole words (default) or anywhere in the text; case and the
+  spaces between words do not count. Only text is checked (GSM 7-bit, Latin-1, IA5 and UCS-2;
+  8-bit data such as SIM OTA is not), and each part of a long message on its own.
+
+A sender ID or keyword rule can leave out accounts (`except`, by system_id; `rest-api` for the
+REST API). A refused message is in the message log as `rejected` with the reason, in the CDRs,
+and counted in `smscgw_filtered_total{filter="number|sender|keyword"}`. The REST API answers 422
+with the reason.
+
+The filters live in the store and apply at once. The earlier `GW_BLACKLIST_FILE` is gone: to move
+a list over, paste it into Block numbers or put it in a configuration file under
+`filters.numbers` and import it.
+
+## Configuration export and import
+
+`GET /admin/api/config/export` returns the running configuration as one JSON file
+(`format` `go-smsc-config`, `version` 1): `settings`, `accounts`, `pools`, `mt_routes`,
+`mo_routes` and `filters` (`numbers`, `senders`, `keywords`). Users, API keys and device tokens
+are not in it.
+
+No secret is in clear. An account's password hash and a pool's password are sealed with this
+gateway's secret key (`GW_SECRET_KEY_FILE`) in `password_sealed`, so they open only on a gateway
+with the same key. To move a configuration to a gateway with another key, give the password in
+clear as `password` in the file instead (or `password_env` for a pool). An existing account or
+pool whose sealed password does not open keeps its current one, with a warning.
+
+An import sets each section the file has to what the file lists: it creates, changes and deletes.
+A section the file leaves out (or sets to null) stays as it is. `POST config/preview` with the
+file checks it and returns the changes, errors and warnings, and `base`, the fingerprint of the
+running configuration. `POST config/apply` with `{"config": <file>, "base": "<base>"}` makes the
+changes, but only while the configuration is still the one the preview was made for (otherwise
+409: preview again). Pools come first, since a pool must bind to its next hop: a pool that
+fails to connect stops the import before anything else changed. Sessions of accounts the import
+deletes or disables are closed. An export and an import are each one audit entry.
+
+## CDRs
+
+go-smsc writes a CDR for every submit and every delivery receipt:
+
+| `event` | `outcome` | When |
+| --- | --- | --- |
+| `submit` | `accepted` | the next hop accepted it |
+| `submit` | `rejected` | go-smsc refused it (filters, address rules, rate limit) |
+| `submit` | `failed` | it failed before the next hop accepted it |
+| `delivery` | `delivered` | the receipt says delivered |
+| `delivery` | `failed` | the receipt says not delivered (`status` holds its state) |
+
+Each record has the account (system_id, or `rest-api`), the numbers, the MT route prefix and pool
+that carried it, the message ids, the receipt's status, the reason of a refusal, and the cost:
+the account's `cost_per_sms` on the accepted submit, or on the delivered receipt when the setting
+`cdr_charge_on` is `delivery`; other records cost 0.
+
+`GET /admin/api/cdrs` lists them newest first (`from`, `to`, `account`, `event`, `outcome`,
+`before`, `limit`; `from` and `to` are RFC 3339 times or dates, `to` is not included).
+`GET cdrs/summary` sums them per account. `GET cdrs/export` downloads the same filter as CSV,
+oldest first, and is recorded in the audit log. CDRs are kept for `cdr_retention_days` (default
+90; 0 writes none and deletes the ones there), set on the CDRs page or `PUT /admin/api/settings`.
+
 ## Queues
 
 The queue keeps every accepted message on disk until it has an outcome:
@@ -85,7 +163,7 @@ pool are not affected. Pauses survive a restart.
 
 ## The IDNTEQ console
 
-go-smsc implements version 1 of the IDNTEQ product integration contract:
+go-smsc implements version 2 of the IDNTEQ product integration contract:
 
 - the manifest at `/.well-known/idnteq.json` lists its pages and widgets;
 - `/ui/widgets.js` serves `idnteq-smsc-orbit`, `idnteq-smsc-queue-tower`, `idnteq-smsc-throttle`
@@ -93,7 +171,10 @@ go-smsc implements version 1 of the IDNTEQ product integration contract:
   shared design tokens;
 - pages work under the console's proxy prefix (`X-Forwarded-Prefix`) and, opened inside the
   console (`X-Idnteq-Embed: 1` or `?embed=1`), leave out their own navigation;
-- the signed identity header, above.
+- the signed identity header, above, with the product role (version 2): a user whose product
+  role for go-smsc is `billing` gets that role instead of the console role; a product role
+  go-smsc does not know makes it ignore the header. The CDRs page in the manifest lists
+  `billing` in `roles`.
 
 The console's config names the instance with the same id as `GW_INSTANCE`, its URL, and the
 metrics URL (`GW_METRICS_ADDR` serves `/metrics` on its own port).
@@ -125,6 +206,16 @@ Request bodies are limited to 1 MiB.
 | `GET queues` | viewer | queues per account |
 | `POST queues/{account}/pause`, `resume`, `purge` | operator | queue actions |
 | `GET messages` | viewer | message log (`conn_id`, `status`, `from`, `to`, `after`, `before`, `limit`) |
+| `GET filters` | viewer | how many numbers and rules there are |
+| `GET filters/numbers` | viewer | blocked numbers (`q` digits, `after`, `limit`) |
+| `POST filters/numbers`, `DELETE filters/numbers/{number}` | operator | block numbers (`numbers`, `note`; at most 10000), unblock one |
+| `GET/POST filters/senders`, `PUT/DELETE filters/senders/{id}` | viewer / admin | sender ID rules (`pattern`, `except`, `note`) |
+| `GET/POST filters/keywords`, `PUT/DELETE filters/keywords/{id}` | viewer / admin | keyword rules (`pattern`, `match` word or contains, `except`, `note`) |
+| `POST filters/check` | viewer | would `account`, `from`, `to`, `text` pass |
+| `GET cdrs`, `GET cdrs/summary`, `GET cdrs/export` | viewer or billing | CDRs, totals per account, CSV |
+| `GET settings` | viewer or billing | `cdr_retention_days`, `cdr_charge_on` |
+| `PUT settings` | admin | change them |
+| `GET config/export`, `POST config/preview`, `POST config/apply` | admin | configuration export and import |
 | `GET audit` | viewer | audit log (`limit`, `before`, `user`, `q`) |
 | `GET/POST apikeys`, `DELETE apikeys/{id}` | admin | REST API keys |
 | `GET/POST devices`, `DELETE devices/{id}` | viewer / admin | device tokens |

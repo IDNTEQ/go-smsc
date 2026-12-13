@@ -27,7 +27,7 @@ export default function messages(ctx) {
     },
   });
   k.mount(ctx.main,
-    k.pageHead({ kicker: "go-smsc · Messages", title: "Messages", lede: "Every message go-smsc accepted, newest first, with its status and receipt." }),
+    k.pageHead({ kicker: "go-smsc · Messages", title: "Messages", lede: "Every message an account or the REST API submitted, newest first, with its status and receipt. A refused message (rejected) shows why." }),
     k.panel({ title: "Search" }, f),
     k.panel({ title: "Messages" }, slot),
   );

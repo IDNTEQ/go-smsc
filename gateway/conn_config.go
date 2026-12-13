@@ -157,6 +157,23 @@ func (cs *ConnectionConfigStore) Update(cfg *ConnectionConfig) error {
 	return cs.store.SetJSON(connConfigKey(cfg.SystemID), existing)
 }
 
+// Put stores an account as it is, its Password a bcrypt hash (the config
+// import). CreatedAt is set for a new account; UpdatedAt is now.
+func (cs *ConnectionConfigStore) Put(cfg *ConnectionConfig) error {
+	if cfg.SystemID == "" {
+		return fmt.Errorf("system_id is required")
+	}
+	if !strings.HasPrefix(cfg.Password, "$2") {
+		return fmt.Errorf("account %q: the password must be a bcrypt hash", cfg.SystemID)
+	}
+	now := time.Now()
+	if cfg.CreatedAt.IsZero() {
+		cfg.CreatedAt = now
+	}
+	cfg.UpdatedAt = now
+	return cs.store.SetJSON(connConfigKey(cfg.SystemID), cfg)
+}
+
 // Delete removes a connection config by system_id.
 func (cs *ConnectionConfigStore) Delete(systemID string) error {
 	return cs.store.DeleteKey(connConfigKey(systemID))

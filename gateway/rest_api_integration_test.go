@@ -46,6 +46,16 @@ func setupTestStack(t *testing.T) *testStack {
 	}
 
 	router := NewRouter(store, metrics, cfg, logger)
+	filters, err := NewFilters(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	router.SetFilters(filters)
+	settings, err := NewSettingsStore(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	router.SetSettings(settings)
 	poolManager := NewPoolManager(router.HandleDeliver, logger)
 	router.SetPoolManager(poolManager)
 

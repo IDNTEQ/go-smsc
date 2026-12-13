@@ -39,10 +39,25 @@ func NewMTRouteTable() *MTRouteTable {
 	return &MTRouteTable{}
 }
 
-// Resolve finds the best Submitter for the given MSISDN.
-// It matches the longest prefix first, then applies the route's strategy
-// (failover, round_robin, or least_cost) to select a healthy submitter.
+// routeVia is the way a message went: the prefix of its MT route and the
+// pool.
+type routeVia struct {
+	Route string
+	Pool  string
+}
+
+// Resolve finds the best Submitter for the given MSISDN and returns the name
+// of its pool. See ResolveVia.
 func (t *MTRouteTable) Resolve(msisdn string, pm *PoolManager) (Submitter, string, error) {
+	sub, via, err := t.ResolveVia(msisdn, pm)
+	return sub, via.Pool, err
+}
+
+// ResolveVia finds the best Submitter for the given MSISDN, with its route
+// and pool. It matches the longest prefix first, then applies the route's
+// strategy (failover, round_robin, or least_cost) to select a healthy
+// submitter.
+func (t *MTRouteTable) ResolveVia(msisdn string, pm *PoolManager) (Submitter, routeVia, error) {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 	msisdn = strings.TrimPrefix(msisdn, "+")
@@ -54,11 +69,11 @@ func (t *MTRouteTable) Resolve(msisdn string, pm *PoolManager) (Submitter, strin
 		// This route matches.
 		sub, name, err := t.applyStrategy(route, pm)
 		if err != nil {
-			return nil, "", fmt.Errorf("route %q matched but %w", route.Prefix, err)
+			return nil, routeVia{}, fmt.Errorf("route %q matched but %w", route.Prefix, err)
 		}
-		return sub, name, nil
+		return sub, routeVia{Route: route.Prefix, Pool: name}, nil
 	}
-	return nil, "", fmt.Errorf("no route for MSISDN %q", msisdn)
+	return nil, routeVia{}, fmt.Errorf("no route for MSISDN %q", msisdn)
 }
 
 // PoolsFor returns the pool names of the route for a destination, healthy or not.

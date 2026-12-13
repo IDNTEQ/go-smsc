@@ -58,8 +58,19 @@ func run(ctx context.Context, cfg gateway.Config, logger *zap.Logger) error {
 	}
 	defer func() { _ = store.Close() }()
 
-	// 3. Router (server and pool set after creation)
+	// 3. Router (server and pool set after creation), with the filters every
+	// submit passes and the settings (CDRs)
 	router := gateway.NewRouter(store, metrics, cfg, logger.Named("router"))
+	filters, err := gateway.NewFilters(store)
+	if err != nil {
+		return fmt.Errorf("filters: %w", err)
+	}
+	router.SetFilters(filters)
+	settings, err := gateway.NewSettingsStore(store)
+	if err != nil {
+		return fmt.Errorf("settings: %w", err)
+	}
+	router.SetSettings(settings)
 
 	// 4. Route config store (persists routes and pool configs in Pebble; pool
 	// passwords sealed with the secret key)

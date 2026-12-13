@@ -45,6 +45,9 @@ type PendingSubmit struct {
 	Deadline    time.Time `json:"deadline,omitzero"`
 	// LastError is the last negative response, for the receipt at the end.
 	LastError *smpp.StatusError `json:"last_error,omitempty"`
+	// Route and Pool: the MT route prefix and the pool of the last attempt.
+	Route string `json:"route,omitempty"`
+	Pool  string `json:"pool,omitempty"`
 	// AwaitHandset: the last attempt found the handset unavailable
 	// (delivery_failure_reason 0); the message waits for it to come back.
 	AwaitHandset bool `json:"await_handset,omitempty"`
@@ -92,6 +95,10 @@ type MessageStore struct {
 
 	// Queues per account (queue_accounts.go).
 	accounts accountQueues
+
+	// logHook sees every message log entry that is written, with the status
+	// it had before ("" for a new entry); the CDRs come from it (cdr.go).
+	logHook atomic.Pointer[func(prev string, e *MessageLogEntry)]
 
 	unsynced atomic.Bool // there are writes for syncLoop
 	stop     chan struct{}
@@ -727,8 +734,9 @@ type MessageLogEntry struct {
 	DestAddr   string    `json:"dest_addr"`
 	Status     string    `json:"status"` // accepted, forwarded, delivered, failed, rejected
 	DLRStatus  string    `json:"dlr_status,omitempty"`
-	Reason     string    `json:"reason,omitempty"` // why the last attempt failed
-	Cost       float64   `json:"cost,omitempty"`
+	Reason     string    `json:"reason,omitempty"` // why the last attempt failed, or why it was refused
+	Route      string    `json:"route,omitempty"`  // MT route prefix, once forwarded
+	Pool       string    `json:"pool,omitempty"`   // next-hop pool, once forwarded
 	CreatedAt  time.Time `json:"created_at"`
 	UpdatedAt  time.Time `json:"updated_at"`
 }
@@ -766,8 +774,14 @@ func (s *MessageStore) LogMessage(entry *MessageLogEntry) error {
 		return err
 	}
 	s.logCount.Add(1)
+	if h := s.logHook.Load(); h != nil {
+		(*h)("", entry)
+	}
 	return nil
 }
+
+// SetLogHook sets the function that sees every message log write.
+func (s *MessageStore) SetLogHook(h func(prev string, e *MessageLogEntry)) { s.logHook.Store(&h) }
 
 // UpdateMessageLog looks up a log entry by gwMsgID via the secondary index,
 // applies the updater function, and saves the entry back.
@@ -802,6 +816,7 @@ func (s *MessageStore) UpdateMessageLog(gwMsgID string, updater func(*MessageLog
 		return fmt.Errorf("unmarshal log entry: %w", err)
 	}
 
+	prev := entry.Status
 	updater(&entry)
 	entry.UpdatedAt = time.Now()
 
@@ -809,7 +824,13 @@ func (s *MessageStore) UpdateMessageLog(gwMsgID string, updater func(*MessageLog
 	if err != nil {
 		return fmt.Errorf("marshal updated log entry: %w", err)
 	}
-	return s.db.Set(logKey, newData, pebble.NoSync)
+	if err := s.db.Set(logKey, newData, pebble.NoSync); err != nil {
+		return err
+	}
+	if h := s.logHook.Load(); h != nil {
+		(*h)(prev, &entry)
+	}
+	return nil
 }
 
 // QueryMessages queries message log entries matching the given filter.

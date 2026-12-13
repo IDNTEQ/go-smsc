@@ -35,7 +35,7 @@ retries left, or the next attempt would be past its validity period), it counts 
 | `throttled` | the client went over its rate limit and got `ESME_RTHROTTLED` |
 | `unknown_subscriber` | the answer had a `network_error_code` of type GSM with MAP error 1 |
 | `absent_subscriber` | the same with MAP error 5, 6 or 27 |
-| `rejected` | the source address, the blacklist or the prefix filter of the client refused it, or a REST request had no number or text |
+| `rejected` | the source address or the prefix filter of the client, or a filter (blocked number, sender ID or keyword), refused it, or a REST request had no number or text |
 | `failed` | any other error: no route, no answer, an error response, the store could not keep it, the validity period ended, or back-pressure and no further attempt |
 
 All outcomes are reported from the start, at 0.

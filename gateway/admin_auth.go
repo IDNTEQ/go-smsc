@@ -13,6 +13,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -23,21 +24,25 @@ import (
 )
 
 // Roles of the admin users, the same as in the IDNTEQ console: a viewer
-// sees, an operator acts (kicks sessions, pauses queues), an admin changes
-// the configuration and the users.
+// sees, an operator acts (kicks sessions, pauses queues, blocks numbers), an
+// admin changes the configuration and the users.
 const (
 	RoleViewer   = idnteq.RoleViewer
 	RoleOperator = idnteq.RoleOperator
 	RoleAdmin    = idnteq.RoleAdmin
 )
 
-// roleRank orders the roles; an unknown role counts as viewer.
-func roleRank(role string) int {
-	if r := idnteq.RoleRank(role); r > 0 {
-		return r
-	}
-	return idnteq.RoleRank(RoleViewer)
-}
+// RoleBilling is go-smsc's own role (a product role, integration contract
+// version 2): it reads the CDRs and nothing else. A local user can have it,
+// and the IDNTEQ console can give it as the user's product role.
+const RoleBilling = "billing"
+
+// validRole reports whether a local user may have role.
+func validRole(role string) bool { return idnteq.ValidRole(role) || role == RoleBilling }
+
+// roleRank orders the three shared roles; billing and anything else rank 0,
+// below viewer.
+func roleRank(role string) int { return idnteq.RoleRank(role) }
 
 // MinPasswordLength is the least length of an admin password set through the API.
 const MinPasswordLength = 10
@@ -79,8 +84,8 @@ func (us *AdminUserStore) CreateUser(username, password, role string, mustChange
 	if username == "" || strings.ContainsAny(username, "/:\x00 ") {
 		return fmt.Errorf("username required, without spaces, slashes or colons")
 	}
-	if !idnteq.ValidRole(role) {
-		return fmt.Errorf("role must be viewer, operator or admin")
+	if !validRole(role) {
+		return fmt.Errorf("role must be viewer, operator, admin or billing")
 	}
 	if u, _ := us.Get(username); u != nil {
 		return fmt.Errorf("user %q exists", username)
@@ -279,8 +284,8 @@ func (us *AdminUserStore) Update(username string, role *string, mustChange *bool
 	}
 	before = *u
 	if role != nil {
-		if !idnteq.ValidRole(*role) {
-			return before, after, fmt.Errorf("role must be viewer, operator or admin")
+		if !validRole(*role) {
+			return before, after, fmt.Errorf("role must be viewer, operator, admin or billing")
 		}
 		u.Role = *role
 	}
@@ -400,10 +405,16 @@ type Authenticator struct {
 // errNoAuth: the request carries no credentials at all.
 var errNoAuth = errors.New("unauthorized")
 
-// Principal returns who made the request.
+// Principal returns who made the request. A console identity with a product
+// role go-smsc does not know is ignored (contract section 5).
 func (a *Authenticator) Principal(r *http.Request) (*Principal, error) {
 	if id := idnteq.IdentityFrom(r, a.IdentitySecret, a.Instance); id != nil {
-		return &Principal{User: id.Subject, Role: id.Role, Via: ViaConsole}, nil
+		switch id.ProductRole {
+		case "":
+			return &Principal{User: id.Subject, Role: id.Role, Via: ViaConsole}, nil
+		case RoleBilling:
+			return &Principal{User: id.Subject, Role: RoleBilling, Via: ViaConsole}, nil
+		}
 	}
 	via, token := ViaToken, ""
 	if h := r.Header.Get("Authorization"); h != "" {
@@ -453,16 +464,24 @@ func passwordScopeAllows(r *http.Request, user string) bool {
 	return false
 }
 
-// Require answers 403 unless the principal has at least role.
-func Require(role string, next http.Handler) http.Handler {
+// Require answers 403 unless the principal has at least role, or one of the
+// product roles also.
+func Require(role string, next http.Handler, also ...string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		p := GetPrincipal(r)
-		if p == nil || roleRank(p.Role) < idnteq.RoleRank(role) {
+		if !allowed(GetPrincipal(r), role, also) {
 			writeJSON(w, http.StatusForbidden, map[string]string{"error": "needs the " + role + " role"})
 			return
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// allowed reports whether p has at least role, or one of the product roles also.
+func allowed(p *Principal, role string, also []string) bool {
+	if p == nil {
+		return false
+	}
+	return roleRank(p.Role) >= idnteq.RoleRank(role) || slices.Contains(also, p.Role)
 }
 
 // AdminAuthMiddleware signs requests in with a bearer token or the session

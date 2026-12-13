@@ -15,7 +15,7 @@ type Metrics struct {
 	SubmitLatency         prometheus.Histogram
 	DeliverLatency        prometheus.Histogram
 	ThrottledTotal        prometheus.Counter
-	BlacklistedTotal      prometheus.Counter
+	FilteredTotal         *prometheus.CounterVec // labels: filter (number, sender, keyword)
 	SyntheticDLRTotal     prometheus.Counter
 	DLRHeldTotal          prometheus.Counter
 	SubmitRetryTotal      prometheus.Counter
@@ -98,10 +98,10 @@ func NewMetrics(instance string) *Metrics {
 			Name: "smscgw_throttled_total",
 			Help: "Total submit_sm messages throttled by rate limiter",
 		}),
-		BlacklistedTotal: prometheus.NewCounter(prometheus.CounterOpts{
-			Name: "smscgw_blacklisted_total",
-			Help: "Total submit_sm messages rejected by MSISDN blacklist",
-		}),
+		FilteredTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "smscgw_filtered_total",
+			Help: "Submits refused by a filter: a blocked number, a sender ID rule or a keyword rule",
+		}, []string{"filter"}),
 		SyntheticDLRTotal: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "smscgw_synthetic_dlr_total",
 			Help: "Total synthetic failure DLRs generated after exhausting retries",
@@ -173,7 +173,7 @@ func NewMetrics(instance string) *Metrics {
 		m.SubmitLatency,
 		m.DeliverLatency,
 		m.ThrottledTotal,
-		m.BlacklistedTotal,
+		m.FilteredTotal,
 		m.SyntheticDLRTotal,
 		m.DLRHeldTotal,
 		m.SubmitRetryTotal,

@@ -80,9 +80,6 @@ type Config struct {
 	// need no entry (see CallbackPolicy).
 	CallbackAllow []string
 
-	// Blacklist
-	BlacklistFile string // path to file with blacklisted MSISDNs (one per line)
-
 	// Failed northbound binds: an address with BindFailLimit failed binds
 	// (wrong password, unknown account) within BindFailWindow is refused
 	// until the window ends (GW_BIND_FAIL_LIMIT, 0 = no limit;
@@ -230,8 +227,6 @@ func LoadConfig() Config {
 		RateLimitTPS: getEnvInt("GW_RATE_LIMIT_TPS", 0),
 
 		CallbackAllow: splitTrim(getEnv("GW_CALLBACK_ALLOW", "")),
-
-		BlacklistFile: getEnv("GW_BLACKLIST_FILE", ""),
 
 		BindFailLimit:  getEnvInt("GW_BIND_FAIL_LIMIT", 10),
 		BindFailWindow: getEnvDuration("GW_BIND_FAIL_WINDOW", time.Minute),

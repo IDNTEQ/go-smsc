@@ -1,9 +1,10 @@
 // Package idnteq implements the product side of the IDNTEQ console integration
-// contract, version 1: the manifest at /.well-known/idnteq.json, the console's
-// signed identity header, embedded mode and the proxy prefix.
+// contract, version 2: the manifest at /.well-known/idnteq.json, the console's
+// signed identity header (with the product role), embedded mode and the proxy
+// prefix.
 //
 // Adapted from the IDNTEQ console integration contract reference implementation
-// (contract version 1).
+// (contract version 2).
 package idnteq
 
 import (
@@ -13,12 +14,13 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 )
 
 // Contract is the version of the integration contract implemented here.
-const Contract = 1
+const Contract = 2
 
 // Paths and headers of the contract.
 const (
@@ -60,6 +62,13 @@ func RoleRank(r string) int {
 // ValidRole reports whether r is one of the three roles.
 func ValidRole(r string) bool { return RoleRank(r) > 0 }
 
+var productRoleRe = regexp.MustCompile(`^[a-z][a-z0-9_]{0,31}$`)
+
+// ValidProductRole reports whether r can name a product role (contract 2):
+// lower case letters, digits and underscores, starting with a letter. Which
+// product roles exist is up to each product.
+func ValidProductRole(r string) bool { return productRoleRe.MatchString(r) }
+
 // Manifest says who a product instance is and what it offers.
 type Manifest struct {
 	Contract     int      `json:"contract"`
@@ -80,6 +89,8 @@ type Page struct {
 	Label    string `json:"label"`
 	Path     string `json:"path"`           // relative to the product's base URL, starts with "/"
 	Role     string `json:"role,omitempty"` // least role that may open it (viewer when empty)
+	// Roles are the product roles that may also open it (contract 2).
+	Roles []string `json:"roles,omitempty"`
 }
 
 // Widget is a custom element in the product's /ui/widgets.js.
@@ -137,8 +148,12 @@ type Identity struct {
 	Audience string `json:"aud"`
 	Subject  string `json:"sub"`
 	Role     string `json:"role"`
-	IssuedAt int64  `json:"iat"`
-	Expires  int64  `json:"exp"`
+	// ProductRole is the user's role in this product when the console gives
+	// one (contract 2). It replaces Role; a product that does not know it
+	// ignores the identity.
+	ProductRole string `json:"product_role,omitempty"`
+	IssuedAt    int64  `json:"iat"`
+	Expires     int64  `json:"exp"`
 }
 
 const clockSkew = 30 * time.Second
@@ -186,15 +201,17 @@ func VerifyIdentity(secret []byte, aud, token string, now time.Time) (*Identity,
 		return nil, errors.New("token from the future")
 	case id.Subject == "" || !ValidRole(id.Role):
 		return nil, errors.New("no user or role")
+	case id.ProductRole != "" && !ValidProductRole(id.ProductRole):
+		return nil, errors.New("bad product role")
 	}
 	return &id, nil
 }
 
-// SignIdentity makes an identity token as the console does. Products use it in
-// tests only.
-func SignIdentity(secret []byte, aud, user, role string, now time.Time) string {
+// SignIdentity makes an identity token as the console does; productRole may be
+// empty. Products use it in tests only.
+func SignIdentity(secret []byte, aud, user, role, productRole string, now time.Time) string {
 	h := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`))
-	b, _ := json.Marshal(Identity{Issuer: Issuer, Audience: aud, Subject: user, Role: role,
+	b, _ := json.Marshal(Identity{Issuer: Issuer, Audience: aud, Subject: user, Role: role, ProductRole: productRole,
 		IssuedAt: now.Unix(), Expires: now.Add(60 * time.Second).Unix()})
 	in := h + "." + base64.RawURLEncoding.EncodeToString(b)
 	return in + "." + base64.RawURLEncoding.EncodeToString(mac(secret, in))

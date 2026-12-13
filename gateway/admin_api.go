@@ -91,9 +91,10 @@ func (a *AdminAPI) mode() string {
 // Audit is the audit log of admin changes.
 func (a *AdminAPI) Audit() *AuditLog { return a.audit }
 
-// handle mounts h at pattern for the least role, signed in, with the body limit.
-func (a *AdminAPI) handle(mux *http.ServeMux, pattern, role string, h http.HandlerFunc) {
-	mux.Handle(pattern, limitBody(a.auth.Middleware(Require(role, h))))
+// handle mounts h at pattern for the least role (or one of the product roles
+// also), signed in, with the body limit.
+func (a *AdminAPI) handle(mux *http.ServeMux, pattern, role string, h http.HandlerFunc, also ...string) {
+	mux.Handle(pattern, limitBody(a.auth.Middleware(Require(role, h, also...))))
 }
 
 // limitBody caps the request body at maxBodyBytes.
@@ -142,8 +143,8 @@ func (a *AdminAPI) RegisterRoutes(mux *http.ServeMux) {
 	mux.Handle("POST /admin/api/login", limitBody(http.HandlerFunc(a.handleLogin)))
 	mux.HandleFunc("POST /admin/api/logout", a.handleLogout)
 
-	v, o, ad := RoleViewer, RoleOperator, RoleAdmin
-	a.handle(mux, "GET /admin/api/me", v, a.handleMe)
+	v, o, ad, bill := RoleViewer, RoleOperator, RoleAdmin, RoleBilling
+	a.handle(mux, "GET /admin/api/me", v, a.handleMe, bill)
 	a.handle(mux, "GET /admin/api/stats", v, a.handleStats)
 	a.handle(mux, "GET /admin/api/live", v, a.live.serve)
 	a.handle(mux, "GET /admin/api/audit", v, a.handleAudit)
@@ -189,7 +190,7 @@ func (a *AdminAPI) RegisterRoutes(mux *http.ServeMux) {
 	a.handle(mux, "POST /admin/api/users", ad, a.handleCreateUser)
 	a.handle(mux, "PUT /admin/api/users/{username}", ad, a.handleUpdateUser)
 	a.handle(mux, "DELETE /admin/api/users/{username}", ad, a.handleDeleteUser)
-	a.handle(mux, "PUT /admin/api/users/{username}/password", v, a.handleChangePassword)
+	a.handle(mux, "PUT /admin/api/users/{username}/password", v, a.handleChangePassword, bill)
 
 	// Client accounts
 	a.handle(mux, "GET /admin/api/connconfigs", v, a.handleListConnConfigs)
@@ -205,6 +206,31 @@ func (a *AdminAPI) RegisterRoutes(mux *http.ServeMux) {
 	a.handle(mux, "GET /admin/api/devices", v, a.handleListDevices)
 	a.handle(mux, "POST /admin/api/devices", ad, a.handleCreateDevice)
 	a.handle(mux, "DELETE /admin/api/devices/{id}", ad, a.handleRevokeDevice)
+
+	// Filters: blocked numbers, sender ID and keyword rules
+	a.handle(mux, "GET /admin/api/filters", v, a.handleFilterSummary)
+	a.handle(mux, "GET /admin/api/filters/numbers", v, a.handleListNumbers)
+	a.handle(mux, "POST /admin/api/filters/numbers", o, a.handleAddNumbers)
+	a.handle(mux, "DELETE /admin/api/filters/numbers/{number}", o, a.handleRemoveNumber)
+	a.handle(mux, "POST /admin/api/filters/check", v, a.handleFilterCheck)
+	for _, kind := range []string{"senders", "keywords"} {
+		a.handle(mux, "GET /admin/api/filters/"+kind, v, a.handleListRules)
+		a.handle(mux, "POST /admin/api/filters/"+kind, ad, a.handleCreateRule)
+		a.handle(mux, "PUT /admin/api/filters/"+kind+"/{id}", ad, a.handleUpdateRule)
+		a.handle(mux, "DELETE /admin/api/filters/"+kind+"/{id}", ad, a.handleDeleteRule)
+	}
+
+	// Configuration export and import
+	a.handle(mux, "GET /admin/api/config/export", ad, a.handleConfigExport)
+	a.handle(mux, "POST /admin/api/config/preview", ad, a.handleConfigPreview)
+	a.handle(mux, "POST /admin/api/config/apply", ad, a.handleConfigApply)
+
+	// CDRs for billing, and the settings
+	a.handle(mux, "GET /admin/api/cdrs", v, a.handleListCDRs, bill)
+	a.handle(mux, "GET /admin/api/cdrs/summary", v, a.handleCDRSummary, bill)
+	a.handle(mux, "GET /admin/api/cdrs/export", v, a.handleCDRExport, bill)
+	a.handle(mux, "GET /admin/api/settings", v, a.handleGetSettings, bill)
+	a.handle(mux, "PUT /admin/api/settings", ad, a.handleUpdateSettings)
 }
 
 // --- Sign-in ---
@@ -403,30 +429,11 @@ func (a *AdminAPI) handleListMTRoutes(w http.ResponseWriter, r *http.Request) {
 
 // validMTRoute checks a route against the strategies and the pools there are.
 func (a *AdminAPI) validMTRoute(route *MTRoute) error {
-	route.Prefix = strings.TrimPrefix(strings.TrimSpace(route.Prefix), "+")
-	if route.Prefix == "" {
-		return errors.New("prefix required (digits, or * for every number)")
-	}
-	switch route.Strategy {
-	case "":
-		route.Strategy = "failover"
-	case "failover", "round_robin", "least_cost":
-	default:
-		return errors.New("strategy must be failover, round_robin or least_cost")
-	}
-	if len(route.Pools) == 0 {
-		return errors.New("a route needs at least one pool")
-	}
 	known := map[string]bool{}
 	for _, n := range a.poolManager.Names() {
 		known[n] = true
 	}
-	for _, p := range route.Pools {
-		if !known[p.Name] {
-			return errors.New("no pool named " + p.Name)
-		}
-	}
-	return nil
+	return validRoute(route, known)
 }
 
 func (a *AdminAPI) handleCreateMTRoute(w http.ResponseWriter, r *http.Request) {
