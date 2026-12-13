@@ -304,11 +304,11 @@ func (f *liveFeed) build() LiveSnapshot {
 			}
 			switch {
 			case st.active == 0:
-				a.events.Add(EventCrit, fmt.Sprintf("%s down · 0 of %d connections", name, st.connections))
+				a.events.Add(EventCrit, fmt.Sprintf("%s down · 0 of %s", name, plural(st.connections, "connection")))
 			case st.connections > 0 && st.active < st.connections:
 				a.events.Add(EventWarn, fmt.Sprintf("%s partly up · %d of %d connections", name, st.active, st.connections))
 			case seen || st.active > 0:
-				a.events.Add(EventOK, fmt.Sprintf("%s up · %d connections", name, st.active))
+				a.events.Add(EventOK, fmt.Sprintf("%s up · %s", name, plural(st.active, "connection")))
 			}
 		}
 		for name := range f.pools {
@@ -344,3 +344,11 @@ func (f *liveFeed) build() LiveSnapshot {
 }
 
 func round1(v float64) float64 { return float64(int64(v*10+0.5)) / 10 }
+
+// plural is "1 connection", "2 connections".
+func plural(n int, word string) string {
+	if n == 1 {
+		return "1 " + word
+	}
+	return fmt.Sprintf("%d %ss", n, word)
+}
