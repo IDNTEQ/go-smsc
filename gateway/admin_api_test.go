@@ -405,7 +405,7 @@ func TestAdminSessions_Kick(t *testing.T) {
 	api.RegisterRoutes(mux)
 
 	near, far := net.Pipe()
-	defer far.Close()
+	defer func() { _ = far.Close() }()
 	c := NewConnection("esme1", near, logger)
 	c.SystemID, c.bound = "esme1", true
 	srv.conns["esme1"] = c
@@ -461,7 +461,7 @@ func TestAccountQueues_CountsPauseAndPurge(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer store.Close()
+	defer func() { _ = store.Close() }()
 	want = []AccountQueue{{Account: "A", Ready: 1, Retry: 1, Coverage: 1, Paused: true}, {Account: "B", Receipts: 1}}
 	if got := store.AccountQueues(); fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("after restart %+v", got)
@@ -579,7 +579,7 @@ func TestAdminLive_FirstSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer res.Body.Close()
+	defer func() { _ = res.Body.Close() }()
 	if res.Header.Get("Content-Type") != "text/event-stream" {
 		t.Fatalf("content type %q", res.Header.Get("Content-Type"))
 	}
