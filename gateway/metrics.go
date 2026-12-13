@@ -33,6 +33,10 @@ type Metrics struct {
 	// Admin
 	AdminLoginTotal *prometheus.CounterVec // labels: status (success, failed)
 
+	// Northbound binds refused: reason auth (failed authentication) or
+	// limited (the address had too many failed binds, GW_BIND_FAIL_LIMIT).
+	BindRefused *prometheus.CounterVec
+
 	// Device gateway
 	DevicesConnected   prometheus.Gauge
 	DeviceMTTotal      *prometheus.CounterVec // labels: outcome
@@ -130,6 +134,10 @@ func NewMetrics(instance string) *Metrics {
 			Name: "smscgw_admin_login_total",
 			Help: "Total admin login attempts",
 		}, []string{"status"}),
+		BindRefused: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "smscgw_bind_refused_total",
+			Help: "Northbound binds refused: reason auth (failed authentication) or limited (too many failed binds from the address)",
+		}, []string{"reason"}),
 		DevicesConnected: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "smscgw_devices_connected",
 			Help: "Number of connected handset devices",
@@ -174,6 +182,7 @@ func NewMetrics(instance string) *Metrics {
 		m.RouteResolutions,
 		m.PoolHealthGauge,
 		m.AdminLoginTotal,
+		m.BindRefused,
 		m.DevicesConnected,
 		m.DeviceMTTotal,
 		m.DeviceMOTotal,

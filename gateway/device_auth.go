@@ -17,9 +17,14 @@ const authGlobalFactor = 100
 // strictly bounded: an address is only recorded with a failure, so the table
 // never holds more than global entries, and the next window starts with an
 // empty table (no scan). It has its own lock, apart from the gateway's.
+//
+// A limiter of newAddrLimiter never refuses every address: once the window
+// holds global failures, further addresses are simply not recorded until the
+// window ends, so failures from many addresses cannot lock everyone out.
 type authLimiter struct {
 	perAddr, global int
 	window          time.Duration
+	blockAll        bool // refuse every address once global is reached
 
 	mu    sync.Mutex
 	start time.Time
@@ -28,7 +33,13 @@ type authLimiter struct {
 }
 
 func newAuthLimiter(perAddr, global int, window time.Duration) *authLimiter {
-	return &authLimiter{perAddr: perAddr, global: global, window: window, fails: map[string]int{}}
+	return &authLimiter{perAddr: perAddr, global: global, window: window, blockAll: true, fails: map[string]int{}}
+}
+
+// newAddrLimiter is a limiter per address only, with at most maxAddrs
+// addresses recorded in a window.
+func newAddrLimiter(perAddr, maxAddrs int, window time.Duration) *authLimiter {
+	return &authLimiter{perAddr: perAddr, global: maxAddrs, window: window, fails: map[string]int{}}
 }
 
 // authKey is the address an authentication failure counts against.
@@ -50,17 +61,20 @@ func (l *authLimiter) blocked(ip net.IP, now time.Time) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.rollLocked(now)
-	return l.total >= l.global || l.fails[authKey(ip)] >= l.perAddr
+	return (l.blockAll && l.total >= l.global) || l.fails[authKey(ip)] >= l.perAddr
 }
 
-// failed records a failed authentication from ip.
-func (l *authLimiter) failed(ip net.IP, now time.Time) {
+// failed records a failed authentication from ip and reports whether ip has
+// just reached the limit (it is refused from now until the window ends).
+func (l *authLimiter) failed(ip net.IP, now time.Time) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.rollLocked(now)
 	if l.total >= l.global {
-		return
+		return false
 	}
+	k := authKey(ip)
 	l.total++
-	l.fails[authKey(ip)]++
+	l.fails[k]++
+	return l.fails[k] == l.perAddr
 }

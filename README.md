@@ -265,6 +265,8 @@ All settings via environment variables:
 | `GW_RATE_LIMIT_TPS` | `0` | Max submits/sec per connection (0 = unlimited) |
 | `GW_MAX_SUBMIT_RETRIES` | `3` | Retries before synthetic failure DLR |
 | `GW_SUBMIT_RETRY_INTERVAL_SEC` | `10` | Wait before a failed submit is sent again |
+| `GW_BIND_FAIL_LIMIT` | `10` | Failed northbound binds (wrong password, unknown account) from one address before its binds are refused with `ESME_RBINDFAIL` and the connection closed, until the window ends; 0 = no limit. IPv6 counts per /64. Counted in `smscgw_bind_refused_total` (`reason` auth or limited) |
+| `GW_BIND_FAIL_WINDOW` | `1m` | Window of `GW_BIND_FAIL_LIMIT` |
 | `GW_ENQUIRE_LINK_SEC` | `30` | Keep-alive interval for client connections |
 | `GW_IDLE_TIMEOUT_SEC` | `120` | Close idle connections after this |
 | `GW_DRAIN_TIMEOUT_SEC` | `10` | Graceful shutdown drain timeout |

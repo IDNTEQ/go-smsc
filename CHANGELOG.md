@@ -35,6 +35,9 @@
   them. The URL is checked when it is set (the request is refused) and the address at every
   connection, so DNS rebinding does not get around it. Redirects are not followed, and a proxy
   from the environment is not used.
+- Failed SMPP binds are limited per source address: after `GW_BIND_FAIL_LIMIT` (10) within
+  `GW_BIND_FAIL_WINDOW` (1 minute), binds from that address get `ESME_RBINDFAIL` and are closed
+  until the window ends. Metric `smscgw_bind_refused_total` (`reason` auth or limited).
 
 ### IDNTEQ console
 

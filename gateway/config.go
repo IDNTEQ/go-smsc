@@ -83,6 +83,13 @@ type Config struct {
 	// Blacklist
 	BlacklistFile string // path to file with blacklisted MSISDNs (one per line)
 
+	// Failed northbound binds: an address with BindFailLimit failed binds
+	// (wrong password, unknown account) within BindFailWindow is refused
+	// until the window ends (GW_BIND_FAIL_LIMIT, 0 = no limit;
+	// GW_BIND_FAIL_WINDOW).
+	BindFailLimit  int
+	BindFailWindow time.Duration
+
 	// Keepalive / stale detection
 	EnquireLinkSec int // seconds between enquire_link to engines (0 = disabled)
 	IdleTimeoutSec int // close connections idle longer than this (0 = disabled)
@@ -225,6 +232,9 @@ func LoadConfig() Config {
 		CallbackAllow: splitTrim(getEnv("GW_CALLBACK_ALLOW", "")),
 
 		BlacklistFile: getEnv("GW_BLACKLIST_FILE", ""),
+
+		BindFailLimit:  getEnvInt("GW_BIND_FAIL_LIMIT", 10),
+		BindFailWindow: getEnvDuration("GW_BIND_FAIL_WINDOW", time.Minute),
 
 		EnquireLinkSec: getEnvInt("GW_ENQUIRE_LINK_SEC", 30),
 		IdleTimeoutSec: getEnvInt("GW_IDLE_TIMEOUT_SEC", 120),
