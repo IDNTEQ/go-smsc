@@ -60,6 +60,13 @@ func (r *Router) HandleHTTPSubmit(w http.ResponseWriter, req *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "to and body are required"})
 		return
 	}
+	if body.CallbackURL != "" {
+		if err := r.callbacks.CheckURL(req.Context(), body.CallbackURL); err != nil {
+			r.metrics.Stage.count(stageRejected)
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "callback_url: " + err.Error()})
+			return
+		}
+	}
 
 	// Generate gateway message ID
 	gwMsgID := r.nextMsgID()
@@ -134,6 +141,24 @@ func (r *Router) HandleHTTPBatchSubmit(w http.ResponseWriter, req *http.Request)
 	if len(batch.Messages) > 1000 {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "max 1000 messages per batch"})
 		return
+	}
+
+	// Every callback URL is checked before any message is accepted.
+	checked := map[string]bool{}
+	for i := range batch.Messages {
+		u := batch.Messages[i].CallbackURL
+		if u == "" {
+			u = batch.CallbackURL
+		}
+		if u == "" || checked[u] {
+			continue
+		}
+		if err := r.callbacks.CheckURL(req.Context(), u); err != nil {
+			r.metrics.Stage.count(stageRejected)
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "callback_url: " + err.Error()})
+			return
+		}
+		checked[u] = true
 	}
 
 	results := make([]SMSSubmitResponse, 0, len(batch.Messages))

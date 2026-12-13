@@ -42,13 +42,14 @@ func setupTestStack(t *testing.T) *testStack {
 	cfg := Config{
 		ForwardQueueSize: 1000,
 		MaxSubmitRetries: 3,
+		CallbackAllow:    []string{"127.0.0.1"}, // the httptest callback servers
 	}
 
 	router := NewRouter(store, metrics, cfg, logger)
 	poolManager := NewPoolManager(router.HandleDeliver, logger)
 	router.SetPoolManager(poolManager)
 
-	routeConfig := NewRouteConfigStore(store)
+	routeConfig := NewRouteConfigStore(store, testSecretBox)
 	router.SetRouteConfig(routeConfig)
 
 	keyStore := NewAPIKeyStore(store)
@@ -496,6 +497,7 @@ func TestIntegration_MORouteTable(t *testing.T) {
 	cfg := Config{
 		ForwardQueueSize: 100,
 		MaxSubmitRetries: 3,
+		CallbackAllow:    []string{"127.0.0.1"}, // the httptest callback servers
 	}
 
 	router := NewRouter(store, metrics, cfg, logger)

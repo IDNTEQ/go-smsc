@@ -77,6 +77,16 @@ type BindConfig struct {
 	ConnConfigStore *ConnectionConfigStore // per-connection config store (nil = disabled)
 	// OnRefused is told about every refused bind, with the reason.
 	OnRefused func(c *Connection, reason string)
+
+	// limiter counts failed authentications per source address. An address
+	// at the limit gets ESME_RBINDFAIL and its connection is closed, without
+	// a check of the credentials it sent.
+	limiter *authLimiter
+	// onLimited is told about a bind the limiter refused.
+	onLimited func(c *Connection)
+	// onAuthFailed is told about a failed authentication; reached is true
+	// when the address has just reached the limit with it.
+	onAuthFailed func(c *Connection, reached bool)
 }
 
 // ReadLoop reads PDUs from the engine and dispatches them. It blocks until
@@ -200,12 +210,31 @@ func (c *Connection) handleBind(pdu *smpp.PDU, cfg BindConfig) bool {
 	password, _ := readCString(pdu.Body, offset)
 
 	respCmdID := bindRespCommandID(pdu.CommandID)
+	ip := net.ParseIP(extractIP(c.conn.RemoteAddr().String()))
+	if cfg.limiter != nil && cfg.limiter.blocked(ip, time.Now()) {
+		c.logger.Debug("bind refused: too many failed binds from the address", zap.String("system_id", systemID))
+		_ = c.sendResponse(respCmdID, smpp.StatusBindFail, pdu.SequenceNumber, []byte{0x00})
+		if cfg.onLimited != nil {
+			cfg.onLimited(c)
+		}
+		_ = c.Close()
+		return false
+	}
 	refuse := func(status uint32, reason string) bool {
 		_ = c.sendResponse(respCmdID, status, pdu.SequenceNumber, []byte{0x00})
 		if cfg.OnRefused != nil {
 			cfg.OnRefused(c, reason)
 		}
 		return false
+	}
+	// authFailed refuses a bind whose credentials are wrong and counts it
+	// against the address.
+	authFailed := func(status uint32, reason string) bool {
+		reached := cfg.limiter != nil && cfg.limiter.failed(ip, time.Now())
+		if cfg.onAuthFailed != nil {
+			cfg.onAuthFailed(c, reached)
+		}
+		return refuse(status, reason)
 	}
 
 	c.SystemID = systemID
@@ -259,21 +288,20 @@ func (c *Connection) handleBind(pdu *smpp.PDU, cfg BindConfig) bool {
 		} else if err != nil {
 			// Found but auth failed (wrong password or disabled).
 			c.logger.Warn("bind rejected: authentication failed", zap.Error(err))
-			return refuse(smpp.StatusInvPaswd, err.Error())
+			return authFailed(smpp.StatusInvPaswd, err.Error())
 		} else {
 			// Not found — reject with clear message (no fallback to global).
 			c.logger.Warn("bind rejected: no client config for system_id",
 				zap.String("system_id", systemID),
 			)
-			return refuse(smpp.StatusInvBnd, "no such account")
+			return authFailed(smpp.StatusInvBnd, "no such account")
 		}
 	} else {
 		// ConnConfigStore is nil — test/legacy path only.
 		// Fall back to global password check.
 		if cfg.Password != "" && password != cfg.Password {
 			c.logger.Warn("bind rejected: invalid password")
-			_ = c.sendResponse(respCmdID, smpp.StatusInvBnd, pdu.SequenceNumber, []byte{0x00})
-			return false
+			return authFailed(smpp.StatusInvBnd, "invalid password")
 		}
 
 		// Check system_id whitelist if configured.
@@ -287,8 +315,7 @@ func (c *Connection) handleBind(pdu *smpp.PDU, cfg BindConfig) bool {
 			}
 			if !allowed {
 				c.logger.Warn("bind rejected: system_id not in allowed list")
-				_ = c.sendResponse(respCmdID, smpp.StatusInvBnd, pdu.SequenceNumber, []byte{0x00})
-				return false
+				return authFailed(smpp.StatusInvBnd, "system_id not allowed")
 			}
 		}
 	}

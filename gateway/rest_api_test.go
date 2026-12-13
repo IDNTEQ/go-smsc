@@ -21,6 +21,7 @@ func newTestRouter(t *testing.T) (*Router, *MessageStore) {
 	cfg := Config{
 		ForwardQueueSize: 1000,
 		MaxSubmitRetries: 3,
+		CallbackAllow:    []string{"127.0.0.1"}, // the httptest callback servers
 	}
 	metrics := newTestMetrics()
 	r := NewRouter(store, metrics, cfg, logger)
@@ -92,6 +93,9 @@ func newTestMetrics() *Metrics {
 		AdminLoginTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "test_smscgw_admin_login_total",
 		}, []string{"status"}),
+		BindRefused: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "test_smscgw_bind_refused_total",
+		}, []string{"reason"}),
 		DevicesConnected: prometheus.NewGauge(prometheus.GaugeOpts{Name: "test_smscgw_devices_connected"}),
 		DeviceMTTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "test_smscgw_device_mt_total",

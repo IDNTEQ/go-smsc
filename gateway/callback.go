@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"net/http"
 	"time"
 
 	"go.uber.org/zap"
@@ -101,8 +100,7 @@ func (r *Router) postCallback(url string, payload any) error {
 		return err
 	}
 
-	client := &http.Client{Timeout: 10 * time.Second}
-	resp, err := client.Post(url, "application/json", bytes.NewReader(data))
+	resp, err := r.callbackClient.Post(url, "application/json", bytes.NewReader(data))
 	if err != nil {
 		return err
 	}

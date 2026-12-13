@@ -33,13 +33,17 @@ type Server struct {
 	logger          *zap.Logger
 	done            chan struct{}
 
+	// bindLimiter refuses binds from an address with too many failed ones
+	// (GW_BIND_FAIL_LIMIT); nil when off.
+	bindLimiter *authLimiter
+
 	// Events are the session events for the dashboard.
 	Events *EventLog
 }
 
 // NewServer creates a new northbound SMPP server.
 func NewServer(cfg Config, metrics *Metrics, logger *zap.Logger) *Server {
-	return &Server{
+	s := &Server{
 		cfg:         cfg,
 		conns:       make(map[string]*Connection),
 		disconnects: make(map[string]time.Time),
@@ -48,7 +52,18 @@ func NewServer(cfg Config, metrics *Metrics, logger *zap.Logger) *Server {
 		done:        make(chan struct{}),
 		Events:      NewEventLog(),
 	}
+	if cfg.BindFailLimit > 0 {
+		window := cfg.BindFailWindow
+		if window <= 0 {
+			window = time.Minute
+		}
+		s.bindLimiter = newAddrLimiter(cfg.BindFailLimit, maxBindFailAddrs, window)
+	}
+	return s
 }
+
+// maxBindFailAddrs bounds the addresses the bind limiter records per window.
+const maxBindFailAddrs = 100000
 
 // SetRouter sets the router after construction (breaks circular dependency).
 func (s *Server) SetRouter(r *Router) {
@@ -189,6 +204,19 @@ func (s *Server) handleConnection(c *Connection) {
 			ConnConfigStore: s.connConfigStore,
 			OnRefused: func(c *Connection, reason string) {
 				s.Events.Add(EventCrit, c.SystemID+" bind refused · "+reason)
+			},
+			limiter: s.bindLimiter,
+			onLimited: func(*Connection) {
+				s.metrics.BindRefused.WithLabelValues("limited").Inc()
+			},
+			onAuthFailed: func(c *Connection, reached bool) {
+				s.metrics.BindRefused.WithLabelValues("auth").Inc()
+				if reached {
+					ip := extractIP(c.conn.RemoteAddr().String())
+					s.logger.Warn("binds from an address refused for a while: too many failed binds",
+						zap.String("remote_ip", ip), zap.Int("limit", s.cfg.BindFailLimit))
+					s.Events.Add(EventCrit, "binds from "+ip+" refused for a while · too many failed binds")
+				}
 			},
 		},
 		s.onSubmit,

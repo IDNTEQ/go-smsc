@@ -75,8 +75,20 @@ type Config struct {
 	// Rate limiting
 	RateLimitTPS int // max submits/sec per connection (0 = unlimited)
 
+	// CallbackAllow (GW_CALLBACK_ALLOW) lists the internal addresses,
+	// networks and host names HTTP callbacks may reach; public addresses
+	// need no entry (see CallbackPolicy).
+	CallbackAllow []string
+
 	// Blacklist
 	BlacklistFile string // path to file with blacklisted MSISDNs (one per line)
+
+	// Failed northbound binds: an address with BindFailLimit failed binds
+	// (wrong password, unknown account) within BindFailWindow is refused
+	// until the window ends (GW_BIND_FAIL_LIMIT, 0 = no limit;
+	// GW_BIND_FAIL_WINDOW).
+	BindFailLimit  int
+	BindFailWindow time.Duration
 
 	// Keepalive / stale detection
 	EnquireLinkSec int // seconds between enquire_link to engines (0 = disabled)
@@ -97,6 +109,10 @@ type Config struct {
 	// the IDNTEQ console; with it the console's signed identity header is
 	// trusted. Empty: the header is ignored.
 	IdentitySecretFile string
+	// SecretKeyFile (GW_SECRET_KEY_FILE) holds the key that seals the
+	// passwords of next-hop pools in the store. Empty: secret.key in the data
+	// directory, made on the first start.
+	SecretKeyFile string
 	// AuditRetentionDays (GW_AUDIT_RETENTION_DAYS) is how long the audit log
 	// keeps an entry (default 400).
 	AuditRetentionDays int
@@ -144,6 +160,9 @@ func (c Config) Validate() error {
 	}
 	if c.AuditRetentionDays < 1 {
 		return fmt.Errorf("GW_AUDIT_RETENTION_DAYS must be 1 or more")
+	}
+	if _, err := NewCallbackPolicy(c.CallbackAllow); err != nil {
+		return err
 	}
 	return nil
 }
@@ -210,7 +229,12 @@ func LoadConfig() Config {
 
 		RateLimitTPS: getEnvInt("GW_RATE_LIMIT_TPS", 0),
 
+		CallbackAllow: splitTrim(getEnv("GW_CALLBACK_ALLOW", "")),
+
 		BlacklistFile: getEnv("GW_BLACKLIST_FILE", ""),
+
+		BindFailLimit:  getEnvInt("GW_BIND_FAIL_LIMIT", 10),
+		BindFailWindow: getEnvDuration("GW_BIND_FAIL_WINDOW", time.Minute),
 
 		EnquireLinkSec: getEnvInt("GW_ENQUIRE_LINK_SEC", 30),
 		IdleTimeoutSec: getEnvInt("GW_IDLE_TIMEOUT_SEC", 120),
@@ -224,6 +248,7 @@ func LoadConfig() Config {
 
 		JWTSecret:          getEnv("GW_JWT_SECRET", ""),
 		IdentitySecretFile: getEnv("GW_IDENTITY_SECRET_FILE", ""),
+		SecretKeyFile:      getEnv("GW_SECRET_KEY_FILE", ""),
 		AuditRetentionDays: getEnvInt("GW_AUDIT_RETENTION_DAYS", 400),
 		Mode:               getEnv("GW_MODE", "production"),
 

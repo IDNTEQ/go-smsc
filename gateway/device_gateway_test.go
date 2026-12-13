@@ -882,7 +882,7 @@ func newDeviceAdmin(t *testing.T, h *devTest) (*AdminAPI, *http.ServeMux, string
 	if err != nil {
 		t.Fatal(err)
 	}
-	api := NewAdminAPI(h.router, h.pm, NewRouteConfigStore(h.store), NewAPIKeyStore(h.store), us, nil, newTestMetrics(), h.srv, h.logger)
+	api := NewAdminAPI(h.router, h.pm, NewRouteConfigStore(h.store, testSecretBox), NewAPIKeyStore(h.store), us, nil, newTestMetrics(), h.srv, h.logger)
 	api.SetDevices(h.ds, h.gw)
 	mux := http.NewServeMux()
 	api.RegisterRoutes(mux)
@@ -1101,7 +1101,7 @@ func TestBootstrapFile_Devices(t *testing.T) {
 	store := openTestStore(t)
 	ds, _ := NewDeviceStore(store)
 	pm := NewPoolManager(nil, zap.NewNop())
-	rc := NewRouteConfigStore(store)
+	rc := NewRouteConfigStore(store, testSecretBox)
 	for range 2 { // idempotent
 		res, err := ApplyBootstrapFile(context.Background(), p, pm, rc, ds)
 		if err != nil {
