@@ -116,7 +116,7 @@ function list(ctx) {
 
 function detail(ctx, name) {
   ctx.title(name);
-  const head = h("div");
+  const head = h("div", { class: "smsc-stack" });
   const now = h("div");
   const used = h("div");
   k.mount(ctx.main, head, k.panel({ title: "Now" }, now), k.panel({ title: "Routes that use it" }, used));
