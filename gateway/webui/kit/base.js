@@ -1,4 +1,4 @@
-/* IDNTEQ admin kit 1.0.0. Apache License 2.0 (LICENSE). Built from the kit of the IDNTEQ console. */
+/* IDNTEQ admin kit 1.0.1. Apache License 2.0 (LICENSE). Built from the kit of the IDNTEQ console. */
 // ../ui/src/widgets/fmt.ts
 /** Escapes text for HTML and SVG markup. */
 function esc(v) {
@@ -236,7 +236,13 @@ var IdnteqWidget = class extends HTMLElement {
 		if (url === this.feedUrl && this.unsub) return;
 		this.unsub?.();
 		this.feedUrl = url;
+		let held = this.state.data;
 		this.unsub = registry().feed(url).subscribe((s) => {
+			if (s.data) held = null;
+			else if (held) s = {
+				...s,
+				data: held
+			};
 			const changed = s.data !== this.state.data;
 			this.state = s;
 			this.toggleAttribute("stale", s.status === "stale" || s.status === "offline");
