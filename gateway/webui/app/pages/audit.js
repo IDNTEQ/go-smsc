@@ -49,7 +49,7 @@ export default function audit(ctx) {
       { key: "user", label: "User", render: (e) => h("span", null, e.user || "–", " ", k.dim(`${e.role || ""}${e.via && e.via !== "local" ? ` · ${e.via}` : ""}`)) },
       { key: "action", label: "Action", render: (e) => ACTIONS[e.action] ?? e.action },
       { key: "target", label: "Object", mono: true },
-      { key: "detail", label: "Change", render: (e) => (e.detail ? h("span", { class: "kit-small" }, e.detail) : null) },
+      { key: "detail", label: "Change", render: (e) => (e.detail?.length ? h("div", { class: "kit-small smsc-lines" }, ...[].concat(e.detail).map((d) => h("div", {}, d))) : null) },
       { key: "remote", label: "From", mono: true, wide: true },
     ],
   });

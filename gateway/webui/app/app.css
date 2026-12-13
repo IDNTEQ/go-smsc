@@ -5,3 +5,4 @@
 .smsc-events time { margin-right: 8px; }
 .kit-cols.smsc-dash { grid-template-columns: minmax(0, 1fr) 400px; }
 @media (max-width: 1100px) { .kit-cols.smsc-dash { grid-template-columns: minmax(0, 1fr); } }
+.smsc-lines { display: flex; flex-direction: column; gap: 2px; }
