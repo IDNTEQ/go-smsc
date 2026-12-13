@@ -21,6 +21,7 @@ func newTestRouter(t *testing.T) (*Router, *MessageStore) {
 	cfg := Config{
 		ForwardQueueSize: 1000,
 		MaxSubmitRetries: 3,
+		CallbackAllow:    []string{"127.0.0.1"}, // the httptest callback servers
 	}
 	metrics := newTestMetrics()
 	r := NewRouter(store, metrics, cfg, logger)

@@ -533,7 +533,9 @@ func (a *AdminAPI) handleListMORoutes(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, a.router.moRoutes.ListRoutes())
 }
 
-func validMORoute(route *MORoute) error {
+// validMORoute checks a route; an http target's callback URL must be allowed
+// by the callback policy (GW_CALLBACK_ALLOW).
+func (a *AdminAPI) validMORoute(ctx context.Context, route *MORoute) error {
 	if route.DestPattern == "" {
 		return errors.New("dest_pattern required")
 	}
@@ -546,8 +548,8 @@ func validMORoute(route *MORoute) error {
 			return errors.New("an smpp target needs conn_id (the client account)")
 		}
 	case "http":
-		if !strings.HasPrefix(route.Target.CallbackURL, "http://") && !strings.HasPrefix(route.Target.CallbackURL, "https://") {
-			return errors.New("an http target needs an http(s) callback_url")
+		if err := a.router.callbacks.CheckURL(ctx, route.Target.CallbackURL); err != nil {
+			return errors.New("callback_url: " + err.Error())
 		}
 	default:
 		return errors.New("target type must be smpp or http")
@@ -575,7 +577,7 @@ func (a *AdminAPI) handleCreateMORoute(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &route) {
 		return
 	}
-	if err := validMORoute(&route); err != nil {
+	if err := a.validMORoute(r.Context(), &route); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
@@ -600,7 +602,7 @@ func (a *AdminAPI) handleUpdateMORoute(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &route) {
 		return
 	}
-	if err := validMORoute(&route); err != nil {
+	if err := a.validMORoute(r.Context(), &route); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}

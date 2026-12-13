@@ -30,6 +30,11 @@
   them. A stored pool with a plain text password (from an earlier version) or one that does not
   open with the key is left out at start with an error in the log; create it again (the admin
   API, the bootstrap file and `GW_SMSC_*` do so by name).
+- HTTP callbacks (MO routes with an http target, the REST `callback_url`) cannot reach loopback,
+  private, link-local, unspecified or other internal addresses unless `GW_CALLBACK_ALLOW` lists
+  them. The URL is checked when it is set (the request is refused) and the address at every
+  connection, so DNS rebinding does not get around it. Redirects are not followed, and a proxy
+  from the environment is not used.
 
 ### IDNTEQ console
 

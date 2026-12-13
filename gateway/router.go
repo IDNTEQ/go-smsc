@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"strings"
 	"sync/atomic"
@@ -99,6 +100,10 @@ type Router struct {
 	// MSISDN blacklist: submits to these numbers are rejected.
 	blacklist *ShardMap[struct{}]
 
+	// Where HTTP callbacks may go, and the client that sends them.
+	callbacks      *CallbackPolicy
+	callbackClient *http.Client
+
 	// Atomic activity counters for the admin dashboard (read-side).
 	// These are incremented alongside the Prometheus counters which are
 	// write-only from the client_golang perspective.
@@ -141,6 +146,13 @@ func NewRouter(store *MessageStore, metrics *Metrics, cfg Config, logger *zap.Lo
 	if r.retryDrainLimit <= 0 {
 		r.retryDrainLimit = 200
 	}
+	pol, err := NewCallbackPolicy(cfg.CallbackAllow)
+	if err != nil {
+		// Config.Validate refuses this at start; an embedder gets the default.
+		logger.Error("GW_CALLBACK_ALLOW ignored", zap.Error(err))
+		pol, _ = NewCallbackPolicy(nil)
+	}
+	r.callbacks, r.callbackClient = pol, pol.Client(10*time.Second)
 	metrics.Stage.setFill(r.stageFill)
 	if r.earlyReceiptWait <= 0 {
 		r.earlyReceiptWait = 5 * time.Second

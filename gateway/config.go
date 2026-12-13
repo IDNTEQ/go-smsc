@@ -75,6 +75,11 @@ type Config struct {
 	// Rate limiting
 	RateLimitTPS int // max submits/sec per connection (0 = unlimited)
 
+	// CallbackAllow (GW_CALLBACK_ALLOW) lists the internal addresses,
+	// networks and host names HTTP callbacks may reach; public addresses
+	// need no entry (see CallbackPolicy).
+	CallbackAllow []string
+
 	// Blacklist
 	BlacklistFile string // path to file with blacklisted MSISDNs (one per line)
 
@@ -149,6 +154,9 @@ func (c Config) Validate() error {
 	if c.AuditRetentionDays < 1 {
 		return fmt.Errorf("GW_AUDIT_RETENTION_DAYS must be 1 or more")
 	}
+	if _, err := NewCallbackPolicy(c.CallbackAllow); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -213,6 +221,8 @@ func LoadConfig() Config {
 		RetryDrainLimit:  getEnvInt("GW_RETRY_DRAIN_LIMIT", 200),
 
 		RateLimitTPS: getEnvInt("GW_RATE_LIMIT_TPS", 0),
+
+		CallbackAllow: splitTrim(getEnv("GW_CALLBACK_ALLOW", "")),
 
 		BlacklistFile: getEnv("GW_BLACKLIST_FILE", ""),
 
