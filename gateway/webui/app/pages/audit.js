@@ -1,0 +1,51 @@
+// Audit log: who changed what, and when, newest first. Sign-ins are listed too.
+import { k, h, section } from "../lib.js";
+
+export default function audit(ctx) {
+  const slot = h("div");
+  const more = h("div");
+  const q = ctx.query;
+  const f = k.form({
+    fields: [
+      { name: "user", label: "User" },
+      { name: "q", label: "Contains", help: "In the action, the object or the change" },
+    ],
+    values: { user: q.get("user") ?? "", q: q.get("q") ?? "" },
+    submit: "Filter",
+    onSubmit: (v) => {
+      const p = new URLSearchParams();
+      if (v.user) p.set("user", v.user);
+      if (v.q) p.set("q", v.q);
+      k.navigate(`audit${p.size ? "?" + p : ""}`);
+    },
+  });
+  k.mount(ctx.main,
+    k.pageHead({ kicker: "go-smsc · Audit log", title: "Audit log", lede: "Every change to accounts, pools, routes, keys, users and queues, every kicked session and every sign-in. Entries cannot be edited." }),
+    k.panel({ title: "Filter" }, f),
+    k.panel({ title: "Entries" }, slot, more),
+  );
+  let rows = [];
+  const draw = () => k.table({
+    label: "Audit log",
+    rows,
+    empty: "No entries.",
+    columns: [
+      { key: "ts", label: "Time", render: (e) => k.datetime(e.ts), mono: true },
+      { key: "user", label: "User", render: (e) => h("span", null, e.user || "–", " ", k.dim(`${e.role || ""}${e.via && e.via !== "local" ? ` · ${e.via}` : ""}`)) },
+      { key: "action", label: "Action" },
+      { key: "target", label: "Object", mono: true },
+      { key: "detail", label: "Change", render: (e) => (e.detail ? h("span", { class: "kit-small" }, e.detail) : null) },
+      { key: "remote", label: "From", mono: true, wide: true },
+    ],
+  });
+  const page = async (before) => {
+    const p = new URLSearchParams({ limit: "100" });
+    for (const n of ["user", "q"]) if (q.get(n)) p.set(n, q.get(n));
+    if (before) p.set("before", before);
+    const r = await k.get(`api/audit?${p}`, ctx.signal);
+    rows = rows.concat(r.entries ?? []);
+    more.replaceChildren(r.next ? k.button("Older entries", async (e) => { e.target.disabled = true; await page(r.next).catch((x) => k.toast(x.message, "crit")); slot.replaceChildren(draw()); }) : "");
+    return rows;
+  };
+  section(ctx, slot, () => page(""), draw);
+}

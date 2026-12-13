@@ -1,0 +1,7 @@
+/* go-smsc: the few styles its pages add to the admin kit (kit/kit.css). Tokens only. */
+.smsc-orbit { min-height: 100%; }
+.smsc-pick { margin: 0; font: 600 20px var(--f-display); overflow-wrap: anywhere; }
+.smsc-events { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 4px; font: var(--fs-small)/1.45 var(--f-mono); color: var(--c-text-2); }
+.smsc-events time { margin-right: 8px; }
+.kit-cols.smsc-dash { grid-template-columns: minmax(0, 1fr) 400px; }
+@media (max-width: 1100px) { .kit-cols.smsc-dash { grid-template-columns: minmax(0, 1fr); } }
