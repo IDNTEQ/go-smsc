@@ -130,7 +130,7 @@ func TestAdminAuth_CookieBearerAndConsole(t *testing.T) {
 
 	// The console's identity: ignored without a key, trusted with it.
 	secret := []byte(strings.Repeat("k", 40))
-	id := idnteq.SignIdentity(secret, "smsc1", "carla", RoleAdmin, time.Now())
+	id := idnteq.SignIdentity(secret, "smsc1", "carla", RoleAdmin, "", time.Now())
 	hdr := map[string]string{idnteq.IdentityHeader: id}
 	if m := me(hdr); m["code"] != 401 {
 		t.Errorf("identity without key: %v", m)
@@ -139,7 +139,7 @@ func TestAdminAuth_CookieBearerAndConsole(t *testing.T) {
 	if m := me(hdr); m["via"] != ViaConsole || m["user"] != "carla" || m["role"] != RoleAdmin {
 		t.Errorf("identity: %v", m)
 	}
-	other := idnteq.SignIdentity(secret, "smsc2", "carla", RoleAdmin, time.Now())
+	other := idnteq.SignIdentity(secret, "smsc2", "carla", RoleAdmin, "", time.Now())
 	if m := me(map[string]string{idnteq.IdentityHeader: other}); m["code"] != 401 {
 		t.Errorf("identity for another instance: %v", m)
 	}
@@ -523,7 +523,7 @@ func TestUI_ManifestPagesAndStatic(t *testing.T) {
 	if err := json.Unmarshal(rr.Body.Bytes(), &m); err != nil {
 		t.Fatal(err)
 	}
-	if m.Contract != 1 || m.Product != "go-smsc" || m.Instance != "smsc1" || len(m.Widgets) != 4 || m.Stages[0] != "go_smsc" {
+	if m.Contract != 2 || m.Product != "go-smsc" || m.Instance != "smsc1" || len(m.Widgets) != 4 || m.Stages[0] != "go_smsc" {
 		t.Errorf("manifest %+v", m)
 	}
 	for _, c := range m.Capabilities {

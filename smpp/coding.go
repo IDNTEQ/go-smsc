@@ -201,6 +201,31 @@ func DecodeGSM7(data []byte, numSeptets int) (string, error) {
 	return string(result), nil
 }
 
+// DecodeGSM7Unpacked converts GSM 7-bit default alphabet text with one
+// septet per octet, as SMPP carries data_coding 0 in short_message, to a UTF-8
+// string. The top bit of each octet is ignored.
+func DecodeGSM7Unpacked(data []byte) string {
+	out := make([]rune, 0, len(data))
+	escape := false
+	for _, b := range data {
+		s := b & 0x7F
+		switch {
+		case escape:
+			r, ok := gsm7Extension[s]
+			if !ok {
+				r = ' '
+			}
+			out = append(out, r)
+			escape = false
+		case s == 0x1B:
+			escape = true
+		default:
+			out = append(out, gsm7Default[s])
+		}
+	}
+	return string(out)
+}
+
 // ---------------------------------------------------------------------------
 // UCS-2 (UTF-16BE) encode/decode.
 // ---------------------------------------------------------------------------

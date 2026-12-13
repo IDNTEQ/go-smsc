@@ -41,12 +41,38 @@
 - Every user signed in here can change their own password on the new page Your password (not
   shown to users the console signs in). A wrong current password counts like a failed sign-in.
 
+### Filters, CDRs and configuration
+
+- Filters for every submit (SMPP and REST): blocked numbers (`ESME_RINVDSTADR`), sender ID rules
+  (`ESME_RINVSRCADR`) and keyword rules (`ESME_RSUBMITFAIL`), with accounts a rule does not
+  apply to. New page Filters and API `/admin/api/filters`. Operators block numbers; admins keep
+  the rules. A refused message is in the message log as `rejected` with the reason; the REST
+  API answers 422 with the reason.
+- CDRs for billing: one record per submit (accepted, rejected, failed) and per delivery receipt,
+  with account, route, pool, cost from the account's `cost_per_sms` and outcome. New page CDRs
+  with a summary per account and a CSV download; API `/admin/api/cdrs`. Settings
+  `cdr_retention_days` (default 90) and `cdr_charge_on` (submit or delivery) on the page and at
+  `/admin/api/settings`.
+- Configuration export and import: settings, accounts, pools, routes and filters as one JSON
+  file, with passwords sealed under the gateway's secret key. An import is previewed as a list of
+  changes and applied only if nothing changed since. New page Configuration (admin).
+- New role `billing` (go-smsc's own): sees the CDRs only.
+- REST submits are in the message log (account `rest-api`).
+
 ### IDNTEQ console
 
 - Manifest at `/.well-known/idnteq.json`, embedded mode, proxy prefix support and the console's
   signed user header (`GW_IDENTITY_SECRET_FILE`, `GW_INSTANCE`).
 - `GW_MODE` (`lab` or `production`) shown in the UI.
+- Contract version 2: the console's `product_role` (go-smsc knows `billing`) replaces the
+  console role; an unknown product role makes go-smsc ignore the header. Manifest pages list
+  their product roles in `roles`.
 
 ### Removed
 
 - The WebSocket feed of the old UI (replaced by server-sent events at `/admin/api/live`).
+- `GW_BLACKLIST_FILE`: blocked numbers are kept in the store and managed on the Filters page. To
+  move a list over, paste it into Block numbers or import it as `filters.numbers` in a
+  configuration file. The variable is no longer read.
+- Metric `smscgw_blacklisted_total`, replaced by `smscgw_filtered_total{filter}` (`number`,
+  `sender`, `keyword`).

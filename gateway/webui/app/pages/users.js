@@ -1,9 +1,10 @@
 // Users of this admin UI and their roles: viewer sees, operator acts on sessions and queues,
-// admin changes configuration and users. Behind the IDNTEQ console, the console's users and roles
+// admin changes configuration and users; billing sees only the CDRs. Behind the IDNTEQ console, the console's users and roles
 // apply instead.
 import { k, h, seg, section, act } from "../lib.js";
 
-const ROLE_HELP = "viewer sees · operator kicks sessions and runs queues · admin changes configuration and users";
+const ROLES = [...k.ROLES, "billing"];
+const ROLE_HELP = "viewer sees · operator kicks sessions, runs queues and blocks numbers · admin changes configuration and users · billing sees the CDRs only";
 
 export default function users(ctx) {
   const slot = h("div");
@@ -17,7 +18,7 @@ export default function users(ctx) {
         title: "New user",
         fields: [
           { name: "username", label: "Name", required: true, autocomplete: "off" },
-          { name: "role", label: "Role", type: "select", options: k.ROLES, help: ROLE_HELP },
+          { name: "role", label: "Role", type: "select", options: ROLES, help: ROLE_HELP },
           { name: "password", label: "First password", type: "password", required: true, autocomplete: "new-password", help: "At least 10 characters; changed at the first sign-in" },
         ],
         values: { role: "viewer" },
@@ -46,7 +47,7 @@ export default function users(ctx) {
     actions: (u) => [
       k.button("Role", () => k.formDialog({
         title: `Role of ${u.username}`,
-        fields: [{ name: "role", label: "Role", type: "select", options: k.ROLES, help: ROLE_HELP, full: true }],
+        fields: [{ name: "role", label: "Role", type: "select", options: ROLES, help: ROLE_HELP, full: true }],
         values: { role: u.role },
         submit: "Save",
         onSubmit: async (v) => { await k.put(`api/users/${seg(u.username)}`, { role: v.role }); k.toast(`${u.username} is now ${v.role}`); reload(); },

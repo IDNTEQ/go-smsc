@@ -24,9 +24,37 @@ type SMSSubmitRequest struct {
 // SMSSubmitResponse is returned for each submitted message.
 type SMSSubmitResponse struct {
 	ID        string `json:"id"`
-	Status    string `json:"status"`
+	Status    string `json:"status"` // accepted, rejected (by a filter) or failed
 	To        string `json:"to"`
 	Reference string `json:"reference,omitempty"`
+	Reason    string `json:"reason,omitempty"` // why it was rejected
+}
+
+// restAccount is the account REST submits count as in the message log, the
+// filters and the CDRs.
+const restAccount = "rest-api"
+
+// restFiltered checks a REST message against the filters. A refused message
+// is logged as rejected; its id and the hit are returned.
+func (r *Router) restFiltered(m *SMSSubmitRequest) (string, *FilterHit) {
+	hit := r.filters.Check(restAccount, m.From, m.To, func() (string, bool) { return m.Body, true })
+	if hit == nil {
+		return "", nil
+	}
+	id := fmt.Sprintf("rejected-%d", r.msgSeq.Add(1))
+	r.metrics.FilteredTotal.WithLabelValues(hit.Filter).Inc()
+	r.metrics.Stage.count(stageRejected)
+	if r.store != nil {
+		_ = r.store.LogMessage(&MessageLogEntry{GwMsgID: id, ConnID: restAccount, SourceAddr: m.From, DestAddr: m.To, Status: "rejected", Reason: hit.Reason()})
+	}
+	return id, hit
+}
+
+// logRESTAccepted puts an accepted REST message in the message log.
+func (r *Router) logRESTAccepted(gwMsgID string, m *SMSSubmitRequest) {
+	if r.store != nil {
+		_ = r.store.LogMessage(&MessageLogEntry{GwMsgID: gwMsgID, ConnID: restAccount, SourceAddr: m.From, DestAddr: m.To, Status: "accepted"})
+	}
 }
 
 // SMSBatchRequest wraps multiple messages.
@@ -67,6 +95,10 @@ func (r *Router) HandleHTTPSubmit(w http.ResponseWriter, req *http.Request) {
 			return
 		}
 	}
+	if id, hit := r.restFiltered(&body); hit != nil {
+		writeJSON(w, http.StatusUnprocessableEntity, SMSSubmitResponse{ID: id, Status: "rejected", To: body.To, Reference: body.Reference, Reason: hit.Reason()})
+		return
+	}
 
 	// Generate gateway message ID
 	gwMsgID := r.nextMsgID()
@@ -103,6 +135,7 @@ func (r *Router) HandleHTTPSubmit(w http.ResponseWriter, req *http.Request) {
 			UpdatedAt: time.Now(),
 		})
 	}
+	r.logRESTAccepted(gwMsgID, &body)
 
 	// Store callback record if callback URL provided
 	callbackURL := body.CallbackURL
@@ -169,6 +202,10 @@ func (r *Router) HandleHTTPBatchSubmit(w http.ResponseWriter, req *http.Request)
 		if msg.Reference == "" && batch.ReferencePrefix != "" {
 			msg.Reference = fmt.Sprintf("%s-%d", batch.ReferencePrefix, i)
 		}
+		if id, hit := r.restFiltered(&msg); hit != nil {
+			results = append(results, SMSSubmitResponse{ID: id, Status: "rejected", To: msg.To, Reference: msg.Reference, Reason: hit.Reason()})
+			continue
+		}
 
 		gwMsgID := r.nextMsgID()
 		rawBody := msg.submitBody()
@@ -198,6 +235,7 @@ func (r *Router) HandleHTTPBatchSubmit(w http.ResponseWriter, req *http.Request)
 				UpdatedAt: time.Now(),
 			})
 		}
+		r.logRESTAccepted(gwMsgID, &msg)
 
 		if msg.CallbackURL != "" && r.store != nil {
 			_ = r.store.SetJSON("callback:"+gwMsgID, &CallbackRecord{
@@ -211,7 +249,13 @@ func (r *Router) HandleHTTPBatchSubmit(w http.ResponseWriter, req *http.Request)
 		results = append(results, SMSSubmitResponse{ID: gwMsgID, Status: "accepted", To: msg.To, Reference: msg.Reference})
 	}
 
-	r.metrics.SubmitTotal.WithLabelValues("rest_accepted").Add(float64(len(results)))
+	accepted := 0
+	for _, res := range results {
+		if res.Status == "accepted" {
+			accepted++
+		}
+	}
+	r.metrics.SubmitTotal.WithLabelValues("rest_accepted").Add(float64(accepted))
 	writeJSON(w, http.StatusAccepted, results)
 }
 

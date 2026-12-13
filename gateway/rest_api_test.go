@@ -66,9 +66,9 @@ func newTestMetrics() *Metrics {
 		ThrottledTotal: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "test_smscgw_throttled_total",
 		}),
-		BlacklistedTotal: prometheus.NewCounter(prometheus.CounterOpts{
-			Name: "test_smscgw_blacklisted_total",
-		}),
+		FilteredTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "test_smscgw_filtered_total",
+		}, []string{"filter"}),
 		SyntheticDLRTotal: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "test_smscgw_synthetic_dlr_total",
 		}),

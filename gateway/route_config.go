@@ -108,6 +108,20 @@ func (rc *RouteConfigStore) DeletePoolConfig(name string) error {
 	return rc.store.DeleteKey(key)
 }
 
+// storedPools returns the pool records as they are stored, passwords sealed.
+func (rc *RouteConfigStore) storedPools() ([]storedPool, error) {
+	var out []storedPool
+	err := rc.store.ScanPrefix("pool:", func(key string, data []byte) error {
+		var rec storedPool
+		if err := json.Unmarshal(data, &rec); err != nil {
+			return fmt.Errorf("%s: %w", key, err)
+		}
+		out = append(out, rec)
+		return nil
+	})
+	return out, err
+}
+
 // LoadAllPoolConfigs returns the persisted pool configurations. A record that
 // cannot be read is left out: a password that does not open with the secret
 // key (another key), or a password in plain text (stored before passwords

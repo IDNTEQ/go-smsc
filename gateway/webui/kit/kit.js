@@ -1,4 +1,4 @@
-/* IDNTEQ admin kit 1.0.1. Apache License 2.0 (LICENSE). Built from the kit of the IDNTEQ console. */
+/* IDNTEQ admin kit 1.1.0. Apache License 2.0 (LICENSE). Built from the kit of the IDNTEQ console. */
 import { _ as plural, a as ago, c as dur, f as hhmm, g as pct, i as registry, l as esc, v as rate } from "./base.js";
 // src/dom.ts
 function isProps(v) {
@@ -678,5 +678,5 @@ function time(iso) {
 	return datetime(iso).slice(11);
 }
 // src/kit.ts
-var KIT_VERSION = "1.0.1";
+var KIT_VERSION = "1.1.0";
 export { ApiError, KIT_VERSION, ROLES, STATUS, ago, alertBox, api, append, badge, basePath, button, can, chip, confirm, currentPath, datetime, del, dialog, dim, dur, embedded, empty, esc, form, formDialog, gate, get, h, hhmm, href, inputRow, kv, loading, mono, mount, navigate, num, onAuthError, pageHead, panel, pct, plural, post, put, rate, readForm, registry, signIn, startShell, stats, table, tabs, time, toast, toolbar, uid, url };

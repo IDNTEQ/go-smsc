@@ -124,10 +124,13 @@ func Manifest(instance string, identity bool) idnteq.Manifest {
 			{Function: "routes", Label: "Routes", Path: "/admin/routes"},
 			{Function: "queues", Label: "Queues", Path: "/admin/queues"},
 			{Function: "logs", Label: "Messages", Path: "/admin/messages"},
+			{Function: "billing", Label: "CDRs", Path: "/admin/cdrs", Roles: []string{RoleBilling}},
+			{Function: "filters", Label: "Filters", Path: "/admin/filters"},
 			{Function: "audit", Label: "Audit log", Path: "/admin/audit"},
 			{Function: "keys", Label: "API keys", Path: "/admin/keys", Role: RoleAdmin},
 			{Function: "devices", Label: "Devices", Path: "/admin/devices"},
 			{Function: "settings", Label: "Users", Path: "/admin/users", Role: RoleAdmin},
+			{Function: "config", Label: "Configuration", Path: "/admin/config", Role: RoleAdmin},
 		},
 		Widgets: []idnteq.Widget{
 			{Tag: "idnteq-smsc-orbit", Name: "Session orbit", Size: "wide", Attributes: attrs},

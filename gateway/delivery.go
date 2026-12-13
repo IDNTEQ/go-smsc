@@ -252,7 +252,7 @@ func (r *Router) delivered(p *PendingSubmit) {
 	if !ok {
 		corr = &correlation{GwMsgID: p.GwMsgID, NorthConnID: p.ConnID, MSISDN: p.MSISDN, SubmittedAt: time.Now()}
 	}
-	r.forwarded(corr, p.SmscMsgID, p.SourceAddr, p.RawBody)
+	r.forwarded(corr, p.SmscMsgID, p)
 }
 
 // giveUp ends a message with a receipt.
@@ -421,14 +421,17 @@ func (r *Router) endAttempt(msisdn string, start time.Time) bool {
 	return !h.alertAt.Before(start)
 }
 
-// resolveSouth finds the way south for a destination. If the pool that should
+// resolveSouth finds the way south for a destination and records it in p
+// (route and pool, for the message log and the CDRs). If the pool that should
 // take the message is down, sub is nil and pol the policy of that pool.
-func (r *Router) resolveSouth(dest string) (sub Submitter, pol *DeliveryPolicy) {
+func (r *Router) resolveSouth(p *PendingSubmit) (sub Submitter, pol *DeliveryPolicy) {
+	dest := p.MSISDN
 	if r.poolManager == nil || r.mtRoutes == nil {
 		return r.southbound, nil
 	}
-	if s, name, err := r.mtRoutes.Resolve(dest, r.poolManager); err == nil && s != nil {
-		return s, r.poolManager.Policy(name)
+	if s, via, err := r.mtRoutes.ResolveVia(dest, r.poolManager); err == nil && s != nil {
+		p.Route, p.Pool = via.Route, via.Pool
+		return s, r.poolManager.Policy(via.Pool)
 	}
 	if r.southbound != nil {
 		return r.southbound, nil
