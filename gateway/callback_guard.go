@@ -98,12 +98,17 @@ func validHostName(h string) bool {
 			return false
 		}
 		for _, r := range label {
-			if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-') {
+			if !hostRune(r) {
 				return false
 			}
 		}
 	}
 	return true
+}
+
+// hostRune: a letter, a digit or a hyphen.
+func hostRune(r rune) bool {
+	return r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-'
 }
 
 // allowedIP reports whether a callback may connect to ip.
