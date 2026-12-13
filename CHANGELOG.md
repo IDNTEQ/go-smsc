@@ -23,6 +23,14 @@
   issued before a password change stop working; sign-in attempts are limited per address.
 - Request bodies limited to 1 MiB. REST message reads are scoped to the API key that sent them.
 
+### Security
+
+- Pool passwords are sealed in the store with AES-256-GCM under a key from `GW_SECRET_KEY_FILE`
+  (or `secret.key` in the data directory, made at the first start). The admin API never returns
+  them. A stored pool with a plain text password (from an earlier version) or one that does not
+  open with the key is left out at start with an error in the log; create it again (the admin
+  API, the bootstrap file and `GW_SMSC_*` do so by name).
+
 ### IDNTEQ console
 
 - Manifest at `/.well-known/idnteq.json`, embedded mode, proxy prefix support and the console's

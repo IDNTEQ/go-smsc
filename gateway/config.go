@@ -97,6 +97,10 @@ type Config struct {
 	// the IDNTEQ console; with it the console's signed identity header is
 	// trusted. Empty: the header is ignored.
 	IdentitySecretFile string
+	// SecretKeyFile (GW_SECRET_KEY_FILE) holds the key that seals the
+	// passwords of next-hop pools in the store. Empty: secret.key in the data
+	// directory, made on the first start.
+	SecretKeyFile string
 	// AuditRetentionDays (GW_AUDIT_RETENTION_DAYS) is how long the audit log
 	// keeps an entry (default 400).
 	AuditRetentionDays int
@@ -224,6 +228,7 @@ func LoadConfig() Config {
 
 		JWTSecret:          getEnv("GW_JWT_SECRET", ""),
 		IdentitySecretFile: getEnv("GW_IDENTITY_SECRET_FILE", ""),
+		SecretKeyFile:      getEnv("GW_SECRET_KEY_FILE", ""),
 		AuditRetentionDays: getEnvInt("GW_AUDIT_RETENTION_DAYS", 400),
 		Mode:               getEnv("GW_MODE", "production"),
 

@@ -48,7 +48,7 @@ func setupTestStack(t *testing.T) *testStack {
 	poolManager := NewPoolManager(router.HandleDeliver, logger)
 	router.SetPoolManager(poolManager)
 
-	routeConfig := NewRouteConfigStore(store)
+	routeConfig := NewRouteConfigStore(store, testSecretBox)
 	router.SetRouteConfig(routeConfig)
 
 	keyStore := NewAPIKeyStore(store)

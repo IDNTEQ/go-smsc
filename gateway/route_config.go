@@ -2,17 +2,21 @@ package gateway
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 )
 
 // RouteConfigStore provides CRUD for MT routes, MO routes, and pool configs in Pebble.
 type RouteConfigStore struct {
 	store *MessageStore
+	box   *SecretBox
 }
 
-// NewRouteConfigStore creates a RouteConfigStore backed by the given MessageStore.
-func NewRouteConfigStore(store *MessageStore) *RouteConfigStore {
-	return &RouteConfigStore{store: store}
+// NewRouteConfigStore creates a RouteConfigStore backed by the given
+// MessageStore. box seals the passwords of pool configurations; without it a
+// pool with a password cannot be stored.
+func NewRouteConfigStore(store *MessageStore, box *SecretBox) *RouteConfigStore {
+	return &RouteConfigStore{store: store, box: box}
 }
 
 // --- MT Routes ---
@@ -73,10 +77,29 @@ func (rc *RouteConfigStore) LoadAllMORoutes() ([]*MORoute, error) {
 
 // --- Pool Configs ---
 
-// SavePoolConfig persists a southbound pool configuration.
+// storedPool is a pool configuration as it is stored: the password is never
+// kept in plain text, only sealed with the secret key and bound to the pool
+// name.
+type storedPool struct {
+	SouthboundPoolConfig
+	PasswordSealed string `json:"password_sealed,omitempty"`
+}
+
+// poolSecretContext binds a sealed pool password to its pool.
+func poolSecretContext(name string) string { return "pool:" + name }
+
+// SavePoolConfig persists a southbound pool configuration, its password
+// sealed.
 func (rc *RouteConfigStore) SavePoolConfig(cfg *SouthboundPoolConfig) error {
-	key := fmt.Sprintf("pool:%s", cfg.Name)
-	return rc.store.SetJSON(key, cfg)
+	rec := storedPool{SouthboundPoolConfig: *cfg}
+	rec.Password = ""
+	if cfg.Password != "" {
+		if rc.box == nil {
+			return errors.New("a pool password can only be stored with a secret key (GW_SECRET_KEY_FILE)")
+		}
+		rec.PasswordSealed = rc.box.Seal(cfg.Password, poolSecretContext(cfg.Name))
+	}
+	return rc.store.SetJSON(fmt.Sprintf("pool:%s", cfg.Name), &rec)
 }
 
 // DeletePoolConfig removes the pool configuration with the given name.
@@ -85,16 +108,44 @@ func (rc *RouteConfigStore) DeletePoolConfig(name string) error {
 	return rc.store.DeleteKey(key)
 }
 
-// LoadAllPoolConfigs returns all persisted pool configurations.
+// LoadAllPoolConfigs returns the persisted pool configurations. A record that
+// cannot be read is left out: a password that does not open with the secret
+// key (another key), or a password in plain text (stored before passwords
+// were sealed). The error names every record left out; the records returned
+// with it are fine. A pool left out comes back when it is created again under
+// the same name (admin API, bootstrap file or GW_SMSC_*), which overwrites the
+// record.
 func (rc *RouteConfigStore) LoadAllPoolConfigs() ([]*SouthboundPoolConfig, error) {
 	var configs []*SouthboundPoolConfig
+	var bad []error
 	err := rc.store.ScanPrefix("pool:", func(key string, data []byte) error {
-		var c SouthboundPoolConfig
-		if err := json.Unmarshal(data, &c); err != nil {
-			return err
+		var rec storedPool
+		if err := json.Unmarshal(data, &rec); err != nil {
+			bad = append(bad, fmt.Errorf("%s: %w", key, err))
+			return nil
 		}
-		configs = append(configs, &c)
+		cfg := rec.SouthboundPoolConfig
+		switch {
+		case cfg.Password != "":
+			bad = append(bad, fmt.Errorf("pool %s: its password is stored in plain text; create the pool again", cfg.Name))
+			return nil
+		case rec.PasswordSealed != "":
+			if rc.box == nil {
+				bad = append(bad, fmt.Errorf("pool %s: its password is sealed and there is no secret key", cfg.Name))
+				return nil
+			}
+			pw, err := rc.box.Open(rec.PasswordSealed, poolSecretContext(cfg.Name))
+			if err != nil {
+				bad = append(bad, fmt.Errorf("pool %s: its password %w; set the key it was stored with or create the pool again", cfg.Name, err))
+				return nil
+			}
+			cfg.Password = pw
+		}
+		configs = append(configs, &cfg)
 		return nil
 	})
-	return configs, err
+	if err != nil {
+		return configs, err
+	}
+	return configs, errors.Join(bad...)
 }

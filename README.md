@@ -258,6 +258,7 @@ All settings via environment variables:
 | `GW_INSTANCE` | | Instance id: stage metrics, the manifest, and the audience of console sign-ins |
 | `GW_MODE` | `production` | `lab` or `production`, shown as a badge in the admin UI |
 | `GW_IDENTITY_SECRET_FILE` | | Key shared with the IDNTEQ console; when set, the console's signed user header is accepted ([docs/admin.md](docs/admin.md)) |
+| `GW_SECRET_KEY_FILE` | `secret.key` in `GW_DATA_DIR` | Key (32 bytes or more) that seals the passwords of next-hop pools in the store (AES-256-GCM). Without it the gateway makes `secret.key` in the data directory at the first start (mode 0600); keep that directory private or point this at a key kept elsewhere, such as a systemd credential. A pool whose stored password does not open with the key is left out at start with an error in the log: create it again |
 | `GW_AUDIT_RETENTION_DAYS` | `400` | Days the audit log is kept |
 | `GW_FORWARD_WORKERS` | `64` | Southbound forwarding goroutines. Every pool adds connections x window |
 | `GW_RATE_LIMIT_TPS` | `0` | Max submits/sec per connection (0 = unlimited) |

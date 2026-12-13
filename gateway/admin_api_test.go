@@ -299,6 +299,9 @@ func TestAdminPools_Edit(t *testing.T) {
 	if rr.Code != 201 || strings.Contains(rr.Body.String(), "pool-secret") {
 		t.Fatalf("create: %d %s", rr.Code, rr.Body.String())
 	}
+	if raw := rawPoolRecord(t, ts.store, "p1"); strings.Contains(string(raw), "pool-secret") {
+		t.Errorf("password stored in plain text: %s", raw)
+	}
 
 	// Edit: a new window, the password kept.
 	body = fmt.Sprintf(`{"host":"127.0.0.1","port":%d,"system_id":"testclient","connections":1,"window_size":20}`, port)
@@ -400,7 +403,7 @@ func TestAdminSessions_Kick(t *testing.T) {
 	us := NewAdminUserStore(store, []byte("test-jwt-secret"))
 	_ = us.Create("otto", "a-long-password", RoleOperator)
 	tok, _ := us.generateJWT("otto", RoleOperator)
-	api := NewAdminAPI(router, NewPoolManager(router.HandleDeliver, logger), NewRouteConfigStore(store), NewAPIKeyStore(store), us, NewConnectionConfigStore(store), metrics, srv, logger)
+	api := NewAdminAPI(router, NewPoolManager(router.HandleDeliver, logger), NewRouteConfigStore(store, testSecretBox), NewAPIKeyStore(store), us, NewConnectionConfigStore(store), metrics, srv, logger)
 	mux := http.NewServeMux()
 	api.RegisterRoutes(mux)
 

@@ -26,7 +26,7 @@ func openTestStore(t *testing.T) *MessageStore {
 
 func TestRouteConfig_MTRoute_SaveAndLoad(t *testing.T) {
 	store := openTestStore(t)
-	rc := NewRouteConfigStore(store)
+	rc := NewRouteConfigStore(store, testSecretBox)
 
 	route1 := &MTRoute{
 		Prefix:   "+234",
@@ -85,7 +85,7 @@ func TestRouteConfig_MTRoute_SaveAndLoad(t *testing.T) {
 
 func TestRouteConfig_MTRoute_Overwrite(t *testing.T) {
 	store := openTestStore(t)
-	rc := NewRouteConfigStore(store)
+	rc := NewRouteConfigStore(store, testSecretBox)
 
 	original := &MTRoute{
 		Prefix:   "+234",
@@ -122,7 +122,7 @@ func TestRouteConfig_MTRoute_Overwrite(t *testing.T) {
 
 func TestRouteConfig_MTRoute_Delete(t *testing.T) {
 	store := openTestStore(t)
-	rc := NewRouteConfigStore(store)
+	rc := NewRouteConfigStore(store, testSecretBox)
 
 	if err := rc.SaveMTRoute(&MTRoute{
 		Prefix:   "+234",
@@ -158,7 +158,7 @@ func TestRouteConfig_MTRoute_Delete(t *testing.T) {
 
 func TestRouteConfig_MTRoute_DeleteNonExistent(t *testing.T) {
 	store := openTestStore(t)
-	rc := NewRouteConfigStore(store)
+	rc := NewRouteConfigStore(store, testSecretBox)
 
 	// Deleting a non-existent key should not error (Pebble Delete is idempotent).
 	if err := rc.DeleteMTRoute("+999"); err != nil {
@@ -168,7 +168,7 @@ func TestRouteConfig_MTRoute_DeleteNonExistent(t *testing.T) {
 
 func TestRouteConfig_MTRoute_LoadEmpty(t *testing.T) {
 	store := openTestStore(t)
-	rc := NewRouteConfigStore(store)
+	rc := NewRouteConfigStore(store, testSecretBox)
 
 	routes, err := rc.LoadAllMTRoutes()
 	if err != nil {
@@ -185,7 +185,7 @@ func TestRouteConfig_MTRoute_LoadEmpty(t *testing.T) {
 
 func TestRouteConfig_MORoute_SaveAndLoad(t *testing.T) {
 	store := openTestStore(t)
-	rc := NewRouteConfigStore(store)
+	rc := NewRouteConfigStore(store, testSecretBox)
 
 	route1 := &MORoute{
 		DestPattern:  "12345",
@@ -257,7 +257,7 @@ func TestRouteConfig_MORoute_SaveAndLoad(t *testing.T) {
 
 func TestRouteConfig_MORoute_Delete(t *testing.T) {
 	store := openTestStore(t)
-	rc := NewRouteConfigStore(store)
+	rc := NewRouteConfigStore(store, testSecretBox)
 
 	if err := rc.SaveMORoute(&MORoute{
 		DestPattern:  "12345",
@@ -294,7 +294,7 @@ func TestRouteConfig_MORoute_Delete(t *testing.T) {
 
 func TestRouteConfig_MORoute_LoadEmpty(t *testing.T) {
 	store := openTestStore(t)
-	rc := NewRouteConfigStore(store)
+	rc := NewRouteConfigStore(store, testSecretBox)
 
 	routes, err := rc.LoadAllMORoutes()
 	if err != nil {
@@ -311,7 +311,7 @@ func TestRouteConfig_MORoute_LoadEmpty(t *testing.T) {
 
 func TestRouteConfig_PoolConfig_SaveAndLoad(t *testing.T) {
 	store := openTestStore(t)
-	rc := NewRouteConfigStore(store)
+	rc := NewRouteConfigStore(store, testSecretBox)
 
 	cfg1 := &SouthboundPoolConfig{
 		Name:        "ng-smsc",
@@ -381,7 +381,7 @@ func TestRouteConfig_PoolConfig_SaveAndLoad(t *testing.T) {
 
 func TestRouteConfig_PoolConfig_Delete(t *testing.T) {
 	store := openTestStore(t)
-	rc := NewRouteConfigStore(store)
+	rc := NewRouteConfigStore(store, testSecretBox)
 
 	if err := rc.SavePoolConfig(&SouthboundPoolConfig{
 		Name: "pool-a", Host: "a.example.com", Port: 2775,
@@ -413,7 +413,7 @@ func TestRouteConfig_PoolConfig_Delete(t *testing.T) {
 
 func TestRouteConfig_PoolConfig_LoadEmpty(t *testing.T) {
 	store := openTestStore(t)
-	rc := NewRouteConfigStore(store)
+	rc := NewRouteConfigStore(store, testSecretBox)
 
 	configs, err := rc.LoadAllPoolConfigs()
 	if err != nil {
@@ -499,7 +499,7 @@ func TestMessageStore_ScanPrefix(t *testing.T) {
 
 func TestRouteConfig_NamespaceIsolation(t *testing.T) {
 	store := openTestStore(t)
-	rc := NewRouteConfigStore(store)
+	rc := NewRouteConfigStore(store, testSecretBox)
 
 	// Save one of each type.
 	_ = rc.SaveMTRoute(&MTRoute{Prefix: "+234", Strategy: "failover", Pools: []RoutePool{{Name: "p1"}}})

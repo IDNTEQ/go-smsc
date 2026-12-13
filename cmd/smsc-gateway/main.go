@@ -61,8 +61,21 @@ func run(ctx context.Context, cfg gateway.Config, logger *zap.Logger) error {
 	// 3. Router (server and pool set after creation)
 	router := gateway.NewRouter(store, metrics, cfg, logger.Named("router"))
 
-	// 4. Route config store (persists routes and pool configs in Pebble)
-	routeConfig := gateway.NewRouteConfigStore(store)
+	// 4. Route config store (persists routes and pool configs in Pebble; pool
+	// passwords sealed with the secret key)
+	secretKey, err := cfg.SecretKey()
+	if err != nil {
+		return err
+	}
+	if cfg.SecretKeyFile == "" {
+		logger.Warn("GW_SECRET_KEY_FILE is not set: pool passwords are sealed with a key in the data directory; keep the data directory private or set GW_SECRET_KEY_FILE",
+			zap.String("key_file", cfg.SecretKeyPath()))
+	}
+	secretBox, err := gateway.NewSecretBox(secretKey)
+	if err != nil {
+		return err
+	}
+	routeConfig := gateway.NewRouteConfigStore(store, secretBox)
 	router.SetRouteConfig(routeConfig)
 
 	// 5. Pool Manager (manages multiple named southbound pools)
@@ -88,7 +101,10 @@ func run(ctx context.Context, cfg gateway.Config, logger *zap.Logger) error {
 	router.SetMORoutes(moRoutes)
 
 	// Load persisted pool configs from Pebble and connect each.
-	poolConfigs, _ := routeConfig.LoadAllPoolConfigs()
+	poolConfigs, err := routeConfig.LoadAllPoolConfigs()
+	if err != nil {
+		logger.Error("stored pools left out", zap.Error(err))
+	}
 	for _, pc := range poolConfigs {
 		if err := poolManager.Add(ctx, pc); err != nil {
 			logger.Warn("failed to load pool from config",
