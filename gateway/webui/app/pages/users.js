@@ -62,15 +62,4 @@ export default function users(ctx) {
       }, { small: true, tone: "danger" }),
     ],
   }));
-  if (ctx.user && ctx.user.name) {
-    ctx.main.append(k.panel({ title: "Your password" }, k.button("Change my password", () => k.formDialog({
-      title: "Change my password",
-      fields: [
-        { name: "old_password", label: "Current password", type: "password", required: true, autocomplete: "current-password", full: true },
-        { name: "new_password", label: "New password", type: "password", required: true, autocomplete: "new-password", full: true, help: "At least 10 characters" },
-      ],
-      submit: "Change password",
-      onSubmit: async (v) => { await k.put(`api/users/${seg(ctx.user.name)}/password`, v); k.toast("Password changed"); },
-    }))));
-  }
 }

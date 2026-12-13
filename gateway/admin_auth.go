@@ -235,13 +235,16 @@ func (us *AdminUserStore) validate(token string) (*AdminUser, *jwtClaims, error)
 
 // ChangePassword sets a new password after checking the old one, clears
 // MustChange and returns a full token.
+// ErrWrongPassword: the current password given to ChangePassword is wrong.
+var ErrWrongPassword = errors.New("the current password is wrong")
+
 func (us *AdminUserStore) ChangePassword(username, oldPass, newPass string) error {
 	user, err := us.Get(username)
 	if err != nil {
 		return fmt.Errorf("user not found")
 	}
 	if err := bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(oldPass)); err != nil {
-		return fmt.Errorf("invalid old password")
+		return ErrWrongPassword
 	}
 	return us.setPassword(user, newPass, false)
 }

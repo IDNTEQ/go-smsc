@@ -12,6 +12,7 @@ import audit from "./pages/audit.js";
 import keys from "./pages/keys.js";
 import devices from "./pages/devices.js";
 import users from "./pages/users.js";
+import password from "./pages/password.js";
 
 const nav = [
   { path: "", label: "Dashboard" },
@@ -26,7 +27,9 @@ const nav = [
   { path: "devices", label: "Devices" },
   { path: "users", label: "Users", role: "admin" },
 ];
-const pages = { "": dashboard, accounts, sessions, pools, routes, queues, messages, audit, keys, devices, users };
+const pages = { "": dashboard, accounts, sessions, pools, routes, queues, messages, audit, keys, devices, users, password };
+// Users signed in here have a password of their own; those the console signs in do not.
+const ownPassword = { path: "password", label: "Your password" };
 
 const modeOf = (me) => (me.mode ? me.mode.toUpperCase() : undefined);
 
@@ -77,7 +80,7 @@ async function boot() {
     mode: modeOf(me),
     user: { name: me.user, role: me.role },
     onSignOut: me.via === "local" ? async () => { await k.post("api/logout").catch(() => undefined); location.reload(); } : undefined,
-    nav,
+    nav: me.via === "local" ? [...nav, ownPassword] : nav,
     pages,
   });
 }

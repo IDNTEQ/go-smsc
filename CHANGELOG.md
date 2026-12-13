@@ -38,6 +38,8 @@
 - Failed SMPP binds are limited per source address: after `GW_BIND_FAIL_LIMIT` (10) within
   `GW_BIND_FAIL_WINDOW` (1 minute), binds from that address get `ESME_RBINDFAIL` and are closed
   until the window ends. Metric `smscgw_bind_refused_total` (`reason` auth or limited).
+- Every user signed in here can change their own password on the new page Your password (not
+  shown to users the console signs in). A wrong current password counts like a failed sign-in.
 
 ### IDNTEQ console
 

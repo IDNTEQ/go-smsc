@@ -30,6 +30,7 @@ Every object has its own address, so a link can point at one account or one pool
 | API keys | `/admin/keys` | REST API keys: create (shown once), revoke | admin |
 | Devices | `/admin/devices` | device route tokens: create (shown once), revoke; live connection | viewer (changes: admin) |
 | Users | `/admin/users` | users and roles, reset a password | admin |
+| Your password | `/admin/password` | change your own password (with the current one); not shown to users the console signs in | viewer |
 
 ## Roles
 
@@ -44,8 +45,9 @@ cannot do):
 
 - **Own users.** On the first start with an empty store go-smsc creates the user `admin` with a
   random password, printed once in the log. It must be changed at the first sign-in, as must the
-  first password of every user an admin creates. Five wrong passwords from one address pause
-  sign-in for that address for a while.
+  first password of every user an admin creates. Ten wrong passwords from one address within a
+  minute pause sign-in for that address until the minute ends; a wrong current password on the
+  password page counts the same.
 - **Session.** Signing in sets an HttpOnly, SameSite=Strict cookie (Secure over HTTPS) holding a
   token signed with `GW_JWT_SECRET`, valid 24 hours. Changing a password ends the sessions
   opened before it. Set `GW_JWT_SECRET` in production; without it every restart signs everyone
@@ -127,4 +129,4 @@ Request bodies are limited to 1 MiB.
 | `GET/POST apikeys`, `DELETE apikeys/{id}` | admin | REST API keys |
 | `GET/POST devices`, `DELETE devices/{id}` | viewer / admin | device tokens |
 | `GET/POST users`, `PUT/DELETE users/{name}` | admin | users and roles |
-| `PUT users/{name}/password` | self or admin | change or reset a password |
+| `PUT users/{name}/password` | self or admin | change your own password (`old_password` required) or, as an admin, reset another user's |

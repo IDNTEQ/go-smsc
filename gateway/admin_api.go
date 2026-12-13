@@ -864,7 +864,18 @@ func (a *AdminAPI) handleChangePassword(w http.ResponseWriter, r *http.Request) 
 	self := p.Via != ViaConsole && p.User == name
 	switch {
 	case self:
+		// Wrong current passwords count like failed sign-ins, so a session
+		// cannot be used to guess the password.
+		ip := remoteIP(r)
+		if a.limiter.blocked(ip, time.Now()) {
+			writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "too many wrong passwords; try again in a minute"})
+			return
+		}
 		if err := a.userStore.ChangePassword(name, req.OldPassword, req.NewPassword); err != nil {
+			if errors.Is(err, ErrWrongPassword) {
+				a.limiter.failed(ip, time.Now())
+				a.record(r, "user.password.failed", name, []string{"wrong current password"})
+			}
 			writeErr(w, http.StatusBadRequest, err)
 			return
 		}

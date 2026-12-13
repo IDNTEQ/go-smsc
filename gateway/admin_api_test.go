@@ -648,3 +648,45 @@ func TestAPIKey_RateLimit(t *testing.T) {
 		t.Errorf("codes %v", codes)
 	}
 }
+
+// TestAdminPassword_OwnOnly: a viewer changes their own password with the
+// current one, never another user's, and wrong current passwords are limited
+// like sign-ins.
+func TestAdminPassword_OwnOnly(t *testing.T) {
+	ts := setupTestStack(t)
+	vera := bearer(tokenFor(t, ts, "vera", RoleViewer))
+	_ = tokenFor(t, ts, "ada", RoleAdmin)
+
+	if rr := do(ts.mux, "PUT", "/admin/api/users/ada/password", `{"old_password":"a-long-password","new_password":"taken-over-123"}`, vera); rr.Code != http.StatusForbidden {
+		t.Errorf("viewer sets another user's password: %d %s", rr.Code, rr.Body.String())
+	}
+	if rr := do(ts.mux, "PUT", "/admin/api/users/vera/password", `{"new_password":"without-the-old-one"}`, vera); rr.Code != http.StatusBadRequest {
+		t.Errorf("no current password: %d %s", rr.Code, rr.Body.String())
+	}
+	rr := do(ts.mux, "PUT", "/admin/api/users/vera/password", `{"old_password":"wrong-password","new_password":"vera-new-password"}`, vera)
+	if rr.Code != http.StatusBadRequest || !strings.Contains(rr.Body.String(), "current password is wrong") {
+		t.Errorf("wrong current password: %d %s", rr.Code, rr.Body.String())
+	}
+	rr = do(ts.mux, "PUT", "/admin/api/users/vera/password", `{"old_password":"a-long-password","new_password":"vera-new-password"}`, vera)
+	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"token"`) {
+		t.Fatalf("own password: %d %s", rr.Code, rr.Body.String())
+	}
+	if _, err := ts.userStore.Authenticate("vera", "vera-new-password"); err != nil {
+		t.Errorf("new password does not sign in: %v", err)
+	}
+	if _, err := ts.userStore.Authenticate("ada", "a-long-password"); err != nil {
+		t.Errorf("ada's password changed: %v", err)
+	}
+
+	// Wrong current passwords are limited per address, like sign-ins.
+	var newTok struct{ Token string }
+	_ = json.Unmarshal(rr.Body.Bytes(), &newTok)
+	vera = bearer(newTok.Token)
+	last := 0
+	for range 12 {
+		last = do(ts.mux, "PUT", "/admin/api/users/vera/password", `{"old_password":"guess-guess-guess","new_password":"vera-other-password"}`, vera).Code
+	}
+	if last != http.StatusTooManyRequests {
+		t.Errorf("after many wrong passwords: %d", last)
+	}
+}
