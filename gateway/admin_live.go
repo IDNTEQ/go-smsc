@@ -1,0 +1,346 @@
+package gateway
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net"
+	"net/http"
+	"sort"
+	"strconv"
+	"sync"
+	"time"
+)
+
+// liveInterval is how often the live snapshot is rebuilt and sent.
+const liveInterval = 2 * time.Second
+
+// LiveSnapshot is what the dashboard and its widgets show: client sessions
+// (ESMEs), next-hop pools, the queue, throttling and the session events.
+// Handsets never appear, only counts.
+type LiveSnapshot struct {
+	TS       time.Time      `json:"ts"`
+	Instance string         `json:"instance"`
+	Version  string         `json:"version"`
+	Mode     string         `json:"mode"`
+	ESMEs    []LiveESME     `json:"esmes"`
+	Elements []LiveElement  `json:"elements"`
+	Queue    LiveQueue      `json:"queue"`
+	Throttle LiveThrottle   `json:"throttle"`
+	Events   []SessionEvent `json:"events"`
+}
+
+// LiveESME is a client account with its session.
+type LiveESME struct {
+	ID           string    `json:"id"`
+	Description  string    `json:"description"`
+	Enabled      bool      `json:"enabled"`
+	Sessions     int       `json:"sessions"` // 0: not bound
+	BindModes    []string  `json:"bind_modes"`
+	Remote       string    `json:"remote,omitempty"`
+	Since        time.Time `json:"since,omitzero"`
+	InFlight     int       `json:"in_flight"`
+	TPS          float64   `json:"tps"`
+	MaxTPS       int       `json:"max_tps"` // 0: no limit
+	SubmitsTotal uint64    `json:"submits_total"`
+	Paused       bool      `json:"paused"`
+}
+
+// LiveElement is a next-hop pool (an SMSC or the SS7 gateway behind it).
+type LiveElement struct {
+	Name        string  `json:"name"`
+	Kind        string  `json:"kind"` // smpp | device
+	Host        string  `json:"host,omitempty"`
+	Connections int     `json:"connections"`
+	Active      int     `json:"active"`
+	WindowUsed  int     `json:"window_used"`
+	WindowSize  int     `json:"window_size"`
+	TPS         float64 `json:"tps"`
+	Healthy     bool    `json:"healthy"`
+}
+
+// LiveQueue is the stored queue in total.
+type LiveQueue struct {
+	Ready    int     `json:"ready"`
+	Retry    int     `json:"retry"`
+	Coverage int     `json:"coverage"`
+	Receipts int     `json:"receipts"` // receipts and MO waiting for their client
+	InRate   float64 `json:"in_rate"`  // accepted per second
+	OutRate  float64 `json:"out_rate"` // forwarded per second
+	Limit    int     `json:"limit"`    // 0: none
+}
+
+// LiveThrottle is the rate limiting.
+type LiveThrottle struct {
+	GlobalTPS      int                  `json:"global_tps"` // GW_RATE_LIMIT_TPS, 0: none
+	Ceiling        int                  `json:"ceiling"`    // sum of the bound clients' limits, 0: one has none
+	ThrottledTotal int64                `json:"throttled_total"`
+	ThrottledRate  float64              `json:"throttled_rate"`
+	Accounts       []LiveThrottleRecord `json:"accounts"`
+}
+
+// LiveThrottleRecord is one client's rate against its limit.
+type LiveThrottleRecord struct {
+	ID     string  `json:"id"`
+	MaxTPS int     `json:"max_tps"`
+	TPS    float64 `json:"tps"`
+}
+
+// liveFeed builds one snapshot for every client of the stream.
+type liveFeed struct {
+	a *AdminAPI
+
+	mu   sync.Mutex
+	last []byte
+	subs map[chan []byte]struct{}
+
+	// counters at the last build, for the rates
+	at        time.Time
+	submits   map[string]uint64
+	sent      map[string]uint64
+	in, out   int64
+	throttled int64
+	pools     map[string]poolState
+}
+
+type poolState struct{ active, connections int }
+
+func newLiveFeed(a *AdminAPI) *liveFeed {
+	return &liveFeed{a: a, subs: map[chan []byte]struct{}{}}
+}
+
+// Start runs the snapshot builder and the audit retention until ctx ends.
+func (a *AdminAPI) Start(ctx context.Context, auditRetention time.Duration) {
+	go func() {
+		t := time.NewTicker(liveInterval)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				a.live.publish()
+			}
+		}
+	}()
+	go func() {
+		t := time.NewTicker(time.Hour)
+		defer t.Stop()
+		for {
+			_ = a.audit.Prune(auditRetention)
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+			}
+		}
+	}()
+}
+
+func (f *liveFeed) publish() {
+	b, err := json.Marshal(f.build())
+	if err != nil {
+		return
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.last = b
+	for ch := range f.subs {
+		select {
+		case <-ch: // drop the one not yet sent
+		default:
+		}
+		ch <- b
+	}
+}
+
+// serve is GET /admin/api/live: server-sent events, a snapshot at once and
+// every liveInterval.
+func (f *liveFeed) serve(w http.ResponseWriter, r *http.Request) {
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Time{}) // the server's WriteTimeout would end the stream
+	h := w.Header()
+	h.Set("Content-Type", "text/event-stream")
+	h.Set("Cache-Control", "no-cache")
+	h.Set("X-Accel-Buffering", "no")
+
+	ch := make(chan []byte, 1)
+	f.mu.Lock()
+	first := f.last
+	f.subs[ch] = struct{}{}
+	f.mu.Unlock()
+	defer func() {
+		f.mu.Lock()
+		delete(f.subs, ch)
+		f.mu.Unlock()
+	}()
+	if first == nil {
+		first, _ = json.Marshal(f.build())
+	}
+	w.WriteHeader(http.StatusOK)
+	send := func(b []byte) bool {
+		if _, err := fmt.Fprintf(w, "event: snapshot\ndata: %s\n\n", b); err != nil {
+			return false
+		}
+		return rc.Flush() == nil
+	}
+	if !send(first) {
+		return
+	}
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case b := <-ch:
+			if !send(b) {
+				return
+			}
+		}
+	}
+}
+
+// build reads the gateway's state now.
+func (f *liveFeed) build() LiveSnapshot {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	a := f.a
+	now := time.Now()
+	dt := now.Sub(f.at).Seconds()
+	if f.at.IsZero() || dt <= 0 {
+		dt = 0
+	}
+	rate := func(cur, prev uint64) float64 {
+		if dt == 0 || cur < prev {
+			return 0
+		}
+		return round1(float64(cur-prev) / dt)
+	}
+
+	s := LiveSnapshot{TS: now.UTC(), Instance: a.auth.Instance, Version: Version, Mode: a.mode(),
+		ESMEs: []LiveESME{}, Elements: []LiveElement{}, Events: a.events.List()}
+	store := a.router.store
+
+	// Client accounts and their sessions.
+	globalTPS := a.router.rateLimitTPS
+	byID := map[string]*LiveESME{}
+	var order []string
+	if a.connConfigStore != nil {
+		configs, _ := a.connConfigStore.List()
+		for _, c := range configs {
+			byID[c.SystemID] = &LiveESME{ID: c.SystemID, Description: c.Description, Enabled: c.Enabled,
+				BindModes: []string{}, MaxTPS: c.MaxTPS}
+			order = append(order, c.SystemID)
+		}
+	}
+	submits := map[string]uint64{}
+	if a.server != nil {
+		for _, c := range a.server.boundConnections() {
+			e := byID[c.ID]
+			if e == nil {
+				e = &LiveESME{ID: c.ID, Enabled: true, BindModes: []string{}}
+				byID[c.ID] = e
+				order = append(order, c.ID)
+			}
+			e.Sessions++
+			e.BindModes = append(e.BindModes, bindModeName(c.BindMode))
+			e.Remote = c.conn.RemoteAddr().String()
+			if e.Since.IsZero() || c.createdAt.Before(e.Since) {
+				e.Since = c.createdAt.UTC()
+			}
+			e.InFlight += int(c.InFlightCount())
+			total := c.TotalSubmits()
+			e.SubmitsTotal += total
+			submits[c.ID] += total
+		}
+	}
+	sort.Strings(order)
+	for _, id := range order {
+		e := byID[id]
+		e.TPS = rate(submits[id], f.submits[id])
+		if e.MaxTPS == 0 {
+			e.MaxTPS = globalTPS
+		}
+		if store != nil {
+			e.Paused = store.Paused(id)
+		}
+		s.ESMEs = append(s.ESMEs, *e)
+		if e.Sessions > 0 || e.MaxTPS > 0 {
+			s.Throttle.Accounts = append(s.Throttle.Accounts, LiveThrottleRecord{ID: id, MaxTPS: e.MaxTPS, TPS: e.TPS})
+		}
+	}
+	f.submits = submits
+
+	// Next-hop pools.
+	sent := map[string]uint64{}
+	pools := map[string]poolState{}
+	if pm := a.poolManager; pm != nil {
+		for _, p := range pm.ListWithHealth() {
+			el := LiveElement{Name: p.Name, Kind: "smpp", Connections: p.Connections, Active: p.ActiveConnections, Healthy: p.Healthy}
+			if p.Name == DevicePoolName {
+				el.Kind = "device"
+			}
+			if p.Host != "" {
+				el.Host = net.JoinHostPort(p.Host, strconv.Itoa(p.Port))
+			}
+			if sub, ok := pm.GetSubmitter(p.Name); ok {
+				if w, ok := sub.(windowed); ok {
+					el.WindowUsed, el.WindowSize = w.Window()
+				}
+				if c, ok := sub.(interface{ Sent() uint64 }); ok {
+					sent[p.Name] = c.Sent()
+					el.TPS = rate(sent[p.Name], f.sent[p.Name])
+				}
+			}
+			s.Elements = append(s.Elements, el)
+			pools[p.Name] = poolState{active: el.Active, connections: el.Connections}
+		}
+	}
+	f.sent = sent
+	if f.pools != nil {
+		for name, st := range pools {
+			prev, seen := f.pools[name]
+			if seen && prev == st {
+				continue
+			}
+			switch {
+			case st.active == 0:
+				a.events.Add(EventCrit, fmt.Sprintf("%s down · 0 of %d connections", name, st.connections))
+			case st.connections > 0 && st.active < st.connections:
+				a.events.Add(EventWarn, fmt.Sprintf("%s partly up · %d of %d connections", name, st.active, st.connections))
+			case seen || st.active > 0:
+				a.events.Add(EventOK, fmt.Sprintf("%s up · %d connections", name, st.active))
+			}
+		}
+		for name := range f.pools {
+			if _, ok := pools[name]; !ok {
+				a.events.Add(EventInfo, name+" removed")
+			}
+		}
+		s.Events = a.events.List()
+	}
+	f.pools = pools
+
+	// The queue.
+	if store != nil {
+		q := store.SubmitQueues()
+		s.Queue.Ready, s.Queue.Retry, s.Queue.Coverage = q[queueReady], q[queueRetry], q[queueCoverage]
+		s.Queue.Receipts = store.PendingRetryCount()
+	}
+	s.Queue.Ready += len(a.router.forwardCh)
+	in, out, thr := a.router.TotalSubmits(), a.router.TotalForwarded(), a.router.TotalThrottled()
+	s.Queue.InRate = rate(uint64(in), uint64(f.in))
+	s.Queue.OutRate = rate(uint64(out), uint64(f.out))
+
+	// Throttling.
+	s.Throttle.GlobalTPS = globalTPS
+	s.Throttle.Ceiling = a.router.rateCeiling()
+	s.Throttle.ThrottledTotal = thr
+	s.Throttle.ThrottledRate = rate(uint64(thr), uint64(f.throttled))
+	if s.Throttle.Accounts == nil {
+		s.Throttle.Accounts = []LiveThrottleRecord{}
+	}
+	f.in, f.out, f.throttled, f.at = in, out, thr, now
+	return s
+}
+
+func round1(v float64) float64 { return float64(int64(v*10+0.5)) / 10 }

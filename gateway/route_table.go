@@ -16,6 +16,12 @@ type MTRoute struct {
 	rrIndex  atomic.Uint64 // for round-robin
 }
 
+// matches reports whether the route takes msisdn (given without a leading
+// "+"); a "+" in the route's prefix is ignored too.
+func (r *MTRoute) matches(msisdn string) bool {
+	return r.Prefix == "*" || strings.HasPrefix(msisdn, strings.TrimPrefix(r.Prefix, "+"))
+}
+
 // RoutePool references a named pool in the PoolManager.
 type RoutePool struct {
 	Name string  `json:"name"`
@@ -39,9 +45,10 @@ func NewMTRouteTable() *MTRouteTable {
 func (t *MTRouteTable) Resolve(msisdn string, pm *PoolManager) (Submitter, string, error) {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
+	msisdn = strings.TrimPrefix(msisdn, "+")
 
 	for _, route := range t.routes {
-		if route.Prefix != "*" && !strings.HasPrefix(msisdn, route.Prefix) {
+		if !route.matches(msisdn) {
 			continue
 		}
 		// This route matches.
@@ -58,8 +65,9 @@ func (t *MTRouteTable) Resolve(msisdn string, pm *PoolManager) (Submitter, strin
 func (t *MTRouteTable) PoolsFor(msisdn string) []string {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
+	msisdn = strings.TrimPrefix(msisdn, "+")
 	for _, route := range t.routes {
-		if route.Prefix != "*" && !strings.HasPrefix(msisdn, route.Prefix) {
+		if !route.matches(msisdn) {
 			continue
 		}
 		var names []string
@@ -67,6 +75,20 @@ func (t *MTRouteTable) PoolsFor(msisdn string) []string {
 			names = append(names, p.Name)
 		}
 		return names
+	}
+	return nil
+}
+
+// Match returns the route a destination takes (longest prefix, then "*"), nil
+// for none. A leading "+" is ignored.
+func (t *MTRouteTable) Match(msisdn string) *MTRoute {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	msisdn = strings.TrimPrefix(msisdn, "+")
+	for _, route := range t.routes {
+		if route.matches(msisdn) {
+			return route
+		}
 	}
 	return nil
 }
@@ -257,6 +279,12 @@ func (t *MORouteTable) Resolve(sourceAddr, destAddr string) (*MOTarget, error) {
 func (t *MORouteTable) AddRoute(route *MORoute) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	for i, r := range t.routes {
+		if r.DestPattern == route.DestPattern && r.SourcePrefix == route.SourcePrefix {
+			t.routes = append(t.routes[:i], t.routes[i+1:]...)
+			break
+		}
+	}
 	t.routes = append(t.routes, route)
 	sort.Slice(t.routes, func(i, j int) bool {
 		return t.routes[i].Priority > t.routes[j].Priority

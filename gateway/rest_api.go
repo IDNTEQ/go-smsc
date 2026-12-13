@@ -52,8 +52,7 @@ func (m *SMSSubmitRequest) submitBody() []byte {
 // HandleHTTPSubmit handles POST /api/v1/sms
 func (r *Router) HandleHTTPSubmit(w http.ResponseWriter, req *http.Request) {
 	var body SMSSubmitRequest
-	if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+	if !decodeJSON(w, req, &body) {
 		return
 	}
 	if body.To == "" || body.Body == "" {
@@ -93,6 +92,7 @@ func (r *Router) HandleHTTPSubmit(w http.ResponseWriter, req *http.Request) {
 			From:      body.From,
 			Reference: body.Reference,
 			Status:    "accepted",
+			KeyID:     keyID(req),
 			UpdatedAt: time.Now(),
 		})
 	}
@@ -124,8 +124,7 @@ func (r *Router) HandleHTTPSubmit(w http.ResponseWriter, req *http.Request) {
 // HandleHTTPBatchSubmit handles POST /api/v1/sms/batch
 func (r *Router) HandleHTTPBatchSubmit(w http.ResponseWriter, req *http.Request) {
 	var batch SMSBatchRequest
-	if err := json.NewDecoder(req.Body).Decode(&batch); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+	if !decodeJSON(w, req, &batch) {
 		return
 	}
 	if len(batch.Messages) == 0 {
@@ -170,6 +169,7 @@ func (r *Router) HandleHTTPBatchSubmit(w http.ResponseWriter, req *http.Request)
 				From:      msg.From,
 				Reference: msg.Reference,
 				Status:    "accepted",
+				KeyID:     keyID(req),
 				UpdatedAt: time.Now(),
 			})
 		}
@@ -198,10 +198,10 @@ func (r *Router) HandleHTTPQuery(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	// Check durable status record first — tracks full lifecycle.
+	// Only the key that sent a message can read it.
 	if r.store != nil {
 		st, err := r.store.GetMessageStatus(id)
-		if err == nil && st != nil {
+		if err == nil && st != nil && st.KeyID != "" && st.KeyID == keyID(req) {
 			resp := map[string]any{
 				"id":     id,
 				"status": st.Status,
@@ -227,15 +227,15 @@ func (r *Router) HandleHTTPQuery(w http.ResponseWriter, req *http.Request) {
 		}
 	}
 
-	// Fallback: check in-memory correlation.
-	if corr, ok := r.gwCorrelation.Get(id); ok {
-		writeJSON(w, http.StatusOK, map[string]any{
-			"id": id, "status": "submitted", "to": corr.MSISDN,
-		})
-		return
-	}
-
 	writeJSON(w, http.StatusNotFound, map[string]string{"error": "message not found"})
+}
+
+// keyID is the ID of the API key of a REST request.
+func keyID(req *http.Request) string {
+	if k := GetAPIKey(req); k != nil {
+		return k.ID
+	}
+	return ""
 }
 
 // RegisterRESTRoutes mounts the REST API endpoints.

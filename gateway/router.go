@@ -433,6 +433,8 @@ func (r *Router) HandleSubmit(connID string, seqNum uint32, body []byte) {
 			_ = c.SendSubmitSMResp(seqNum, smpp.StatusThrottled, "")
 			return
 		}
+	}
+	if c != nil {
 		c.RecordSubmit()
 	}
 
@@ -497,10 +499,13 @@ func (r *Router) HandleSubmit(connID string, seqNum uint32, body []byte) {
 // queue is full, the message waits in the store and RunSubmitRetryLoop brings
 // it back as soon as there is room.
 func (r *Router) enqueueForward(t forwardTask) {
-	select {
-	case r.forwardCh <- t:
-		return
-	default:
+	// A paused account's messages wait in the store until it is resumed.
+	if r.store == nil || !r.store.Paused(t.msg.ConnID) {
+		select {
+		case r.forwardCh <- t:
+			return
+		default:
+		}
 	}
 	if t.conn != nil {
 		t.conn.InFlightAdd(-1)

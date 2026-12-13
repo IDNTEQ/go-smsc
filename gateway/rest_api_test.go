@@ -1,13 +1,13 @@
 package gateway
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"go.uber.org/zap/zaptest"
@@ -309,36 +309,36 @@ func TestRESTBatchSubmit_InvalidJSON(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestRESTQuery_Found(t *testing.T) {
-	r, _ := newTestRouter(t)
+	r, store := newTestRouter(t)
 
-	// Submit a message first to create correlation
 	gwMsgID := r.nextMsgID()
-	r.gwCorrelation.Set(gwMsgID, &correlation{
-		GwMsgID:     gwMsgID,
-		NorthConnID: "rest-api",
-		MSISDN:      "+254700000001",
-		SubmittedAt: time.Now(),
-	})
+	if err := store.SetMessageStatus(&MessageStatus{GwMsgID: gwMsgID, To: "+254700000001", Status: "forwarded", KeyID: "key_a"}); err != nil {
+		t.Fatal(err)
+	}
+	query := func(key string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/sms/"+gwMsgID, nil)
+		req.SetPathValue("id", gwMsgID)
+		req = req.WithContext(context.WithValue(req.Context(), apiKeyContextKey, &APIKey{ID: key}))
+		rr := httptest.NewRecorder()
+		r.HandleHTTPQuery(rr, req)
+		return rr
+	}
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/sms/"+gwMsgID, nil)
-	req.SetPathValue("id", gwMsgID)
-	rr := httptest.NewRecorder()
-
-	r.HandleHTTPQuery(rr, req)
-
+	rr := query("key_a")
 	if rr.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d: %s", rr.Code, rr.Body.String())
 	}
-
 	var result map[string]any
 	if err := json.Unmarshal(rr.Body.Bytes(), &result); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
-	if result["id"] != gwMsgID {
-		t.Errorf("expected id %q, got %v", gwMsgID, result["id"])
+	if result["id"] != gwMsgID || result["status"] != "forwarded" {
+		t.Errorf("got %v", result)
 	}
-	if result["status"] != "submitted" {
-		t.Errorf("expected status 'submitted', got %v", result["status"])
+
+	// Another key cannot read it.
+	if rr := query("key_b"); rr.Code != http.StatusNotFound {
+		t.Errorf("another key: expected 404, got %d", rr.Code)
 	}
 }
 

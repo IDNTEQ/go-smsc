@@ -87,11 +87,13 @@ func (ts *testStack) adminLogin(t *testing.T, username, password string) string 
 		t.Fatalf("admin login failed: %d %s", rr.Code, rr.Body.String())
 	}
 
-	var resp map[string]string
+	var resp struct {
+		Token string `json:"token"`
+	}
 	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("unmarshal login response: %v", err)
 	}
-	token := resp["token"]
+	token := resp.Token
 	if token == "" {
 		t.Fatal("empty token from login")
 	}
@@ -597,7 +599,10 @@ func TestIntegration_AdminAPI_LoginAndRoutes(t *testing.T) {
 		t.Errorf("expected 0 MT routes initially, got %d", len(mtRoutes))
 	}
 
-	// --- Create MT route via admin API ---
+	// --- Create MT route via admin API (a leading + is dropped) ---
+	if err := ts.poolManager.AddSubmitter("ng-pool", stubSubmitter{}); err != nil {
+		t.Fatal(err)
+	}
 	routeBody := `{"prefix":"+234","strategy":"failover","pools":[{"name":"ng-pool","cost":0.05}]}`
 	req = httptest.NewRequest(http.MethodPost, "/admin/api/routes/mt", strings.NewReader(routeBody))
 	req.Header.Set("Authorization", "Bearer "+token)
@@ -622,8 +627,8 @@ func TestIntegration_AdminAPI_LoginAndRoutes(t *testing.T) {
 	if len(mtRoutes) != 1 {
 		t.Fatalf("expected 1 MT route after create, got %d", len(mtRoutes))
 	}
-	if mtRoutes[0].Prefix != "+234" {
-		t.Errorf("expected prefix +234, got %q", mtRoutes[0].Prefix)
+	if mtRoutes[0].Prefix != "234" {
+		t.Errorf("expected prefix 234, got %q", mtRoutes[0].Prefix)
 	}
 	if mtRoutes[0].Strategy != "failover" {
 		t.Errorf("expected strategy failover, got %q", mtRoutes[0].Strategy)
@@ -639,7 +644,7 @@ func TestIntegration_AdminAPI_LoginAndRoutes(t *testing.T) {
 	}
 
 	// --- Delete MT route ---
-	req = httptest.NewRequest(http.MethodDelete, "/admin/api/routes/mt/+234", nil)
+	req = httptest.NewRequest(http.MethodDelete, "/admin/api/routes/mt/234", nil)
 	req.Header.Set("Authorization", "Bearer "+token)
 	rr = httptest.NewRecorder()
 	ts.mux.ServeHTTP(rr, req)
@@ -983,15 +988,15 @@ func TestIntegration_AdminAPI_ChangePassword(t *testing.T) {
 	token := ts.adminLogin(t, "admin", "old-pass")
 
 	// Change password
-	body := `{"old_password":"old-pass","new_password":"new-pass"}`
+	body := `{"old_password":"old-pass","new_password":"new-pass-long"}`
 	req := httptest.NewRequest(http.MethodPut, "/admin/api/users/admin/password", strings.NewReader(body))
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", "application/json")
 	rr := httptest.NewRecorder()
 	ts.mux.ServeHTTP(rr, req)
 
-	if rr.Code != http.StatusNoContent {
-		t.Fatalf("change password: expected 204, got %d: %s", rr.Code, rr.Body.String())
+	if rr.Code != http.StatusOK {
+		t.Fatalf("change password: expected 200, got %d: %s", rr.Code, rr.Body.String())
 	}
 
 	// Old password should fail
@@ -1006,7 +1011,7 @@ func TestIntegration_AdminAPI_ChangePassword(t *testing.T) {
 	}
 
 	// New password should work
-	_ = ts.adminLogin(t, "admin", "new-pass")
+	_ = ts.adminLogin(t, "admin", "new-pass-long")
 }
 
 func TestIntegration_AdminAPI_Pools(t *testing.T) {

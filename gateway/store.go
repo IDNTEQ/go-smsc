@@ -90,6 +90,9 @@ type MessageStore struct {
 	// exclude each other.
 	submitRetryMu sync.Mutex
 
+	// Queues per account (queue_accounts.go).
+	accounts accountQueues
+
 	unsynced atomic.Bool // there are writes for syncLoop
 	stop     chan struct{}
 	syncer   sync.WaitGroup
@@ -109,9 +112,18 @@ func NewMessageStore(dataDir string, logger *zap.Logger) (*MessageStore, error) 
 	}
 
 	s := &MessageStore{db: db, logger: logger, stop: make(chan struct{})}
+	s.accounts.init()
 	if err := s.countSubmitQueues(); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("count the submit retry queue: %w", err)
+	}
+	if err := s.countReceiptQueue(); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("count the receipt queue: %w", err)
+	}
+	if err := s.loadPaused(); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("read the paused accounts: %w", err)
 	}
 	s.syncer.Add(1)
 	go s.syncLoop()
@@ -197,6 +209,7 @@ func (s *MessageStore) EnqueueRetry(id string, pending *PendingDeliver) error {
 		return err
 	}
 	s.retryCount.Add(1)
+	s.accounts.add(pending.TargetConnID, queueReceipts, 1)
 	return nil
 }
 
@@ -217,6 +230,7 @@ func (s *MessageStore) DrainRetries(maxAge time.Duration, limit int) ([]*Pending
 	defer func() { _ = iter.Close() }()
 
 	var results []*PendingDeliver
+	var drained []string
 	batch := s.db.NewBatch()
 	defer func() { _ = batch.Close() }()
 	deleted := 0
@@ -238,6 +252,7 @@ func (s *MessageStore) DrainRetries(maxAge time.Duration, limit int) ([]*Pending
 		copy(keyCopy, iter.Key())
 		_ = batch.Delete(keyCopy, pebble.NoSync)
 		deleted++
+		drained = append(drained, pending.TargetConnID)
 
 		// Discard entries that are too old to retry.
 		if pending.EnqueuedAt.Before(staleThreshold) {
@@ -250,6 +265,9 @@ func (s *MessageStore) DrainRetries(maxAge time.Duration, limit int) ([]*Pending
 		return nil, fmt.Errorf("commit retry drain batch: %w", err)
 	}
 	s.retryCount.Add(int64(-deleted))
+	for _, conn := range drained {
+		s.accounts.add(conn, queueReceipts, -1)
+	}
 
 	return results, nil
 }
@@ -336,6 +354,7 @@ func (s *MessageStore) EnqueueSubmitRetry(pending *PendingSubmit) error {
 		return err
 	}
 	s.submitQueued[pending.queue()].Add(1)
+	s.accounts.add(pending.ConnID, pending.queue(), 1)
 	return nil
 }
 
@@ -408,6 +427,9 @@ func (s *MessageStore) DrainSubmitRetries(limit int) ([]*PendingSubmit, error) {
 		if err := json.Unmarshal(val, &pending); err != nil {
 			continue
 		}
+		if s.accounts.paused(pending.ConnID) {
+			continue // stays in the queue until the account is resumed
+		}
 		results = append(results, &pending)
 		keyCopy := make([]byte, len(iter.Key()))
 		copy(keyCopy, iter.Key())
@@ -428,6 +450,7 @@ func (s *MessageStore) DrainSubmitRetries(limit int) ([]*PendingSubmit, error) {
 	}
 	for _, p := range results {
 		s.submitQueued[p.queue()].Add(-1)
+		s.accounts.add(p.ConnID, p.queue(), -1)
 	}
 
 	return results, nil
@@ -464,6 +487,7 @@ func (s *MessageStore) countSubmitQueues() error {
 			return nil // DrainSubmitRetries skips it as well
 		}
 		s.submitQueued[p.queue()].Add(1)
+		s.accounts.add(p.ConnID, p.queue(), 1)
 		return nil
 	})
 }
@@ -658,6 +682,7 @@ type MessageStatus struct {
 	DLRStatus string    `json:"dlr_status,omitempty"` // DELIVRD, UNDELIV, etc.
 	Reason    string    `json:"reason,omitempty"`     // why the last attempt failed
 	SmscMsgID string    `json:"smsc_msg_id,omitempty"`
+	KeyID     string    `json:"key_id,omitempty"` // the REST API key that sent it
 	UpdatedAt time.Time `json:"updated_at"`
 }
 

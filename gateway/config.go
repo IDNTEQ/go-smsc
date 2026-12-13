@@ -93,6 +93,15 @@ type Config struct {
 
 	// Admin
 	JWTSecret string // secret for signing JWT tokens
+	// IdentitySecretFile (GW_IDENTITY_SECRET_FILE) holds the key shared with
+	// the IDNTEQ console; with it the console's signed identity header is
+	// trusted. Empty: the header is ignored.
+	IdentitySecretFile string
+	// AuditRetentionDays (GW_AUDIT_RETENTION_DAYS) is how long the audit log
+	// keeps an entry (default 400).
+	AuditRetentionDays int
+	// Mode (GW_MODE) is "production" (default) or "lab"; the admin pages show it.
+	Mode string
 
 	// Shutdown
 	DrainTimeoutSec int // max seconds to wait for in-flight during shutdown
@@ -126,6 +135,34 @@ func (c Config) InstanceName() string {
 		}
 	}
 	return net.JoinHostPort(host, port)
+}
+
+// Validate refuses settings the gateway cannot start with.
+func (c Config) Validate() error {
+	if c.Mode != "production" && c.Mode != "lab" {
+		return fmt.Errorf("GW_MODE %q: production or lab", c.Mode)
+	}
+	if c.AuditRetentionDays < 1 {
+		return fmt.Errorf("GW_AUDIT_RETENTION_DAYS must be 1 or more")
+	}
+	return nil
+}
+
+// IdentitySecret reads the key of GW_IDENTITY_SECRET_FILE: nil when not set,
+// an error when the file cannot be read or the key is shorter than 32 bytes.
+func (c Config) IdentitySecret() ([]byte, error) {
+	if c.IdentitySecretFile == "" {
+		return nil, nil
+	}
+	b, err := os.ReadFile(c.IdentitySecretFile)
+	if err != nil {
+		return nil, fmt.Errorf("GW_IDENTITY_SECRET_FILE: %w", err)
+	}
+	key := []byte(strings.TrimSpace(string(b)))
+	if len(key) < 32 {
+		return nil, fmt.Errorf("GW_IDENTITY_SECRET_FILE: the key must be 32 bytes or more")
+	}
+	return key, nil
 }
 
 // LoadConfig reads configuration from environment variables.
@@ -185,7 +222,10 @@ func LoadConfig() Config {
 		HTTPTLSCertFile: getEnv("GW_HTTP_TLS_CERT", ""),
 		HTTPTLSKeyFile:  getEnv("GW_HTTP_TLS_KEY", ""),
 
-		JWTSecret: getEnv("GW_JWT_SECRET", ""),
+		JWTSecret:          getEnv("GW_JWT_SECRET", ""),
+		IdentitySecretFile: getEnv("GW_IDENTITY_SECRET_FILE", ""),
+		AuditRetentionDays: getEnvInt("GW_AUDIT_RETENTION_DAYS", 400),
+		Mode:               getEnv("GW_MODE", "production"),
 
 		DrainTimeoutSec: getEnvInt("GW_DRAIN_TIMEOUT_SEC", 10),
 
