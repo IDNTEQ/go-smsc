@@ -1,4 +1,4 @@
-/* IDNTEQ admin kit 1.0.1. Apache License 2.0 (LICENSE). Built from the kit of the IDNTEQ console. */
+/* IDNTEQ admin kit 1.1.0. Apache License 2.0 (LICENSE). Built from the kit of the IDNTEQ console. */
 // ../ui/src/widgets/fmt.ts
 /** Escapes text for HTML and SVG markup. */
 function esc(v) {
@@ -285,8 +285,35 @@ var IdnteqWidget = class extends HTMLElement {
 		return `tabindex="0" role="button" data-k="${k.replace(/"/g, "&quot;")}" data-select='${json}' aria-pressed="${this.isSelected(sel.kind, sel.id ?? "", sel.stage)}" aria-label="${label.replace(/&/g, "&amp;").replace(/"/g, "&quot;")}"`;
 	}
 };
-/** Registers a widget once, so two copies of a module never clash. */
+/**
+* The members of a widget class that clash with its attributes. A host page that renders
+* with a framework (Preact in the console) passes `instance="…"` as the property
+* `el.instance` when the element has a member of that name: a method or a read-only getter
+* named after an attribute is then overwritten or throws, and the attribute never arrives.
+* A property with a setter is fine.
+*/
+function attributeClashes(cls) {
+	const attrs = cls.observedAttributes ?? [];
+	const out = [];
+	for (const a of attrs) {
+		const prop = a.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+		for (let p = cls.prototype; p && p !== HTMLElement.prototype; p = Object.getPrototypeOf(p)) {
+			const d = Object.getOwnPropertyDescriptor(p, prop);
+			if (d && !d.set) {
+				out.push(prop);
+				break;
+			}
+		}
+	}
+	return out;
+}
+/**
+* Registers a widget once, so two copies of a module never clash. Refuses a class with a
+* method or a read-only getter named after one of its attributes (attributeClashes).
+*/
 function define(tag, cls) {
+	const bad = attributeClashes(cls);
+	if (bad.length) throw new Error(`${tag}: ${bad.join(", ")} names an attribute the host page sets; give the member another name`);
 	if (!customElements.get(tag)) customElements.define(tag, cls);
 }
 export { plural as _, ago as a, dur as c, h as d, hhmm as f, pct as g, nodata as h, registry as i, esc as l, mmss as m, STALE_MS as n, bar as o, legend as p, define as r, clamp01 as s, IdnteqWidget as t, gb as u, rate as v, ring as y };
