@@ -1,0 +1,211 @@
+package gateway
+
+import (
+	"encoding/json"
+	"fmt"
+	"sort"
+	"strings"
+	"sync"
+
+	"github.com/cockroachdb/pebble"
+)
+
+// queueReceipts counts the receipts and MO waiting for their client, next to
+// the submit queues (queueReady, queueRetry, queueCoverage).
+const queueReceipts = queueCount
+
+// pausedPrefix keys the paused accounts: "queue-paused:{account}".
+const pausedPrefix = "queue-paused:"
+
+// accountQueues counts the stored queues per client account and keeps the
+// accounts whose queue is paused.
+type accountQueues struct {
+	mu     sync.Mutex
+	counts map[string]*[queueCount + 1]int
+	pause  map[string]bool
+}
+
+func (a *accountQueues) init() {
+	a.counts = map[string]*[queueCount + 1]int{}
+	a.pause = map[string]bool{}
+}
+
+func (a *accountQueues) add(account string, queue, delta int) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	c := a.counts[account]
+	if c == nil {
+		c = &[queueCount + 1]int{}
+		a.counts[account] = c
+	}
+	c[queue] += delta
+	if c[queue] < 0 {
+		c[queue] = 0
+	}
+	if *c == [queueCount + 1]int{} {
+		delete(a.counts, account)
+	}
+}
+
+func (a *accountQueues) paused(account string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.pause[account]
+}
+
+// AccountQueue is what is stored for one client account.
+type AccountQueue struct {
+	Account  string `json:"account"`
+	Ready    int    `json:"ready"`    // waiting to be sent
+	Retry    int    `json:"retry"`    // waiting for the next attempt
+	Coverage int    `json:"coverage"` // waiting for the handset to come back
+	Receipts int    `json:"receipts"` // receipts and MO waiting for the client
+	Paused   bool   `json:"paused"`
+}
+
+// AccountQueues returns the stored queues per account, sorted by account,
+// including paused accounts with nothing stored.
+func (s *MessageStore) AccountQueues() []AccountQueue {
+	a := &s.accounts
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	out := make([]AccountQueue, 0, len(a.counts)+len(a.pause))
+	for acct, c := range a.counts {
+		out = append(out, AccountQueue{Account: acct, Ready: c[queueReady], Retry: c[queueRetry],
+			Coverage: c[queueCoverage], Receipts: c[queueReceipts], Paused: a.pause[acct]})
+	}
+	for acct := range a.pause {
+		if a.counts[acct] == nil {
+			out = append(out, AccountQueue{Account: acct, Paused: true})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Account < out[j].Account })
+	return out
+}
+
+// Paused reports whether the queue of the account is paused.
+func (s *MessageStore) Paused(account string) bool { return s.accounts.paused(account) }
+
+// SetPaused pauses or resumes the queue of an account. It is stored, so it
+// lasts across a restart.
+func (s *MessageStore) SetPaused(account string, paused bool) error {
+	if account == "" || strings.ContainsAny(account, "\x00") {
+		return fmt.Errorf("account required")
+	}
+	key := []byte(pausedPrefix + account)
+	var err error
+	if paused {
+		err = s.db.Set(key, []byte("1"), pebble.Sync)
+	} else {
+		err = s.db.Delete(key, pebble.Sync)
+	}
+	if err != nil {
+		return err
+	}
+	s.accounts.mu.Lock()
+	if paused {
+		s.accounts.pause[account] = true
+	} else {
+		delete(s.accounts.pause, account)
+	}
+	s.accounts.mu.Unlock()
+	return nil
+}
+
+func (s *MessageStore) loadPaused() error {
+	return s.ScanPrefix(pausedPrefix, func(key string, _ []byte) error {
+		s.accounts.pause[strings.TrimPrefix(key, pausedPrefix)] = true
+		return nil
+	})
+}
+
+// countReceiptQueue counts the receipt queue when the store opens.
+func (s *MessageStore) countReceiptQueue() error {
+	return s.ScanPrefix("retry:", func(_ string, data []byte) error {
+		var p PendingDeliver
+		if err := json.Unmarshal(data, &p); err != nil {
+			return nil
+		}
+		s.retryCount.Add(1)
+		s.accounts.add(p.TargetConnID, queueReceipts, 1)
+		return nil
+	})
+}
+
+// PurgeSubmitRetries takes every stored message of the account out of the
+// submit queue, due or not. Each is recorded as active with final as its
+// outcome in the same write, so a crash before the receipts are sent still
+// ends them (RecoverDeliveries).
+func (s *MessageStore) PurgeSubmitRetries(account string, final finalReceipt) ([]*PendingSubmit, error) {
+	s.submitRetryMu.Lock()
+	defer s.submitRetryMu.Unlock()
+	iter, err := s.db.NewIter(&pebble.IterOptions{
+		LowerBound: []byte("submit-retry:"),
+		UpperBound: prefixUpperBound([]byte("submit-retry:")),
+	})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = iter.Close() }()
+	batch := s.db.NewBatch()
+	defer func() { _ = batch.Close() }()
+	var out []*PendingSubmit
+	for iter.First(); iter.Valid(); iter.Next() {
+		val, err := iter.ValueAndErr()
+		if err != nil {
+			continue
+		}
+		var p PendingSubmit
+		if json.Unmarshal(val, &p) != nil || p.ConnID != account {
+			continue
+		}
+		_ = batch.Delete(append([]byte(nil), iter.Key()...), nil)
+		if _, wait := p.retryKeys(); wait != nil {
+			_ = batch.Delete(wait, nil)
+		}
+		f := final
+		p.Final = &f
+		data, err := json.Marshal(&p)
+		if err != nil {
+			return nil, err
+		}
+		_ = batch.Set(p.activeKey(), data, nil)
+		p.Final = nil
+		out = append(out, &p)
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	if err := batch.Commit(pebble.Sync); err != nil {
+		return nil, err
+	}
+	for _, p := range out {
+		s.submitQueued[p.queue()].Add(-1)
+		s.accounts.add(p.ConnID, p.queue(), -1)
+	}
+	return out, nil
+}
+
+// PurgeQueue removes the account's stored messages from the submit queue and
+// ends each like a message that is given up: the client gets a failure
+// receipt (stat DELETED) if it asked for one. It returns how many were removed.
+func (r *Router) PurgeQueue(account string) (int, error) {
+	if r.store == nil {
+		return 0, nil
+	}
+	f := finalReceipt{Stat: "DELETED", Err: "000", Reason: "deleted by an operator"}
+	list, err := r.store.PurgeSubmitRetries(account, f)
+	if err != nil || len(list) == 0 {
+		return 0, err
+	}
+	if !r.beginDelivery() {
+		return len(list), nil // recorded as active with their outcome: ended at the next start
+	}
+	go func() {
+		defer r.deliveries.Done()
+		for _, p := range list {
+			r.sendFinalReceipt(p.ConnID, p.GwMsgID, p.MSISDN, p.SourceAddr, f)
+		}
+	}()
+	return len(list), nil
+}

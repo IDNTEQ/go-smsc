@@ -75,6 +75,8 @@ type BindConfig struct {
 	ServerSystemID  string                 // system_id to present in bind_resp
 	SMPPVersion     string                 // "3.4" or "5.0" — when "5.0", include sc_interface_version TLV in bind_resp
 	ConnConfigStore *ConnectionConfigStore // per-connection config store (nil = disabled)
+	// OnRefused is told about every refused bind, with the reason.
+	OnRefused func(c *Connection, reason string)
 }
 
 // ReadLoop reads PDUs from the engine and dispatches them. It blocks until
@@ -198,6 +200,13 @@ func (c *Connection) handleBind(pdu *smpp.PDU, cfg BindConfig) bool {
 	password, _ := readCString(pdu.Body, offset)
 
 	respCmdID := bindRespCommandID(pdu.CommandID)
+	refuse := func(status uint32, reason string) bool {
+		_ = c.sendResponse(respCmdID, status, pdu.SequenceNumber, []byte{0x00})
+		if cfg.OnRefused != nil {
+			cfg.OnRefused(c, reason)
+		}
+		return false
+	}
 
 	c.SystemID = systemID
 	c.BindMode = bindModeFromCommandID(pdu.CommandID)
@@ -223,8 +232,7 @@ func (c *Connection) handleBind(pdu *smpp.PDU, cfg BindConfig) bool {
 					c.logger.Warn("bind rejected: IP not in whitelist",
 						zap.String("remote_ip", remoteIP),
 					)
-					_ = c.sendResponse(respCmdID, smpp.StatusInvBnd, pdu.SequenceNumber, []byte{0x00})
-					return false
+					return refuse(smpp.StatusInvBnd, "address "+remoteIP+" not allowed")
 				}
 			}
 
@@ -242,8 +250,7 @@ func (c *Connection) handleBind(pdu *smpp.PDU, cfg BindConfig) bool {
 					c.logger.Warn("bind rejected: bind mode not allowed",
 						zap.String("bind_mode", modeName),
 					)
-					_ = c.sendResponse(respCmdID, smpp.StatusInvBnd, pdu.SequenceNumber, []byte{0x00})
-					return false
+					return refuse(smpp.StatusInvBnd, "bind mode "+modeName+" not allowed")
 				}
 			}
 
@@ -252,15 +259,13 @@ func (c *Connection) handleBind(pdu *smpp.PDU, cfg BindConfig) bool {
 		} else if err != nil {
 			// Found but auth failed (wrong password or disabled).
 			c.logger.Warn("bind rejected: authentication failed", zap.Error(err))
-			_ = c.sendResponse(respCmdID, smpp.StatusInvPaswd, pdu.SequenceNumber, []byte{0x00})
-			return false
+			return refuse(smpp.StatusInvPaswd, err.Error())
 		} else {
 			// Not found — reject with clear message (no fallback to global).
 			c.logger.Warn("bind rejected: no client config for system_id",
 				zap.String("system_id", systemID),
 			)
-			_ = c.sendResponse(respCmdID, smpp.StatusInvBnd, pdu.SequenceNumber, []byte{0x00})
-			return false
+			return refuse(smpp.StatusInvBnd, "no such account")
 		}
 	} else {
 		// ConnConfigStore is nil — test/legacy path only.

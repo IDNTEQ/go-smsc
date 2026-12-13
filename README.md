@@ -128,9 +128,11 @@ CGO_ENABLED=0 go build -o smsc-gateway ./cmd/smsc-gateway
 - **Prefix-based MT routing** — route messages to different SMSCs by MSISDN prefix
 - **MO routing** — route incoming messages to specific clients by pattern
 - **REST API** — HTTP API for SMS submission with DLR webhook callbacks
-- **Admin UI** — embedded web dashboard for monitoring and management
+- **Admin UI** — management pages for accounts, sessions, pools, routes, queues, messages, users and the audit log, plus a live dashboard; all embedded in the binary, nothing loaded from outside ([docs/admin.md](docs/admin.md))
+- **Roles and audit log** — viewer, operator and admin, enforced by the admin API; every change recorded with who made it
+- **IDNTEQ console** — a manifest, dashboard widgets and signed sign-in for the IDNTEQ console; go-smsc works the same without it
 - **API key auth** — SHA-256 hashed API keys with per-key rate limits
-- **Admin auth** — bcrypt passwords with JWT sessions
+- **Admin auth** — bcrypt passwords, sessions in an HttpOnly cookie, sign-in limits
 - **TLS** — optional TLS for both SMPP and HTTP
 - **Prometheus metrics** — 20+ gauges and counters, plus the stage metrics that every process of a message chain shares: how full the gateway is and how each message left it ([docs/stage-metrics.md](docs/stage-metrics.md))
 - **Retry with backoff** — automatic retry for failed southbound submits
@@ -252,7 +254,11 @@ All settings via environment variables:
 | `GW_METRICS_ADDR` | `:9090` | Prometheus metrics address |
 | `GW_TLS_CERT` | | TLS certificate file |
 | `GW_TLS_KEY` | | TLS key file |
-| `GW_JWT_SECRET` | | JWT signing secret (required for admin auth) |
+| `GW_JWT_SECRET` | | Signs admin sessions. Without it a random key is used and a restart signs everyone out |
+| `GW_INSTANCE` | | Instance id: stage metrics, the manifest, and the audience of console sign-ins |
+| `GW_MODE` | `production` | `lab` or `production`, shown as a badge in the admin UI |
+| `GW_IDENTITY_SECRET_FILE` | | Key shared with the IDNTEQ console; when set, the console's signed user header is accepted ([docs/admin.md](docs/admin.md)) |
+| `GW_AUDIT_RETENTION_DAYS` | `400` | Days the audit log is kept |
 | `GW_FORWARD_WORKERS` | `64` | Southbound forwarding goroutines. Every pool adds connections x window |
 | `GW_RATE_LIMIT_TPS` | `0` | Max submits/sec per connection (0 = unlimited) |
 | `GW_MAX_SUBMIT_RETRIES` | `3` | Retries before synthetic failure DLR |
@@ -313,7 +319,7 @@ defer srv.Stop()
 │  ├─ PoolManager   Multiple southbound pools       │
 │  ├─ REST API      HTTP submit + DLR callbacks     │
 │  ├─ Admin API     Management endpoints            │
-│  ├─ Admin UI      Embedded web dashboard          │
+│  ├─ Admin UI      Pages and dashboard widgets     │
 │  ├─ ShardMap      64-shard concurrent map         │
 │  └─ Metrics       Prometheus counters/gauges      │
 ├──────────────────────────────────────────────────┤

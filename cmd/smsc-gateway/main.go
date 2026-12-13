@@ -7,6 +7,7 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"fmt"
 	"net/http"
 	"os"
@@ -30,7 +31,11 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
-	if err := run(ctx, gateway.LoadConfig(), logger); err != nil {
+	cfg := gateway.LoadConfig()
+	if err := cfg.Validate(); err != nil {
+		logger.Fatal("invalid configuration", zap.Error(err))
+	}
+	if err := run(ctx, cfg, logger); err != nil {
 		logger.Fatal("smsc-gateway failed", zap.Error(err))
 	}
 }
@@ -218,9 +223,22 @@ func run(ctx context.Context, cfg gateway.Config, logger *zap.Logger) error {
 	// 10. Auth stores
 	keyStore := gateway.NewAPIKeyStore(store)
 	jwtSecret := []byte(cfg.JWTSecret)
+	if len(jwtSecret) == 0 {
+		// never sign with an empty key: a random one, so sessions end at a restart
+		jwtSecret = make([]byte, 32)
+		if _, err := rand.Read(jwtSecret); err != nil {
+			return err
+		}
+		logger.Warn("GW_JWT_SECRET is not set: admin sessions use a random key and end at a restart")
+	}
 	userStore := gateway.NewAdminUserStore(store, jwtSecret)
 	if err := userStore.Bootstrap(); err != nil {
 		logger.Warn("admin bootstrap error", zap.Error(err))
+	}
+
+	identitySecret, err := cfg.IdentitySecret()
+	if err != nil {
+		return err
 	}
 
 	// 11. HTTP server: REST API + Admin API + Admin UI
@@ -232,18 +250,13 @@ func run(ctx context.Context, cfg gateway.Config, logger *zap.Logger) error {
 	// Admin API endpoints (/admin/api/*)
 	adminAPI := gateway.NewAdminAPI(router, poolManager, routeConfig, keyStore, userStore, connConfigStore, metrics, server, logger.Named("admin"))
 	adminAPI.SetDevices(deviceStore, deviceGW)
+	adminAPI.SetIdentity(cfg.InstanceName(), identitySecret)
+	adminAPI.SetMode(cfg.Mode)
 	adminAPI.RegisterRoutes(httpMux)
+	adminAPI.Start(ctx, time.Duration(cfg.AuditRetentionDays)*24*time.Hour)
 
-	// Admin UI (catch-all for /admin/*)
-	httpMux.Handle("/admin/", gateway.AdminUIHandler())
-	// Root redirect to admin UI
-	httpMux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/" {
-			http.Redirect(w, r, "/admin/", http.StatusFound)
-			return
-		}
-		http.NotFound(w, r)
-	})
+	// Admin pages, the UI files and widgets, and the manifest for the IDNTEQ console.
+	gateway.RegisterUIRoutes(httpMux, gateway.Manifest(cfg.InstanceName(), identitySecret != nil))
 
 	// Callback retry loop
 	go router.RunCallbackRetryLoop(ctx, 10*time.Second)

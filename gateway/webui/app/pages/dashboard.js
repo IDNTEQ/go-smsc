@@ -1,0 +1,78 @@
+// Dashboard: board 04 "session orbit" from the same widgets the IDNTEQ console shows, the
+// headline numbers, and the object picked in the orbit with links to its management page.
+import { k, h, seg, live, productBase, perSec, rate } from "../lib.js";
+import "../../widgets.js";
+
+export default function dashboard(ctx) {
+  const base = productBase();
+  const w = (tag) => h(tag, { base, instance: "" });
+  const tiles = h("div");
+  const picked = h("div", { class: "kit-stack" });
+  const orbit = w("idnteq-smsc-orbit");
+  k.mount(ctx.main,
+    k.pageHead({
+      kicker: "go-smsc · Dashboard",
+      title: "Session orbit",
+      lede: "go-smsc with only systems around it: ESMEs above, next-hop network elements below. Each ring fills with its rate or open window; the tower shows the queue. Select a ring for its details.",
+    }),
+    tiles,
+    h("div", { class: "kit-cols smsc-dash" },
+      k.panel({ title: "Sessions", class: "smsc-orbit" }, orbit),
+      h("div", { class: "kit-stack" },
+        picked,
+        k.panel({ title: "Queue", actions: h("a", { href: k.href("queues") }, "Queues ›") }, w("idnteq-smsc-queue-tower")),
+        k.panel({ title: "Session events", actions: h("a", { href: k.href("sessions") }, "Sessions ›") }, w("idnteq-smsc-events")))),
+    k.panel({ title: "Throttling", actions: h("a", { href: k.href("accounts") }, "ESME accounts ›") }, w("idnteq-smsc-throttle")),
+  );
+
+  let snap = null;
+  let sel = null;
+  const showPick = () => {
+    if (!sel || !snap) return picked.replaceChildren();
+    if (sel.kind === "esme") {
+      const e = (snap.esmes ?? []).find((x) => x.id === sel.id);
+      if (!e) return picked.replaceChildren();
+      picked.replaceChildren(k.panel({ title: "ESME" },
+        h("h2", { class: "smsc-pick" }, e.id),
+        k.kv([
+          ["Sessions", e.sessions ? `${e.sessions} · ${(e.bind_modes ?? []).join(", ")}` : "not bound"],
+          ["From", e.remote || "–"],
+          ["Bound since", k.datetime(e.since) || "–"],
+          ["Rate", `${perSec(e.tps)}${e.max_tps ? ` of ${k.num(e.max_tps)}` : ""}`],
+          ["In flight", k.num(e.in_flight)],
+          ["Queue", e.paused ? "paused" : "sending"],
+        ]),
+        h("div", { class: "kit-toolbar" }, h("a", { href: k.href(`accounts/${seg(e.id)}`) }, "Open account ›"), h("a", { href: k.href(`messages?conn_id=${seg(e.id)}`) }, "Messages ›"))));
+    } else {
+      const p = (snap.elements ?? []).find((x) => x.name === sel.id);
+      if (!p) return picked.replaceChildren();
+      picked.replaceChildren(k.panel({ title: "Next hop" },
+        h("h2", { class: "smsc-pick" }, p.name),
+        k.kv([
+          ["State", p.healthy && p.active ? (p.active < p.connections ? "partial" : "up") : "down"],
+          ["Address", p.kind === "device" ? "device gateway" : p.host],
+          ["Connections up", `${p.active} of ${p.connections}`],
+          ["Window in use", p.window_size ? `${k.num(p.window_used)} of ${k.num(p.window_size)}` : "–"],
+          ["Sent", perSec(p.tps)],
+        ]),
+        p.kind === "device" ? h("a", { href: k.href("devices") }, "Devices ›") : h("a", { href: k.href(`pools/${seg(p.name)}`) }, "Open pool ›")));
+    }
+  };
+  ctx.main.addEventListener("idnteq-select", (e) => { sel = e.detail.id == null ? null : e.detail; showPick(); });
+
+  live(ctx, (d) => {
+    snap = d;
+    for (const el of ctx.main.querySelectorAll("[instance='']")) el.setAttribute("instance", d.instance ?? "");
+    const q = d.queue ?? {};
+    const els = d.elements ?? [];
+    const down = els.filter((e) => !e.healthy || !e.active).length;
+    tiles.replaceChildren(k.stats([
+      { label: "ESMEs bound", value: k.num((d.esmes ?? []).filter((e) => e.sessions).length), sub: `${k.num((d.esmes ?? []).length)} accounts` },
+      { label: "Next hops up", value: `${els.length - down} of ${els.length}`, tone: down ? "crit" : els.length ? "ok" : "none" },
+      { label: "In", value: rate(q.in_rate), unit: "per s" },
+      { label: "Out", value: rate(q.out_rate), unit: "per s" },
+      { label: "Queued", value: k.num((q.ready ?? 0) + (q.retry ?? 0) + (q.coverage ?? 0)), tone: q.retry ? "warn" : "" },
+    ]));
+    showPick();
+  });
+}
