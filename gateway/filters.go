@@ -487,7 +487,7 @@ func validRule(kind string, r *FilterRule) error {
 			return errors.New("match must be word or contains")
 		}
 		if normalizeText(r.Pattern) == "" || len(r.Pattern) > 100 || strings.ContainsAny(r.Pattern, "/:") {
-			return errors.New("a keyword rule needs a word or phrase of up to 100 characters, without / or :")
+			return errors.New("a keyword rule needs a word or phrase of up to 100 characters without slashes or colons")
 		}
 	default:
 		return fmt.Errorf("no filter %q", kind)

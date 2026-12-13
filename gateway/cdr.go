@@ -9,7 +9,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/cockroachdb/pebble"
@@ -65,7 +64,6 @@ type CDRLog struct {
 	store    *MessageStore
 	settings *SettingsStore
 	cost     func(account string) float64
-	seq      atomic.Uint64
 
 	costMu sync.Mutex
 	costs  map[string]cachedCost
