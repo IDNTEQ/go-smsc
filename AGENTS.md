@@ -1,7 +1,7 @@
 # Repository Guidelines
 
 ## Project Structure & Module Organization
-This module is split into three Go packages plus one binary entrypoint. `smpp/` contains the SMPP 3.4 client, pooling, handlers, and protocol tests. `gateway/` contains the embeddable SMSC gateway, REST/admin APIs, routing, metrics, and the static Admin UI assets in `gateway/admin-ui/`. `mocksmsc/` provides a mock SMSC used by tests. `cmd/smsc-gateway/` builds the standalone gateway binary. End-to-end coverage lives in `e2e/`.
+This module is split into three Go packages plus one binary entrypoint. `smpp/` contains the SMPP 3.4 client, pooling, handlers, and protocol tests. `gateway/` contains the embeddable SMSC gateway, REST/admin APIs, routing, metrics, and the embedded admin pages in `gateway/webui/` (the `kit/` folder there is the shared admin UI kit, vendored). `mocksmsc/` provides a mock SMSC used by tests. `cmd/smsc-gateway/` builds the standalone gateway binary. End-to-end coverage lives in `e2e/`.
 
 ## Build, Test, and Development Commands
 Use Go 1.26 locally to match `go.mod` and CI.

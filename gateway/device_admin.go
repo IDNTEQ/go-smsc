@@ -83,6 +83,7 @@ func (a *AdminAPI) handleCreateDevice(w http.ResponseWriter, r *http.Request) {
 	}
 	a.logger.Info("device token created", zapDevice(d))
 	v := deviceView(d)
+	a.record(r, "device.create", v.ID, []string{"name: " + v.Name, "msisdn: " + v.MSISDN})
 	v.Token = token
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusCreated, v)
@@ -107,5 +108,6 @@ func (a *AdminAPI) handleRevokeDevice(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
+	a.record(r, "device.revoke", id, nil)
 	w.WriteHeader(http.StatusNoContent)
 }

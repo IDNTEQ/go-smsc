@@ -32,6 +32,9 @@ type Server struct {
 	metrics         *Metrics
 	logger          *zap.Logger
 	done            chan struct{}
+
+	// Events are the session events for the dashboard.
+	Events *EventLog
 }
 
 // NewServer creates a new northbound SMPP server.
@@ -43,6 +46,7 @@ func NewServer(cfg Config, metrics *Metrics, logger *zap.Logger) *Server {
 		metrics:     metrics,
 		logger:      logger,
 		done:        make(chan struct{}),
+		Events:      NewEventLog(),
 	}
 }
 
@@ -170,6 +174,7 @@ func (s *Server) handleConnection(c *Connection) {
 			s.connMu.Unlock()
 			s.metrics.NorthboundConnections.Set(float64(s.connectionCount()))
 			s.logger.Info("engine disconnected", zap.String("conn_id", c.ID))
+			s.Events.Add(EventWarn, c.ID+" unbound")
 		}
 		_ = c.Close()
 	}()
@@ -182,6 +187,9 @@ func (s *Server) handleConnection(c *Connection) {
 			ServerSystemID:  s.cfg.ServerSystemID,
 			SMPPVersion:     s.cfg.SMPPVersion,
 			ConnConfigStore: s.connConfigStore,
+			OnRefused: func(c *Connection, reason string) {
+				s.Events.Add(EventCrit, c.SystemID+" bind refused · "+reason)
+			},
 		},
 		s.onSubmit,
 		s.onDeliverResp,
@@ -208,6 +216,7 @@ func (s *Server) onBind(c *Connection, systemID string) {
 				zap.Int("max_binds", c.connConfig.MaxBinds),
 				zap.Int("current_binds", bindCount),
 			)
+			s.Events.Add(EventCrit, systemID+" bind refused · too many binds")
 			_ = c.Close()
 			return
 		}
@@ -219,11 +228,13 @@ func (s *Server) onBind(c *Connection, systemID string) {
 
 	s.connMu.Lock()
 	// Close any existing connection with the same system_id.
+	replaced := false
 	if old, ok := s.conns[systemID]; ok {
 		s.logger.Info("replacing existing connection",
 			zap.String("conn_id", systemID),
 		)
 		_ = old.Close()
+		replaced = true
 	}
 	s.conns[systemID] = c
 	delete(s.disconnects, systemID) // Clear disconnect timestamp
@@ -234,6 +245,25 @@ func (s *Server) onBind(c *Connection, systemID string) {
 		zap.String("conn_id", systemID),
 		zap.String("remote", c.conn.RemoteAddr().String()),
 	)
+	if replaced {
+		s.Events.Add(EventWarn, systemID+" bound again · the earlier session was closed")
+	} else {
+		s.Events.Add(EventOK, systemID+" bound · "+bindModeName(c.BindMode))
+	}
+}
+
+// Kick closes the bound session of systemID and returns how many sessions
+// were closed (0 when none is bound). The client may bind again; to keep it
+// out, disable its account first.
+func (s *Server) Kick(systemID string) int {
+	s.connMu.RLock()
+	c, ok := s.conns[systemID]
+	s.connMu.RUnlock()
+	if !ok || !c.IsBound() {
+		return 0
+	}
+	_ = c.Close()
+	return 1
 }
 
 // onSubmit handles submit_sm from an engine.

@@ -124,14 +124,62 @@ func (pm *PoolManager) Add(ctx context.Context, cfg *SouthboundPoolConfig) error
 
 // addSMPP creates an SMPP pool and registers it.
 func (pm *PoolManager) addSMPP(ctx context.Context, cfg *SouthboundPoolConfig) error {
-	if err := cfg.validateDelivery(); err != nil {
+	pool, err := pm.connect(ctx, cfg)
+	if err != nil {
 		return err
+	}
+	pm.register(cfg, pool)
+	return nil
+}
+
+// Replace connects a pool with the new configuration of an existing pool
+// and then swaps it in; the old pool is closed after the swap. If the new
+// pool cannot connect, the old one keeps running and the error is returned.
+func (pm *PoolManager) Replace(ctx context.Context, cfg *SouthboundPoolConfig) error {
+	pm.mu.RLock()
+	_, ok := pm.configs[cfg.Name]
+	pm.mu.RUnlock()
+	if !ok {
+		return fmt.Errorf("pool %q not found", cfg.Name)
+	}
+	pool, err := pm.connect(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	pm.mu.Lock()
+	old := pm.submitters[cfg.Name]
+	pm.register(cfg, pool)
+	pm.mu.Unlock()
+	if old != nil {
+		_ = old.Close()
+	}
+	pm.logger.Info("southbound pool replaced", zap.String("name", cfg.Name))
+	return nil
+}
+
+// connect builds and connects the SMPP pool of a configuration.
+func (pm *PoolManager) connect(ctx context.Context, cfg *SouthboundPoolConfig) (*smpp.Pool, error) {
+	if cfg.Name == "" || cfg.Host == "" || cfg.Port <= 0 || cfg.Port > 65535 {
+		return nil, fmt.Errorf("pool needs a name, a host and a port")
+	}
+	switch cfg.BindMode {
+	case "", "transceiver", "transmitter", "receiver":
+	default:
+		return nil, fmt.Errorf("pool %q: bind_mode must be transceiver, transmitter or receiver", cfg.Name)
+	}
+	switch cfg.InterfaceVersion {
+	case "", "3.4", "5.0":
+	default:
+		return nil, fmt.Errorf("pool %q: interface_version must be 3.4 or 5.0", cfg.Name)
+	}
+	if err := cfg.validateDelivery(); err != nil {
+		return nil, err
 	}
 	pol := cfg.policy()
 	password := cfg.Password
 	if cfg.PasswordEnv != "" {
 		if password = os.Getenv(cfg.PasswordEnv); password == "" {
-			return fmt.Errorf("pool %q: environment variable %s is empty", cfg.Name, cfg.PasswordEnv)
+			return nil, fmt.Errorf("pool %q: environment variable %s is empty", cfg.Name, cfg.PasswordEnv)
 		}
 	}
 	timeout := time.Duration(cfg.ResponseTimeoutSec) * time.Second
@@ -198,9 +246,14 @@ func (pm *PoolManager) addSMPP(ctx context.Context, cfg *SouthboundPoolConfig) e
 
 	pool := smpp.NewPool(smppCfg, poolCfg, pm.handler, pm.logger.Named(cfg.Name))
 	if err := pool.Connect(ctx); err != nil {
-		return fmt.Errorf("connect pool %q: %w", cfg.Name, err)
+		return nil, fmt.Errorf("connect pool %q: %w", cfg.Name, err)
 	}
+	return pool, nil
+}
 
+// register puts a connected pool under its name. Hold pm.mu.
+func (pm *PoolManager) register(cfg *SouthboundPoolConfig, pool *smpp.Pool) {
+	pol := cfg.policy()
 	sub := NewSMPPSubmitter(pool)
 	pm.pools[cfg.Name] = pool
 	pm.submitters[cfg.Name] = sub
@@ -215,7 +268,6 @@ func (pm *PoolManager) addSMPP(ctx context.Context, cfg *SouthboundPoolConfig) e
 		zap.Int("connections", cfg.Connections),
 		zap.Int("window", cfg.WindowSize),
 	)
-	return nil
 }
 
 // AddSubmitter registers a Submitter that is not an SMPP pool, such as the
@@ -410,6 +462,20 @@ func (pm *PoolManager) ListWithHealth() []PoolListEntry {
 		return result[i].Name < result[j].Name
 	})
 	return result
+}
+
+// PoolConfigView is a pool's configuration as the admin API shows it: the
+// password is never returned, only whether one is set.
+type PoolConfigView struct {
+	SouthboundPoolConfig
+	PasswordSet bool `json:"password_set"`
+}
+
+// View returns cfg without its password.
+func (cfg *SouthboundPoolConfig) View() PoolConfigView {
+	v := PoolConfigView{SouthboundPoolConfig: *cfg, PasswordSet: cfg.Password != ""}
+	v.Password = ""
+	return v
 }
 
 // GetConfig returns the stored configuration for the named pool, or nil if

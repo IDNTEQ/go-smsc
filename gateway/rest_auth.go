@@ -9,7 +9,10 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
+
+	"github.com/cockroachdb/pebble"
 )
 
 // APIKey represents a REST API authentication key.
@@ -25,19 +28,57 @@ type APIKey struct {
 // APIKeyStore manages API keys in Pebble.
 type APIKeyStore struct {
 	store *MessageStore
+
+	mu      sync.Mutex
+	buckets map[string]*keyBucket // key ID -> its rate limit
+}
+
+// keyBucket is a token bucket of one key's rate limit.
+type keyBucket struct {
+	tokens float64
+	last   time.Time
 }
 
 // NewAPIKeyStore creates a new APIKeyStore backed by the given MessageStore.
 func NewAPIKeyStore(store *MessageStore) *APIKeyStore {
-	return &APIKeyStore{store: store}
+	return &APIKeyStore{store: store, buckets: map[string]*keyBucket{}}
+}
+
+// Allow takes one request from the key's rate limit (requests per second,
+// with a burst of one second). A key without a limit is always allowed.
+func (ks *APIKeyStore) Allow(k *APIKey, now time.Time) bool {
+	if k.RateLimit <= 0 {
+		return true
+	}
+	ks.mu.Lock()
+	defer ks.mu.Unlock()
+	b := ks.buckets[k.ID]
+	if b == nil {
+		b = &keyBucket{tokens: float64(k.RateLimit), last: now}
+		ks.buckets[k.ID] = b
+	}
+	b.tokens = min(float64(k.RateLimit), b.tokens+now.Sub(b.last).Seconds()*float64(k.RateLimit))
+	b.last = now
+	if b.tokens < 1 {
+		return false
+	}
+	b.tokens--
+	return true
 }
 
 // Create generates a new API key and stores it. Returns the plain key (shown once).
 func (ks *APIKeyStore) Create(label string, rateLimit int) (string, error) {
+	key, _, err := ks.CreateKey(label, rateLimit)
+	return key, err
+}
+
+// CreateKey generates a new API key and stores it. Returns the plain key
+// (shown once) and its ID.
+func (ks *APIKeyStore) CreateKey(label string, rateLimit int) (string, string, error) {
 	// Generate random key: sk_live_{32 random hex chars}
 	b := make([]byte, 16)
 	if _, err := rand.Read(b); err != nil {
-		return "", err
+		return "", "", err
 	}
 	plainKey := "sk_live_" + hex.EncodeToString(b)
 
@@ -48,7 +89,7 @@ func (ks *APIKeyStore) Create(label string, rateLimit int) (string, error) {
 	// Generate short ID
 	idBytes := make([]byte, 4)
 	if _, err := rand.Read(idBytes); err != nil {
-		return "", err
+		return "", "", err
 	}
 	id := "key_" + hex.EncodeToString(idBytes)
 
@@ -63,10 +104,10 @@ func (ks *APIKeyStore) Create(label string, rateLimit int) (string, error) {
 	// Store as apikey:{hash}
 	pebbleKey := "apikey:" + keyHash
 	if err := ks.store.SetJSON(pebbleKey, apiKey); err != nil {
-		return "", err
+		return "", "", err
 	}
 
-	return plainKey, nil
+	return plainKey, id, nil
 }
 
 // Validate checks a bearer token and returns the API key if valid.
@@ -80,9 +121,14 @@ func (ks *APIKeyStore) Validate(bearerToken string) (*APIKey, error) {
 		return nil, fmt.Errorf("invalid API key")
 	}
 
-	// Update last used (best effort)
-	apiKey.LastUsed = time.Now()
-	_ = ks.store.SetJSON(pebbleKey, &apiKey)
+	// Last used, at most once a minute and without a sync: a REST request
+	// must not wait for the disk for it.
+	if now := time.Now(); now.Sub(apiKey.LastUsed) >= time.Minute {
+		apiKey.LastUsed = now
+		if data, err := json.Marshal(&apiKey); err == nil {
+			_ = ks.store.db.Set([]byte(pebbleKey), data, pebble.NoSync)
+		}
+	}
 
 	return &apiKey, nil
 }
@@ -144,6 +190,14 @@ func APIKeyAuthMiddleware(ks *APIKeyStore) func(http.Handler) http.Handler {
 			if err != nil {
 				http.Error(w, `{"error":"invalid API key"}`, http.StatusUnauthorized)
 				return
+			}
+			if !ks.Allow(apiKey, time.Now()) {
+				w.Header().Set("Retry-After", "1")
+				writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "rate limit of this API key reached"})
+				return
+			}
+			if r.Body != nil {
+				r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
 			}
 
 			// Store API key in request context for downstream handlers

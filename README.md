@@ -128,9 +128,9 @@ CGO_ENABLED=0 go build -o smsc-gateway ./cmd/smsc-gateway
 - **Prefix-based MT routing** — route messages to different SMSCs by MSISDN prefix
 - **MO routing** — route incoming messages to specific clients by pattern
 - **REST API** — HTTP API for SMS submission with DLR webhook callbacks
-- **Admin UI** — embedded web dashboard for monitoring and management
-- **API key auth** — SHA-256 hashed API keys with per-key rate limits
-- **Admin auth** — bcrypt passwords with JWT sessions
+- **Admin pages** — embedded admin pages at `/admin/` with a live view (server-sent events at `/admin/api/live`); they also open inside the IDNTEQ console, which reads `/.well-known/idnteq.json`
+- **API key auth** — SHA-256 hashed API keys with per-key rate limits (429 over the limit); a key reads only the messages it sent
+- **Admin auth** — bcrypt passwords, a session cookie or a bearer JWT, roles viewer / operator / admin, a forced password change for new users, and an audit log of every change
 - **TLS** — optional TLS for both SMPP and HTTP
 - **Prometheus metrics** — 20+ gauges and counters, plus the stage metrics that every process of a message chain shares: how full the gateway is and how each message left it ([docs/stage-metrics.md](docs/stage-metrics.md))
 - **Retry with backoff** — automatic retry for failed southbound submits
@@ -253,6 +253,9 @@ All settings via environment variables:
 | `GW_TLS_CERT` | | TLS certificate file |
 | `GW_TLS_KEY` | | TLS key file |
 | `GW_JWT_SECRET` | | JWT signing secret (required for admin auth) |
+| `GW_IDENTITY_SECRET_FILE` | | File with the key (32 bytes or more) shared with the IDNTEQ console; with it the console's signed user header is trusted |
+| `GW_AUDIT_RETENTION_DAYS` | `400` | How long the audit log keeps an entry |
+| `GW_MODE` | `production` | `production` or `lab`; the admin pages show it |
 | `GW_FORWARD_WORKERS` | `64` | Southbound forwarding goroutines. Every pool adds connections x window |
 | `GW_RATE_LIMIT_TPS` | `0` | Max submits/sec per connection (0 = unlimited) |
 | `GW_MAX_SUBMIT_RETRIES` | `3` | Retries before synthetic failure DLR |

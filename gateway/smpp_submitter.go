@@ -1,10 +1,15 @@
 package gateway
 
-import "github.com/idnteq/go-smsc/smpp"
+import (
+	"sync/atomic"
+
+	"github.com/idnteq/go-smsc/smpp"
+)
 
 // SMPPSubmitter wraps an smpp.Pool to implement the Submitter interface.
 type SMPPSubmitter struct {
 	pool *smpp.Pool
+	sent atomic.Uint64
 }
 
 // NewSMPPSubmitter creates a Submitter backed by an SMPP connection pool.
@@ -14,8 +19,12 @@ func NewSMPPSubmitter(pool *smpp.Pool) *SMPPSubmitter {
 
 // SubmitRaw forwards the raw submit_sm body byte-for-byte to the SMPP pool.
 func (s *SMPPSubmitter) SubmitRaw(body []byte) (*smpp.SubmitResponse, error) {
+	s.sent.Add(1)
 	return s.pool.SubmitRaw(body)
 }
+
+// Sent returns how many submits were handed to the pool.
+func (s *SMPPSubmitter) Sent() uint64 { return s.sent.Load() }
 
 // ActiveConnections returns the number of bound SMPP connections.
 func (s *SMPPSubmitter) ActiveConnections() int {
