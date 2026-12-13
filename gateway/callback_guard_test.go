@@ -89,7 +89,7 @@ func TestCallbackPolicy_DialChecked(t *testing.T) {
 	_, port, _ := net.SplitHostPort(strings.TrimPrefix(srv.URL, "http://"))
 
 	p, _ := NewCallbackPolicy(nil)
-	c := p.Client(5*time.Second)
+	c := p.Client(5 * time.Second)
 	for _, u := range []string{srv.URL, "http://localhost:" + port + "/"} {
 		resp, err := c.Post(u, "application/json", strings.NewReader("{}"))
 		if err == nil {
