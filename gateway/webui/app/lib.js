@@ -9,7 +9,6 @@ export const seg = (id) => encodeURIComponent(id);
 
 /** Link to an ESME account page. */
 export const accountLink = (id) => (id ? h("a", { href: k.href(`accounts/${seg(id)}`) }, id) : k.dim("–"));
-/** Link to a pool page. */
 /** A pool name linked to its page; the reserved "device" pool is the device gateway, managed on Devices. */
 export const poolLink = (name) => h("a", { href: k.href(name === "device" ? "devices" : `pools/${seg(name)}`) }, name);
 
