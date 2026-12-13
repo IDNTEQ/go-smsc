@@ -520,7 +520,7 @@ func TestUI_ManifestPagesAndStatic(t *testing.T) {
 	if err := json.Unmarshal(rr.Body.Bytes(), &m); err != nil {
 		t.Fatal(err)
 	}
-	if m.Contract != 1 || m.Product != "go-smsc" || m.Instance != "smsc1" || len(m.Widgets) != 3 || m.Stages[0] != "go_smsc" {
+	if m.Contract != 1 || m.Product != "go-smsc" || m.Instance != "smsc1" || len(m.Widgets) != 4 || m.Stages[0] != "go_smsc" {
 		t.Errorf("manifest %+v", m)
 	}
 	for _, c := range m.Capabilities {
