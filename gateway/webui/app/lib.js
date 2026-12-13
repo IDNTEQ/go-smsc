@@ -9,8 +9,8 @@ export const seg = (id) => encodeURIComponent(id);
 
 /** Link to an ESME account page. */
 export const accountLink = (id) => (id ? h("a", { href: k.href(`accounts/${seg(id)}`) }, id) : k.dim("–"));
-/** Link to a pool page. */
-export const poolLink = (name) => h("a", { href: k.href(`pools/${seg(name)}`) }, name);
+/** A pool name linked to its page; the reserved "device" pool is the device gateway, managed on Devices. */
+export const poolLink = (name) => h("a", { href: k.href(name === "device" ? "devices" : `pools/${seg(name)}`) }, name);
 
 /**
  * Loads data and draws it into a slot, again every `every` ms if given. Errors replace the

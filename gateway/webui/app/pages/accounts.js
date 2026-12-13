@@ -134,7 +134,7 @@ function list(ctx) {
 
 async function detail(ctx, id) {
   ctx.title(id);
-  const head = h("div");
+  const head = h("div", { class: "smsc-stack" });
   const sess = h("div");
   const queue = h("div");
   const msgs = h("div");
