@@ -99,7 +99,7 @@ with the reason.
 
 The filters live in the store and apply at once. The earlier `GW_BLACKLIST_FILE` is gone: to move
 a list over, paste it into Block numbers or put it in a configuration file under
-`filters.numbers` and import it.
+`filters.numbers` and import it. The gateway does not start while `GW_BLACKLIST_FILE` is set.
 
 ## Configuration export and import
 
