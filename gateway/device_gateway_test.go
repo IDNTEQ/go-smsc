@@ -93,6 +93,9 @@ func newDevTest(t *testing.T, mod func(*DeviceConfig)) *devTest {
 	}
 	router.SetMTRoutes([]*MTRoute{{Prefix: "9991", Strategy: "failover", Pools: []RoutePool{{Name: DevicePoolName}}}})
 	router.StartForwardWorkers(2)
+	// After the server and the device gateway stop, before the store closes
+	// (the order of main): a delivery still in progress reads the store.
+	t.Cleanup(router.StopDeliveries)
 
 	srv := NewServer(cfg, newTestMetrics(), logger)
 	srv.SetRouter(router)
