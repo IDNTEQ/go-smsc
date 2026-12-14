@@ -100,13 +100,16 @@ A standalone SMSC gateway that sits between SMPP clients and upstream SMSCs. Acc
 
 ### Run with Docker
 
+No image is published; build it from the repository:
+
 ```bash
+docker build -f cmd/smsc-gateway/Dockerfile -t smsc-gateway .
 docker run -p 2776:2776 -p 8080:8080 -p 9090:9090 \
   -e GW_SMSC_HOST=smsc.example.com \
   -e GW_SMSC_PORT=2775 \
   -e GW_SMSC_SYSTEM_ID=myapp \
   -e GW_SMSC_PASSWORD=secret \
-  ghcr.io/idnteq/go-smsc:latest
+  smsc-gateway
 ```
 
 ### Run from Source

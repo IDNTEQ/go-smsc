@@ -68,11 +68,18 @@
   console role; an unknown product role makes go-smsc ignore the header. Manifest pages list
   their product roles in `roles`.
 
+### Releases
+
+- A version tag builds and tests (fast tier, fuzzing, multi-arch image build, lab gate) and keeps
+  the release binaries with the workflow run. Nothing is published: no GitHub release, no image
+  on GHCR, no package. Build the image from the repository (README).
+
 ### Removed
 
 - The WebSocket feed of the old UI (replaced by server-sent events at `/admin/api/live`).
 - `GW_BLACKLIST_FILE`: blocked numbers are kept in the store and managed on the Filters page. To
   move a list over, paste it into Block numbers or import it as `filters.numbers` in a
-  configuration file. The variable is no longer read.
+  configuration file. The gateway does not start while the variable is set; the error says how
+  to move the list.
 - Metric `smscgw_blacklisted_total`, replaced by `smscgw_filtered_total{filter}` (`number`,
   `sender`, `keyword`).

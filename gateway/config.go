@@ -152,6 +152,9 @@ func (c Config) InstanceName() string {
 
 // Validate refuses settings the gateway cannot start with.
 func (c Config) Validate() error {
+	if err := checkRemovedEnv(); err != nil {
+		return err
+	}
 	if c.Mode != "production" && c.Mode != "lab" {
 		return fmt.Errorf("GW_MODE %q: production or lab", c.Mode)
 	}
@@ -160,6 +163,22 @@ func (c Config) Validate() error {
 	}
 	if _, err := NewCallbackPolicy(c.CallbackAllow); err != nil {
 		return err
+	}
+	return nil
+}
+
+// removedEnv are variables an earlier version read, with what replaced them.
+// The gateway does not start while one is set, so a setting that no longer
+// applies cannot go unnoticed.
+var removedEnv = []struct{ name, instead string }{
+	{"GW_BLACKLIST_FILE", "Blocked numbers are kept in the store: paste the list into Block numbers on the Filters page or import it as filters.numbers in a configuration file (Configuration page, or POST /admin/api/config/preview and config/apply), then remove GW_BLACKLIST_FILE"},
+}
+
+func checkRemovedEnv() error {
+	for _, r := range removedEnv {
+		if _, set := os.LookupEnv(r.name); set {
+			return fmt.Errorf("%s was removed and the gateway does not start while it is set. %s", r.name, r.instead)
+		}
 	}
 	return nil
 }

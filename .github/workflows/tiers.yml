@@ -8,9 +8,9 @@
 # GitHub runs the parts that need no lab. The lab parts run on the lab box
 # from a poller (telco-lab docs/ci-lab-runs.md), which posts the commit status
 # lab/<tier>. For a tag, the gate job passes only when the GitHub jobs and
-# that status are green. Publishing (GitHub release with binaries, signed
-# multi-arch image on GHCR) runs only after the gate; alpha and beta tags are
-# published as prereleases and do not move the image tag "latest".
+# that status are green. A tag builds and tests only: the release binaries are
+# built and kept with the workflow run, and nothing is published (no GitHub
+# release, image or package).
 name: Tiers
 
 on:
@@ -169,91 +169,37 @@ jobs:
             exit 1
           fi
 
-  release:
-    name: Release
+  release-build:
+    name: Release build
     needs: [tier, gate]
     if: always() && needs.gate.result == 'success' && needs.tier.outputs.gated == 'true'
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
     steps:
       - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
       - uses: actions/setup-go@v7
         with:
           go-version: '1.26'
       - name: Build binaries
         run: |
           mkdir -p dist
-          # Linux
           GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -ldflags="-s -w" -o dist/smsc-gateway-linux-amd64 ./cmd/smsc-gateway
           GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -ldflags="-s -w" -o dist/smsc-gateway-linux-arm64 ./cmd/smsc-gateway
-          # macOS
           GOOS=darwin GOARCH=amd64 CGO_ENABLED=0 go build -ldflags="-s -w" -o dist/smsc-gateway-darwin-amd64 ./cmd/smsc-gateway
           GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build -ldflags="-s -w" -o dist/smsc-gateway-darwin-arm64 ./cmd/smsc-gateway
-          # Windows
           GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -ldflags="-s -w" -o dist/smsc-gateway-windows-amd64.exe ./cmd/smsc-gateway
-      - name: Generate checksums
-        run: |
-          cd dist
-          sha256sum * > checksums.txt
-          cat checksums.txt
-      - name: Create Release
-        uses: softprops/action-gh-release@v3
+          cd dist && sha256sum * > checksums.txt && cat checksums.txt
+      - name: Keep the binaries with the run
+        uses: actions/upload-artifact@v7
         with:
-          generate_release_notes: true
-          prerelease: ${{ needs.tier.outputs.tier != 'release' }}
-          files: dist/*
-
-  docker:
-    name: Docker
-    needs: [tier, gate]
-    if: always() && needs.gate.result == 'success' && needs.tier.outputs.gated == 'true'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
-      id-token: write  # cosign keyless signing
-    steps:
-      - uses: actions/checkout@v7
-      - uses: docker/setup-qemu-action@v4
-      - uses: docker/setup-buildx-action@v4
-      - name: Log in to GHCR
-        uses: docker/login-action@v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Image tags
-        id: tags
-        env:
-          IMAGE: ghcr.io/${{ github.repository }}
-          TAG: ${{ github.ref_name }}
-          TIER: ${{ needs.tier.outputs.tier }}
-        run: |
-          tags="$IMAGE:$TAG"
-          if [[ $TIER == release ]]; then tags="$tags,$IMAGE:latest"; fi
-          echo "tags=$tags" >> "$GITHUB_OUTPUT"
-      - name: Build and push (multi-arch)
-        id: build
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          file: cmd/smsc-gateway/Dockerfile
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.tags.outputs.tags }}
-      - uses: sigstore/cosign-installer@v3
-      - name: Sign Docker image
-        run: cosign sign --yes ghcr.io/${{ github.repository }}@${{ steps.build.outputs.digest }}
+          name: smsc-gateway-${{ github.ref_name }}
+          path: dist/
 
   report:
     name: Open an issue on failure
-    needs: [tier, gate, release, docker]
+    needs: [tier, gate, release-build]
     if: >-
       always() && github.event_name != 'workflow_dispatch' &&
-      (needs.gate.result == 'failure' || needs.release.result == 'failure' || needs.docker.result == 'failure')
+      (needs.gate.result == 'failure' || needs.release-build.result == 'failure')
     runs-on: ubuntu-latest
     permissions:
       issues: write
