@@ -133,8 +133,10 @@ func (pm *PoolManager) addSMPP(ctx context.Context, cfg *SouthboundPoolConfig) e
 }
 
 // Replace connects a pool with the new configuration of an existing pool
-// and then swaps it in; the old pool is closed after the swap. If the new
-// pool cannot connect, the old one keeps running and the error is returned.
+// and then swaps it in; the old pool is closed after the swap, which stops
+// its reconnect loop. If the new pool cannot connect, the old one keeps
+// running and the error is returned. If the pool was removed while the new
+// one connected, the new one is closed and the pool stays removed.
 func (pm *PoolManager) Replace(ctx context.Context, cfg *SouthboundPoolConfig) error {
 	pm.mu.RLock()
 	_, ok := pm.configs[cfg.Name]
@@ -147,6 +149,11 @@ func (pm *PoolManager) Replace(ctx context.Context, cfg *SouthboundPoolConfig) e
 		return err
 	}
 	pm.mu.Lock()
+	if _, ok := pm.configs[cfg.Name]; !ok {
+		pm.mu.Unlock()
+		_ = pool.Close()
+		return fmt.Errorf("pool %q not found", cfg.Name)
+	}
 	old := pm.submitters[cfg.Name]
 	pm.register(cfg, pool)
 	pm.mu.Unlock()

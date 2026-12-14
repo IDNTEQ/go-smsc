@@ -58,6 +58,7 @@ func setupTestStack(t *testing.T) *testStack {
 	router.SetSettings(settings)
 	poolManager := NewPoolManager(router.HandleDeliver, logger)
 	router.SetPoolManager(poolManager)
+	closePoolsAtCleanup(t, poolManager)
 
 	routeConfig := NewRouteConfigStore(store, testSecretBox)
 	router.SetRouteConfig(routeConfig)
@@ -376,6 +377,7 @@ func TestIntegration_MTRouteTable(t *testing.T) {
 	router := NewRouter(store, metrics, cfg, logger)
 	poolManager := NewPoolManager(router.HandleDeliver, logger)
 	router.SetPoolManager(poolManager)
+	closePoolsAtCleanup(t, poolManager)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -492,8 +494,6 @@ func TestIntegration_MTRouteTable(t *testing.T) {
 
 	// Give the forward worker time to process
 	time.Sleep(200 * time.Millisecond)
-
-	poolManager.Close()
 }
 
 // ===========================================================================

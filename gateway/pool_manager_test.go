@@ -3,9 +3,12 @@ package gateway
 import (
 	"context"
 	"net"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 
+	"go.uber.org/goleak"
 	"go.uber.org/zap/zaptest"
 
 	"github.com/idnteq/go-smsc/mocksmsc"
@@ -422,4 +425,97 @@ func TestClose_WithPools(t *testing.T) {
 	if len(pm.Names()) != 0 {
 		t.Error("expected 0 pools after Close")
 	}
+}
+
+// reconnectLoops counts the running SMPP pool reconnect loops.
+func reconnectLoops() int {
+	buf := make([]byte, 1<<20)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			return strings.Count(string(buf[:n]), "smpp.(*Pool).reconnectLoop(")
+		}
+		buf = make([]byte, 2*len(buf))
+	}
+}
+
+// waitReconnectLoops fails the test unless at most limit pool reconnect loops
+// are running within a few seconds.
+func waitReconnectLoops(t *testing.T, limit int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for got := reconnectLoops(); got > limit; got = reconnectLoops() {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d pool reconnect loops running, want at most %d", got, limit)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// closePoolsAtCleanup closes pm when the test ends and fails the test if a
+// reconnect loop started during it is still running then: such a loop keeps
+// dialling the SMSC and logs into a test that has completed.
+func closePoolsAtCleanup(t *testing.T, pm *PoolManager) {
+	t.Helper()
+	before := reconnectLoops()
+	t.Cleanup(func() {
+		pm.Close()
+		waitReconnectLoops(t, before)
+	})
+}
+
+// TestReplaceAndRemove_StopReconnectLoops: an edit swaps in a new pool and
+// stops the reconnect loop of the old one, a failed edit leaves only the old
+// one running, and a removal stops the last one. Nothing the pools started
+// is left after the test.
+func TestReplaceAndRemove_StopReconnectLoops(t *testing.T) {
+	opt := goleak.IgnoreCurrent()
+	t.Cleanup(func() { goleak.VerifyNone(t, opt) }) // runs last
+	port, stopSMSC := startTestSMSC(t)
+	t.Cleanup(stopSMSC)
+	pm := NewPoolManager(newTestHandler(), zaptest.NewLogger(t))
+	t.Cleanup(pm.Close)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	cfg := func(port, window int) *SouthboundPoolConfig {
+		return &SouthboundPoolConfig{Name: "p1", Host: "127.0.0.1", Port: port,
+			SystemID: "testclient", Password: "password", Connections: 1, WindowSize: window}
+	}
+	base := reconnectLoops()
+	if err := pm.Add(ctx, cfg(port, 10)); err != nil {
+		t.Fatal(err)
+	}
+	if reconnectLoops() == 0 {
+		t.Fatal("no reconnect loop found after Add") // the count would prove nothing
+	}
+	for _, window := range []int{20, 30, 40} {
+		if err := pm.Replace(ctx, cfg(port, window)); err != nil {
+			t.Fatal(err)
+		}
+		waitReconnectLoops(t, base+1)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dead := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	if err := pm.Replace(ctx, cfg(dead, 50)); err == nil {
+		t.Fatal("Replace with an unreachable SMSC succeeded")
+	}
+	waitReconnectLoops(t, base+1)
+	if !pm.Health("p1").Healthy {
+		t.Fatal("old pool not healthy after a failed edit")
+	}
+
+	if err := pm.Remove("p1"); err != nil {
+		t.Fatal(err)
+	}
+	waitReconnectLoops(t, base)
+	if err := pm.Replace(ctx, cfg(port, 60)); err == nil {
+		t.Fatal("Replace of a removed pool succeeded")
+	}
+	waitReconnectLoops(t, base)
 }
