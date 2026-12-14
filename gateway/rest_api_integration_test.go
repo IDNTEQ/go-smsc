@@ -58,7 +58,7 @@ func setupTestStack(t *testing.T) *testStack {
 	router.SetSettings(settings)
 	poolManager := NewPoolManager(router.HandleDeliver, logger)
 	router.SetPoolManager(poolManager)
-	closePoolsAtCleanup(t, poolManager)
+	t.Cleanup(poolManager.Close) // its reconnect loops must not outlive the test
 
 	routeConfig := NewRouteConfigStore(store, testSecretBox)
 	router.SetRouteConfig(routeConfig)
@@ -377,7 +377,7 @@ func TestIntegration_MTRouteTable(t *testing.T) {
 	router := NewRouter(store, metrics, cfg, logger)
 	poolManager := NewPoolManager(router.HandleDeliver, logger)
 	router.SetPoolManager(poolManager)
-	closePoolsAtCleanup(t, poolManager)
+	t.Cleanup(poolManager.Close) // its reconnect loops must not outlive the test
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
