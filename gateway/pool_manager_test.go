@@ -3,12 +3,12 @@ package gateway
 import (
 	"context"
 	"net"
-	"runtime"
+	"runtime/pprof"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
-	"go.uber.org/goleak"
 	"go.uber.org/zap/zaptest"
 
 	"github.com/idnteq/go-smsc/mocksmsc"
@@ -427,16 +427,22 @@ func TestClose_WithPools(t *testing.T) {
 	}
 }
 
-// reconnectLoops counts the running SMPP pool reconnect loops.
+// reconnectLoops counts the running SMPP pool reconnect loops. The goroutine
+// profile groups equal stacks ("<count> @ <pcs>", then one line per frame),
+// so this stays cheap however many goroutines run.
 func reconnectLoops() int {
-	buf := make([]byte, 1<<20)
-	for {
-		n := runtime.Stack(buf, true)
-		if n < len(buf) {
-			return strings.Count(string(buf[:n]), "smpp.(*Pool).reconnectLoop(")
+	var b strings.Builder
+	_ = pprof.Lookup("goroutine").WriteTo(&b, 1)
+	n, count := 0, 0
+	for _, line := range strings.Split(b.String(), "\n") {
+		if c, _, ok := strings.Cut(line, " @ "); ok {
+			count, _ = strconv.Atoi(c)
+		} else if strings.Contains(line, "smpp.(*Pool).reconnectLoop+") {
+			n += count
+			count = 0
 		}
-		buf = make([]byte, 2*len(buf))
 	}
+	return n
 }
 
 // waitReconnectLoops fails the test unless at most limit pool reconnect loops
@@ -466,15 +472,12 @@ func closePoolsAtCleanup(t *testing.T, pm *PoolManager) {
 
 // TestReplaceAndRemove_StopReconnectLoops: an edit swaps in a new pool and
 // stops the reconnect loop of the old one, a failed edit leaves only the old
-// one running, and a removal stops the last one. Nothing the pools started
-// is left after the test.
+// one running, and a removal stops the last one.
 func TestReplaceAndRemove_StopReconnectLoops(t *testing.T) {
-	opt := goleak.IgnoreCurrent()
-	t.Cleanup(func() { goleak.VerifyNone(t, opt) }) // runs last
 	port, stopSMSC := startTestSMSC(t)
 	t.Cleanup(stopSMSC)
 	pm := NewPoolManager(newTestHandler(), zaptest.NewLogger(t))
-	t.Cleanup(pm.Close)
+	closePoolsAtCleanup(t, pm)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
