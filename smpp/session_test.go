@@ -8,6 +8,7 @@ import (
 	"net"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -403,6 +404,42 @@ func TestPeerUnbindThenReconnect(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = p.Close()
+}
+
+// TestCloseStopsReconnects: a pool whose connection is gone keeps trying to
+// bind until Close; after Close it makes no more attempts and leaves nothing
+// running.
+func TestCloseStopsReconnects(t *testing.T) {
+	verifyNoLeaks(t)
+	var binds atomic.Int32
+	var refuse atomic.Bool
+	f := startFakeSMSC(t, func(c *fakeConn, p *PDU) {
+		b := smscBehaviour{}
+		if p.CommandID == CmdBindTransceiver {
+			binds.Add(1)
+			if refuse.Load() {
+				b.bindStatus = StatusBindFail
+			}
+		}
+		b.handle(c, p)
+	})
+	p := NewPool(f.config(), PoolConfig{Connections: 1, ReconnectDelay: 10 * time.Millisecond}, nil, zap.NewNop())
+	if err := p.Connect(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	refuse.Store(true)
+	f.dropConns()
+	waitFor(t, "reconnect attempts", func() bool { return binds.Load() >= 4 })
+
+	if err := p.Close(); err != nil {
+		t.Fatal(err)
+	}
+	atClose := binds.Load()
+	time.Sleep(200 * time.Millisecond) // ~20 reconnect intervals
+	// One bind sent just before Close can reach the SMSC after it.
+	if n := binds.Load(); n > atClose+1 {
+		t.Fatalf("%d bind attempts after Close", n-atClose)
+	}
 }
 
 // verifyNoLeaks fails the test if goroutines started during it are still

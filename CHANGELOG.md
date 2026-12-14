@@ -10,6 +10,8 @@
   queues, messages, audit log, API keys, devices and users.
 - Edit pools (the pool reconnects with the new settings and keeps the old one when that fails)
   and MT and MO routes, with a route test.
+- A pool edit that finishes after the pool was deleted closes the new connections and leaves
+  the pool deleted; before, the edit brought the pool back.
 - Kick a session. Queues per account (ready, waiting to retry, waiting for coverage, receipts to
   deliver) with pause, resume and purge.
 - Dashboard with the session orbit, queue tower, session events and throttling, served as custom

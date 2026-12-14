@@ -423,3 +423,71 @@ func TestClose_WithPools(t *testing.T) {
 		t.Error("expected 0 pools after Close")
 	}
 }
+
+// TestReplaceAndRemove_ClosePools: an edit closes the pool it replaces, a
+// failed edit keeps the old pool, and a removal closes the pool. Pool.Close
+// stops the reconnect loop (TestCloseStopsReconnects in smpp); a pool left
+// open keeps reconnecting to the SMSC for good.
+func TestReplaceAndRemove_ClosePools(t *testing.T) {
+	port, stopSMSC := startTestSMSC(t)
+	t.Cleanup(stopSMSC)
+	pm := NewPoolManager(newTestHandler(), zaptest.NewLogger(t))
+	t.Cleanup(pm.Close) // before the SMSC stops
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	cfg := func(port, window int) *SouthboundPoolConfig {
+		return &SouthboundPoolConfig{Name: "p1", Host: "127.0.0.1", Port: port,
+			SystemID: "testclient", Password: "password", Connections: 1, WindowSize: window}
+	}
+	current := func() *smpp.Pool {
+		t.Helper()
+		p, ok := pm.Get("p1")
+		if !ok {
+			t.Fatal("pool p1 not found")
+		}
+		return p
+	}
+	if err := pm.Add(ctx, cfg(port, 10)); err != nil {
+		t.Fatal(err)
+	}
+	for _, window := range []int{20, 30, 40} {
+		old := current()
+		if err := pm.Replace(ctx, cfg(port, window)); err != nil {
+			t.Fatal(err)
+		}
+		if n := old.ActiveConnections(); n != 0 {
+			t.Fatalf("the replaced pool is still open: %d connections", n)
+		}
+		if p := current(); p == old || p.ActiveConnections() != 1 {
+			t.Fatalf("window %d: the new pool is not in place", window)
+		}
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dead := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	old := current()
+	if err := pm.Replace(ctx, cfg(dead, 50)); err == nil {
+		t.Fatal("Replace with an unreachable SMSC succeeded")
+	}
+	if current() != old || old.ActiveConnections() != 1 {
+		t.Fatal("a failed edit did not keep the old pool")
+	}
+
+	if err := pm.Remove("p1"); err != nil {
+		t.Fatal(err)
+	}
+	if n := old.ActiveConnections(); n != 0 {
+		t.Fatalf("the removed pool is still open: %d connections", n)
+	}
+	if err := pm.Replace(ctx, cfg(port, 60)); err == nil {
+		t.Fatal("Replace of a removed pool succeeded")
+	}
+	if _, ok := pm.Get("p1"); ok {
+		t.Fatal("the removed pool came back")
+	}
+}
