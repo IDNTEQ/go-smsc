@@ -189,6 +189,25 @@ func TestServer_SessionsInTurnPerClient(t *testing.T) {
 	if len(seen) != 4 {
 		t.Errorf("%d of 4 sessions used", len(seen))
 	}
+
+	// Also when many ask at the same moment.
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	clear(seen)
+	for range 200 {
+		wg.Go(func() {
+			c := srv.receiver("a")
+			mu.Lock()
+			defer mu.Unlock()
+			seen[c]++
+		})
+	}
+	wg.Wait()
+	for _, n := range seen {
+		if n != 100 {
+			t.Errorf("%d of 200 deliver_sm on one of two sessions", n)
+		}
+	}
 }
 
 // max_tps of an account is for all its sessions together, also when they
