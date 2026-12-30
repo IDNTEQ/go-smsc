@@ -58,7 +58,11 @@ that allows 10,000.
 | go-smsc, in front of a gateway that answers after the delivery | its window. They are not sent again; the sender gets a receipt with `UNKNOWN` |
 | The gateway, or the network behind it | all it had in progress, reported in the same way |
 
-So the window between go-smsc and a gateway is the price of a crash. If a doubtful message is
+go-smsc writes to the disk every 10 ms. When it crashes, messages it accepted in the last 10 ms or so
+can be lost without a receipt, waiting ones too: at 1,000 per second about ten. The window does not
+change that.
+
+So the window between go-smsc and a gateway is most of the price of a crash. If a doubtful message is
 expensive, as for a SIM command, set it to rate × answer time and no higher.
 
 ## A slow or dead part
