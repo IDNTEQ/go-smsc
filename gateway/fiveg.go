@@ -63,6 +63,9 @@ type FiveG struct {
 	subs  eeSubscriptions
 	nfs   []*nfRegistration
 
+	nrfStop context.CancelFunc // ends the registration loops
+	nrfWG   sync.WaitGroup
+
 	server   *http.Server
 	listener net.Listener
 	ctx      context.Context

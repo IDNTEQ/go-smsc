@@ -108,31 +108,33 @@ func trimSlash(p string) string {
 	return p
 }
 
-// startNRF registers both instances and keeps them alive.
+// startNRF registers both instances and keeps them alive until stopNRF.
 func (g *FiveG) startNRF() {
+	ctx, cancel := context.WithCancel(g.ctx)
+	g.nrfStop = cancel
 	for _, p := range g.profiles() {
 		reg := &nfRegistration{profile: p, heartbeat: defaultHeartbeat}
 		reg.state = nfState{NFType: p.NFType, InstanceID: p.NFInstanceID}
 		g.nfs = append(g.nfs, reg)
 		g.m.registered.WithLabelValues(p.NFType).Set(0)
-		g.wg.Add(1)
+		g.nrfWG.Add(1)
 		go func() {
-			defer g.wg.Done()
-			g.keepRegistered(reg)
+			defer g.nrfWG.Done()
+			g.keepRegistered(ctx, reg)
 		}()
 	}
 }
 
 // keepRegistered registers, then sends heartbeats; a heartbeat the NRF does
 // not know (404) registers again, failures retry with back-off.
-func (g *FiveG) keepRegistered(reg *nfRegistration) {
+func (g *FiveG) keepRegistered(loop context.Context, reg *nfRegistration) {
 	c := sbi.Consumer{NFType: reg.profile.NFType, NFInstanceID: reg.profile.NFInstanceID}
 	backoff := time.Second
 	registered := false
 	for {
 		var err error
 		wait := reg.heartbeat
-		ctx, cancel := context.WithTimeout(g.ctx, g.cfg.Timeout)
+		ctx, cancel := context.WithTimeout(loop, g.cfg.Timeout)
 		if !registered {
 			var out *sbi.NFProfile
 			out, err = g.nrf.Register(ctx, reg.profile)
@@ -184,7 +186,7 @@ func (g *FiveG) keepRegistered(reg *nfRegistration) {
 		}
 		g.m.registered.WithLabelValues(c.NFType).Set(v)
 		select {
-		case <-g.ctx.Done():
+		case <-loop.Done():
 			return
 		case <-time.After(wait):
 		}
@@ -203,11 +205,14 @@ func (r *nfRegistration) get() nfState {
 	return r.state
 }
 
-// stopNRF deregisters both instances.
+// stopNRF ends the heartbeats, then deregisters both instances (a heartbeat
+// after the deregistration would register again).
 func (g *FiveG) stopNRF(ctx context.Context) {
-	if g.nrf == nil {
+	if g.nrf == nil || g.nrfStop == nil {
 		return
 	}
+	g.nrfStop()
+	g.nrfWG.Wait()
 	for _, reg := range g.nfs {
 		c := sbi.Consumer{NFType: reg.profile.NFType, NFInstanceID: reg.profile.NFInstanceID}
 		err := g.nrf.Deregister(ctx, c)
