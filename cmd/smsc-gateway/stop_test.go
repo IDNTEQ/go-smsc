@@ -205,7 +205,8 @@ type gatewayProcess struct {
 }
 
 // newProcess prepares a gateway with the clients a and b and one pool that
-// reports the delivery in its answer. The pool has room for window messages.
+// reports the delivery in its answer. The pool has room for window messages,
+// and a message that failed waits an hour: what a stop held back must not.
 func newProcess(t *testing.T, hop *nextHop, drainSec, window int) *gatewayProcess {
 	t.Helper()
 	p := &gatewayProcess{t: t, dir: t.TempDir(), smpp: freeAddr(t), web: freeAddr(t)}
@@ -214,7 +215,7 @@ func newProcess(t *testing.T, hop *nextHop, drainSec, window int) *gatewayProces
 		t.Fatalf("%v\n%s", err, out)
 	}
 	boot := writeBootstrap(t, `{"pools":[{"name":"hop","host":"127.0.0.1","port":%d,"system_id":"gw","password":"pw","connections":1,
-		"window_size":%d,"response_after_delivery":true,"retry_schedule_sec":[1]}],
+		"window_size":%d,"response_after_delivery":true,"retry_schedule_sec":[3600]}],
 		"mt_routes":[{"prefix":"*","strategy":"failover","pools":[{"name":"hop"}]}]}`, hop.ln.Addr().(*net.TCPAddr).Port, window)
 	p.env = append(os.Environ(), "GW_DATA_DIR="+filepath.Join(p.dir, "data"), "GW_LISTEN_ADDR="+p.smpp, "GW_HTTP_ADDR="+p.web,
 		"GW_METRICS_ADDR="+freeAddr(t), "GW_BOOTSTRAP_FILE="+boot, "GW_BOOTSTRAP_CLIENTS=a:pw-a,b:pw-b", "GW_FORWARD_WORKERS=1",

@@ -221,6 +221,11 @@ func (r *Router) deliverSouth(sub Submitter, pol *DeliveryPolicy, p *PendingSubm
 	defer release()
 	_ = r.metrics.Stage.attempt(resp, err, !pol.ReceiptLater, path) // back-pressure is outcomeThrottled below
 	result, se := deliveryOutcome(resp, err)
+	if err != nil && result == outcomeTemporary && r.Stopping() {
+		r.endAttempt(p.MSISDN, start)
+		r.putBack(p)
+		return
+	}
 
 	if result == outcomeDelivered {
 		r.endAttempt(p.MSISDN, start)

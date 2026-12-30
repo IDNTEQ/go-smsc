@@ -75,6 +75,19 @@ func (r *Router) Stopping() bool {
 	return r.stopped
 }
 
+// putBack stores a message that a stop kept from being sent. It was no attempt:
+// the message is due at once after the restart, with its retries and deadline.
+func (r *Router) putBack(p *PendingSubmit) {
+	p.NextAttempt = time.Now()
+	err := errNotKept
+	if r.store != nil {
+		err = r.store.EnqueueSubmitRetry(p)
+	}
+	if err != nil {
+		r.logger.Error("cannot put a message back at the stop", zap.String("gw_msg_id", p.GwMsgID), zap.Error(err))
+	}
+}
+
 // StopSending makes every pool send nothing more. A message that waits for room
 // in a pool's window fails there as not sent, which puts it back into the store.
 func (pm *PoolManager) StopSending() {
