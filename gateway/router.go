@@ -92,8 +92,8 @@ type Router struct {
 	maxSubmitRetries int
 	submitRetryDelay time.Duration // wait before a failed submit is sent again
 
-	// Drain limit per tick.
-	retryDrainLimit int
+	// Receipts and MO stored for their client (redeliver.go).
+	redelivery redelivery
 
 	// Blocked numbers, sender ID and keyword rules (filters.go).
 	filters *Filters
@@ -142,12 +142,9 @@ func NewRouter(store *MessageStore, metrics *Metrics, cfg Config, logger *zap.Lo
 		rateLimitTPS:      cfg.RateLimitTPS,
 		maxSubmitRetries:  cfg.MaxSubmitRetries,
 		forwardCh:         make(chan forwardTask, queueSize),
-		retryDrainLimit:   cfg.RetryDrainLimit,
 		submitRetryDelay:  cfg.SubmitRetryInterval,
 	}
-	if r.retryDrainLimit <= 0 {
-		r.retryDrainLimit = 200
-	}
+	r.redelivery.init(cfg.RetryDrainLimit)
 	pol, err := NewCallbackPolicy(cfg.CallbackAllow)
 	if err != nil {
 		// Config.Validate refuses this at start; an embedder gets the default.
@@ -951,61 +948,6 @@ func (r *Router) deliverWithGrace(connID string, body []byte, msisdn string, esm
 		DestAddr:     destAddr,
 		EnqueuedAt:   time.Now(),
 	})
-}
-
-// RunRetryLoop periodically drains buffered DLR/MO and attempts redelivery.
-func (r *Router) RunRetryLoop(ctx context.Context, interval, maxAge time.Duration) {
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ticker.C:
-			r.drainRetries(maxAge)
-		case <-ctx.Done():
-			return
-		}
-	}
-}
-
-func (r *Router) drainRetries(maxAge time.Duration) {
-	if r.store == nil {
-		return
-	}
-
-	pending, err := r.store.DrainRetries(maxAge, r.retryDrainLimit)
-	if err != nil {
-		r.logger.Warn("drain retries error", zap.Error(err))
-		return
-	}
-
-	for _, p := range pending {
-		isDLR := smpp.IsDLR(p.ESMClass)
-		connID := p.TargetConnID
-
-		if connID == "" || !r.server.canReceive(connID) {
-			if isDLR {
-				// DLRs must go back to the original engine — never round-robin.
-				_ = r.store.EnqueueRetry(fmt.Sprintf("retry-%d", time.Now().UnixNano()), p)
-				continue
-			}
-			// MO: another client gets it once the reconnect grace is over.
-			if at, away := r.server.DisconnectedAt(connID); away && time.Since(at) < r.reconnectGrace {
-				connID = ""
-			} else {
-				connID = r.server.RoundRobinConnID()
-			}
-		}
-		if connID == "" {
-			// No engines — re-enqueue.
-			_ = r.store.EnqueueRetry(fmt.Sprintf("retry-%d", time.Now().UnixNano()), p)
-			continue
-		}
-
-		if _, err := r.server.DeliverToConn(connID, p.PDUBody); err != nil {
-			_ = r.store.EnqueueRetry(fmt.Sprintf("retry-%d", time.Now().UnixNano()), p)
-		}
-	}
 }
 
 // RunMetricsUpdater periodically updates gauge metrics.

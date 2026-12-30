@@ -429,7 +429,7 @@ func (pm *PoolManager) connect(ctx context.Context, cfg *SouthboundPoolConfig) (
 	poolCfg := smpp.PoolConfig{
 		Connections:      cfg.Connections,
 		WindowSize:       cfg.WindowSize,
-		DeliverWorkers:   16,
+		DeliverWorkers:   receiptWindow,
 		DeliverQueueSize: 25000,
 		SubmitTimeout:    60 * time.Second,
 	}

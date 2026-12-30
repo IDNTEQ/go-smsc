@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -96,6 +97,8 @@ type MessageStore struct {
 	// submitRetryMu: draining the submit retry queue and moving messages in it
 	// exclude each other.
 	submitRetryMu sync.Mutex
+
+	dropMu sync.Mutex // DropDeliver looks before it counts
 
 	// Queues per account (queue_accounts.go).
 	accounts accountQueues
@@ -230,63 +233,58 @@ func (s *MessageStore) EnqueueRetry(id string, pending *PendingDeliver) error {
 	return nil
 }
 
-// DrainRetries returns up to limit pending delivers, deletes them from the
-// store using a Pebble batch, and discards entries older than maxAge.
-// Pass limit <= 0 for unlimited (not recommended at scale).
-func (s *MessageStore) DrainRetries(maxAge time.Duration, limit int) ([]*PendingDeliver, error) {
-	upperKey := []byte(fmt.Sprintf("retry:%020d:", time.Now().UnixNano()))
-	staleThreshold := time.Now().Add(-maxAge)
+// storedDeliver is an entry of the queue of receipts and MO.
+type storedDeliver struct {
+	key string
+	PendingDeliver
+}
 
-	iter, err := s.db.NewIter(&pebble.IterOptions{
-		LowerBound: []byte("retry:"),
-		UpperBound: upperKey,
+// StoredDelivers returns the receipts and MO that take accepts, oldest first,
+// and removes those older than maxAge. The entries stay in the store until
+// DropDeliver.
+func (s *MessageStore) StoredDelivers(maxAge time.Duration, take func(*storedDeliver) bool) ([]*storedDeliver, error) {
+	stale := time.Now().Add(-maxAge)
+	var out, old []*storedDeliver
+	err := s.ScanPrefix("retry:", func(key string, data []byte) error {
+		d := &storedDeliver{key: key}
+		if err := json.Unmarshal(data, &d.PendingDeliver); err != nil {
+			return nil
+		}
+		switch {
+		case d.EnqueuedAt.Before(stale):
+			old = append(old, d)
+		case take(d):
+			out = append(out, d)
+		}
+		return nil
 	})
-	if err != nil {
-		return nil, fmt.Errorf("create retry iterator: %w", err)
-	}
-	defer func() { _ = iter.Close() }()
-
-	var results []*PendingDeliver
-	var drained []string
-	batch := s.db.NewBatch()
-	defer func() { _ = batch.Close() }()
-	deleted := 0
-
-	for iter.First(); iter.Valid(); iter.Next() {
-		if limit > 0 && deleted >= limit {
-			break
+	for _, d := range old {
+		if err := s.DropDeliver(d); err != nil {
+			return out, err
 		}
-
-		var pending PendingDeliver
-		val, err := iter.ValueAndErr()
-		if err != nil {
-			continue
-		}
-		if err := json.Unmarshal(val, &pending); err != nil {
-			continue
-		}
-		keyCopy := make([]byte, len(iter.Key()))
-		copy(keyCopy, iter.Key())
-		_ = batch.Delete(keyCopy, pebble.NoSync)
-		deleted++
-		drained = append(drained, pending.TargetConnID)
-
-		// Discard entries that are too old to retry.
-		if pending.EnqueuedAt.Before(staleThreshold) {
-			continue
-		}
-		results = append(results, &pending)
 	}
+	return out, err
+}
 
-	if err := batch.Commit(pebble.NoSync); err != nil {
-		return nil, fmt.Errorf("commit retry drain batch: %w", err)
+// DropDeliver removes an entry of StoredDelivers. One that is gone already, for
+// example because it expired while its client was answering, is not counted
+// again.
+func (s *MessageStore) DropDeliver(d *storedDeliver) error {
+	s.dropMu.Lock()
+	defer s.dropMu.Unlock()
+	_, closer, err := s.db.Get([]byte(d.key))
+	if errors.Is(err, pebble.ErrNotFound) {
+		return nil
+	} else if err != nil {
+		return err
 	}
-	s.retryCount.Add(int64(-deleted))
-	for _, conn := range drained {
-		s.accounts.add(conn, queueReceipts, -1)
+	_ = closer.Close()
+	if err := s.db.Delete([]byte(d.key), pebble.NoSync); err != nil {
+		return err
 	}
-
-	return results, nil
+	s.retryCount.Add(-1)
+	s.accounts.add(d.TargetConnID, queueReceipts, -1)
+	return nil
 }
 
 // retryKeys returns the keys of a queued submit: its place in the queue, by
