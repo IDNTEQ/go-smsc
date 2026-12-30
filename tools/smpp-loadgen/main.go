@@ -84,6 +84,7 @@ type resultSummary struct {
 	MaxInFlight        int64            `json:"max_in_flight"`
 	DLRReceived        int64            `json:"dlr_received"`
 	DLRUnknown         int64            `json:"dlr_unknown"`
+	DLRRepeated        int64            `json:"dlr_repeated"`
 	MOReceived         int64            `json:"mo_received"`
 	SubmitTPS          float64          `json:"submit_tps"`
 	DLRTPS             float64          `json:"dlr_tps"`
@@ -98,21 +99,27 @@ type resultSummary struct {
 	ArtifactsDir       string           `json:"artifacts_dir"`
 }
 
+// message is what was seen of one message ID; zero = not yet.
+type message struct{ submitted, receipt time.Time }
+
 type loadGenerator struct {
 	cfg         loadgenConfig
 	logger      *zap.Logger
 	pool        *smpp.Pool
 	startedAt   time.Time
 	submitTime  time.Duration // from the first submit to the last
+	respTime    time.Duration // from the first submit to the last response
 	submitLat   latencyStats
 	dlrLat      latencyStats
 	corrMu      sync.Mutex
-	corr        map[string]time.Time // msgID -> time of the submit or, if it came first, of the receipt
+	corr        map[string]*message // by message ID
+	lastDLR     time.Time           // under corrMu
 	attempts    atomic.Int64
 	success     atomic.Int64
 	failures    atomic.Int64
 	dlrReceived atomic.Int64
 	dlrUnknown  atomic.Int64
+	dlrRepeated atomic.Int64
 	moReceived  atomic.Int64
 	inFlight    atomic.Int64
 	maxInFlight atomic.Int64
@@ -221,7 +228,7 @@ func (lg *loadGenerator) run(ctx context.Context) error {
 		SubmitTimeout:    60 * time.Second,
 	}
 
-	lg.pool = smpp.NewPool(smppCfg, poolCfg, func(d *smpp.Deliver) error { return lg.handleDeliver(d.SourceAddr, d.DestAddr, d.ESMClass, d.Payload) }, lg.logger.Named("pool"))
+	lg.pool = smpp.NewPool(smppCfg, poolCfg, lg.handleDeliver, lg.logger.Named("pool"))
 	if err := lg.pool.Connect(ctx); err != nil {
 		return err
 	}
@@ -282,6 +289,8 @@ func (lg *loadGenerator) runSubmits(ctx context.Context) error {
 		}()
 	}
 	lg.submitTime = time.Since(lg.startedAt)
+	wg.Wait()
+	lg.respTime = time.Since(lg.startedAt)
 	return nil
 }
 
@@ -328,41 +337,53 @@ func (lg *loadGenerator) submit(i int, payload []byte) {
 }
 
 // correlate pairs a submit with its receipt. Either can be seen first, because
-// the response and the receipt are handled by different goroutines.
+// the response and the receipt are handled by different goroutines. A receipt
+// that comes again is counted apart.
 func (lg *loadGenerator) correlate(msgID string, at time.Time, isSubmit bool) {
 	lg.corrMu.Lock()
 	defer lg.corrMu.Unlock()
-	other, ok := lg.corr[msgID]
-	if !ok {
-		if lg.corr == nil {
-			lg.corr = map[string]time.Time{}
-		}
-		lg.corr[msgID] = at
-		if !isSubmit {
-			lg.dlrUnknown.Add(1)
-		}
-		return
+	if lg.corr == nil {
+		lg.corr = map[string]*message{}
 	}
-	delete(lg.corr, msgID)
-	if isSubmit {
+	m := lg.corr[msgID]
+	if m == nil {
+		m = &message{}
+		lg.corr[msgID] = m
+	}
+	switch {
+	case isSubmit:
+		m.submitted = at
+		if m.receipt.IsZero() {
+			return
+		}
 		lg.dlrUnknown.Add(-1)
+	case !m.receipt.IsZero():
+		lg.dlrRepeated.Add(1)
+		return
+	default:
+		m.receipt = at
+		if m.submitted.IsZero() {
+			lg.dlrUnknown.Add(1)
+			return
+		}
 	}
-	lg.dlrLat.Add(at.Sub(other).Abs())
+	if m.receipt.After(lg.lastDLR) {
+		lg.lastDLR = m.receipt
+	}
+	lg.dlrLat.Add(m.receipt.Sub(m.submitted))
 	lg.dlrReceived.Add(1)
 }
 
-func (lg *loadGenerator) handleDeliver(sourceAddr, destAddr string, esmClass byte, payload []byte) error {
-	if smpp.IsDLR(esmClass) {
-		receipt := smpp.ParseDLRReceipt(string(payload))
-		if receipt == nil {
-			lg.dlrUnknown.Add(1)
-			return nil
-		}
-		lg.correlate(receipt.MessageID, time.Now(), false)
+func (lg *loadGenerator) handleDeliver(d *smpp.Deliver) error {
+	if !smpp.IsDLR(d.ESMClass) {
+		lg.moReceived.Add(1)
 		return nil
 	}
-
-	lg.moReceived.Add(1)
+	if id := d.ReceiptMessageID(); id != "" {
+		lg.correlate(id, time.Now(), false)
+	} else {
+		lg.dlrUnknown.Add(1)
+	}
 	return nil
 }
 
@@ -381,12 +402,17 @@ func (lg *loadGenerator) buildSummary() resultSummary {
 	submitVals := lg.submitLat.Snapshot()
 	dlrVals := lg.dlrLat.Snapshot()
 
-	totalSecs := finished.Sub(lg.startedAt).Seconds()
 	submitTPS := 0.0
+	if lg.respTime > 0 {
+		submitTPS = float64(lg.success.Load()) / lg.respTime.Seconds()
+	}
+	// until the last receipt, not the end of the wait for missing ones
+	lg.corrMu.Lock()
+	dlrTime := lg.lastDLR.Sub(lg.startedAt)
+	lg.corrMu.Unlock()
 	dlrTPS := 0.0
-	if totalSecs > 0 {
-		submitTPS = float64(lg.success.Load()) / totalSecs
-		dlrTPS = float64(lg.dlrReceived.Load()) / totalSecs
+	if dlrTime > 0 {
+		dlrTPS = float64(lg.dlrReceived.Load()) / dlrTime.Seconds()
 	}
 
 	offeredTPS := 0.0
@@ -413,6 +439,7 @@ func (lg *loadGenerator) buildSummary() resultSummary {
 		MaxInFlight:        lg.maxInFlight.Load(),
 		DLRReceived:        lg.dlrReceived.Load(),
 		DLRUnknown:         lg.dlrUnknown.Load(),
+		DLRRepeated:        lg.dlrRepeated.Load(),
 		MOReceived:         lg.moReceived.Load(),
 		SubmitTPS:          submitTPS,
 		DLRTPS:             dlrTPS,
@@ -452,7 +479,7 @@ func (lg *loadGenerator) writeArtifacts(summary resultSummary) error {
 	header := []string{
 		"started_at", "finished_at", "target_host", "target_port", "connections", "window_size",
 		"rate_tps", "messages_requested", "payload_size", "register_dlr", "submit_attempts",
-		"submit_success", "submit_failures", "dlr_received", "dlr_unknown", "mo_received",
+		"submit_success", "submit_failures", "dlr_received", "dlr_unknown", "dlr_repeated", "mo_received",
 		"submit_tps", "dlr_tps", "submit_latency_p50_ms", "submit_latency_p95_ms",
 		"submit_latency_p99_ms", "submit_latency_max_ms", "dlr_latency_p50_ms",
 		"dlr_latency_p95_ms", "dlr_latency_p99_ms", "dlr_latency_max_ms",
@@ -473,6 +500,7 @@ func (lg *loadGenerator) writeArtifacts(summary resultSummary) error {
 		fmt.Sprintf("%d", summary.SubmitFailures),
 		fmt.Sprintf("%d", summary.DLRReceived),
 		fmt.Sprintf("%d", summary.DLRUnknown),
+		fmt.Sprintf("%d", summary.DLRRepeated),
 		fmt.Sprintf("%d", summary.MOReceived),
 		fmt.Sprintf("%.2f", summary.SubmitTPS),
 		fmt.Sprintf("%.2f", summary.DLRTPS),

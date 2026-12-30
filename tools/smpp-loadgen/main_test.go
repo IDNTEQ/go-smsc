@@ -11,6 +11,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/idnteq/go-smsc/mocksmsc"
+	"github.com/idnteq/go-smsc/smpp"
 )
 
 func TestLoadConfig_ReportsEveryBadValue(t *testing.T) {
@@ -39,10 +40,37 @@ func TestCorrelate_EitherOrder(t *testing.T) {
 	if lg.dlrReceived.Load() != 2 || lg.dlrUnknown.Load() != 0 {
 		t.Fatalf("received %d, unknown %d", lg.dlrReceived.Load(), lg.dlrUnknown.Load())
 	}
+	lg.correlate("a", t0.Add(2*time.Second), false)
+	lg.correlate("a", t0.Add(3*time.Second), false)
+	if lg.dlrReceived.Load() != 2 || lg.dlrUnknown.Load() != 0 || lg.dlrRepeated.Load() != 2 {
+		t.Fatalf("a repeated receipt counts as received %d, unknown %d, repeated %d", lg.dlrReceived.Load(), lg.dlrUnknown.Load(), lg.dlrRepeated.Load())
+	}
 	for _, d := range lg.dlrLat.Snapshot() {
 		if d != time.Second {
 			t.Errorf("latency %v, want 1s", d)
 		}
+	}
+}
+
+// Some SMSCs name the message only in receipted_message_id.
+func TestHandleDeliver_IDInTLV(t *testing.T) {
+	lg := &loadGenerator{}
+	t0 := time.Now()
+	lg.startedAt, lg.respTime = t0, time.Second
+	lg.success.Store(1)
+	lg.correlate("77", t0, true)
+	tlvs := smpp.TLVSet{}
+	tlvs.SetString(smpp.TagReceiptedMessageID, "77")
+	if err := lg.handleDeliver(&smpp.Deliver{ESMClass: 0x04, TLVs: tlvs}); err != nil {
+		t.Fatal(err)
+	}
+	if lg.dlrReceived.Load() != 1 || lg.dlrUnknown.Load() != 0 {
+		t.Fatalf("received %d, unknown %d", lg.dlrReceived.Load(), lg.dlrUnknown.Load())
+	}
+	// however long the wait for receipts takes
+	lg.startedAt = t0.Add(-time.Minute)
+	if r := lg.buildSummary(); r.SubmitTPS != 1 {
+		t.Fatalf("submit_tps %v, want 1", r.SubmitTPS)
 	}
 }
 
