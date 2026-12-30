@@ -399,7 +399,7 @@ func TestAdminSessions_Kick(t *testing.T) {
 	store := openTestStore(t)
 	metrics := newTestMetrics()
 	router := NewRouter(store, metrics, Config{}, logger)
-	srv := NewServer(Config{}, metrics, logger)
+	srv := NewServer(Config{}, nil, metrics, logger)
 	us := NewAdminUserStore(store, []byte("test-jwt-secret"))
 	_ = us.Create("otto", "a-long-password", RoleOperator)
 	tok, _ := us.generateJWT("otto", RoleOperator)

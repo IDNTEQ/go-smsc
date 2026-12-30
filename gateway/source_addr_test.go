@@ -52,8 +52,8 @@ func TestPoolManager_SourceAddrTONNPI(t *testing.T) {
 			Connections: 1}); err != nil {
 			t.Fatalf("add %s: %v", name, err)
 		}
-		pool, _ := pm.Get(name)
-		resp, err := pool.Submit(&smpp.SubmitRequest{MSISDN: "99910000096", DestTON: 1, DestNPI: 1, Payload: []byte("hi")})
+		sub, _ := pm.GetSubmitter(name)
+		resp, err := sub.(*SMPPSubmitter).pool.Submit(&smpp.SubmitRequest{MSISDN: "99910000096", DestTON: 1, DestNPI: 1, Payload: []byte("hi")})
 		if err != nil || resp.Error != nil {
 			t.Fatalf("%s: submit: %v %+v", name, err, resp)
 		}
@@ -79,6 +79,9 @@ func TestPoolConfig_SourceAddrJSON(t *testing.T) {
 	if err := json.Unmarshal([]byte(`{"source_addr_ton":256}`), &cfg); err == nil {
 		t.Fatal("TON 256 accepted")
 	}
+	if err := json.Unmarshal([]byte(`{"source_addr_npi":"x"}`), &cfg); err == nil {
+		t.Fatal("NPI x accepted")
+	}
 }
 
 // TestBuildSubmitSMBody_SourceTONNPI: the REST API's submit_sm sends a
@@ -100,20 +103,6 @@ func TestBuildSubmitSMBody_SourceTONNPI(t *testing.T) {
 		}
 		if src, _ := ParseSubmitSMAddresses(body); src != tc.addr {
 			t.Errorf("from %q: source_addr %q, want %q", tc.from, src, tc.addr)
-		}
-	}
-}
-
-func TestParseAddrByte(t *testing.T) {
-	if v, err := ParseAddrByte("TON", ""); v != nil || err != nil {
-		t.Fatalf("empty: %v %v", v, err)
-	}
-	if v, err := ParseAddrByte("TON", "2"); err != nil || *v != 2 {
-		t.Fatalf("2: %v %v", v, err)
-	}
-	for _, bad := range []string{"256", "-1", "x"} {
-		if _, err := ParseAddrByte("TON", bad); err == nil {
-			t.Errorf("%q accepted", bad)
 		}
 	}
 }

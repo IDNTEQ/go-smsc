@@ -28,7 +28,6 @@ export default function sessions(ctx) {
       { key: "current_tps", label: "Per second", align: "right", sort: true },
       { key: "in_flight", label: "In flight", align: "right", sort: true },
       { key: "total_submits", label: "Submitted", align: "right", render: (c) => k.num(c.total_submits), sort: true },
-      { key: "has_config", label: "Account", render: (c) => (c.has_config ? k.dim("configured") : k.chip("unknown", "no account")), wide: true },
     ],
     actions: ctx.can("operator") ? (c) => k.button("Kick", () => kickSession(c.id, reload), { small: true, tone: "danger" }) : undefined,
   }), 5000);

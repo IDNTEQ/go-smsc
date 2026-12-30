@@ -6,6 +6,7 @@ import { idleDevice } from "../../widgets.js";
 export default function dashboard(ctx) {
   const base = productBase();
   const w = (tag) => h(tag, { base, instance: "" });
+  const setup = h("div"); // what a new gateway still lacks
   const tiles = h("div");
   const picked = h("div", { class: "kit-stack" });
   const orbit = w("idnteq-smsc-orbit");
@@ -16,6 +17,7 @@ export default function dashboard(ctx) {
       title: "Session orbit",
       lede: "go-smsc with only systems around it: ESMEs above, next-hop network elements below. Each ring fills with its rate or open window; the tower shows the queue. Select a ring for its details.",
     }),
+    setup,
     tiles,
     h("div", { class: "kit-cols smsc-dash" },
       k.panel({ title: "Sessions", class: "smsc-orbit" }, orbit),
@@ -69,6 +71,13 @@ export default function dashboard(ctx) {
     snap = d;
     if (d.core && !core.firstChild) core.replaceChildren(k.panel({ title: "5G core", actions: h("a", { href: k.href("5g") }, "5G core ›") }, h("idnteq-smsc-core", { base, instance: d.instance ?? "" })));
     for (const el of ctx.main.querySelectorAll("[instance='']")) el.setAttribute("instance", d.instance ?? "");
+    const missing = d.setup ?? [];
+    setup.replaceChildren(...(missing.length ? [
+      k.alertBox(missing.includes("no_pools")
+        ? "No next-hop pool is connected. Messages cannot be sent on: they get a failure receipt after their retries."
+        : "There is no MT route. Messages cannot be sent on: they get a failure receipt after their retries."),
+      h("p", {}, missing.includes("no_pools") ? h("a", { href: k.href("pools") }, "Add a pool ›") : h("a", { href: k.href("routes") }, "Add a route ›")),
+    ] : []));
     const q = d.queue ?? {};
     const els = d.elements ?? [];
     const hops = els.filter((e) => !idleDevice(e));

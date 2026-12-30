@@ -42,7 +42,7 @@ func TestMandatoryBodyLen_DeliverSMResp(t *testing.T) {
 }
 
 func TestMandatoryBodyLen_BindTransceiver(t *testing.T) {
-	body := EncodeBindTransceiver("test_user", "secret", "")
+	body := EncodeBind(BindTransceiver, "test_user", "secret", "", 0x34)
 	got := MandatoryBodyLen(CmdBindTransceiver, body)
 	if got != len(body) {
 		t.Errorf("MandatoryBodyLen(bind_transceiver) = %d, want %d", got, len(body))
@@ -50,7 +50,7 @@ func TestMandatoryBodyLen_BindTransceiver(t *testing.T) {
 }
 
 func TestMandatoryBodyLen_BindTransmitter(t *testing.T) {
-	body := EncodeBindTransceiver("tx_user", "pass", "type1")
+	body := EncodeBind(BindTransmitter, "tx_user", "pass", "type1", 0x34)
 	got := MandatoryBodyLen(CmdBindTransmitter, body)
 	if got != len(body) {
 		t.Errorf("MandatoryBodyLen(bind_transmitter) = %d, want %d", got, len(body))
@@ -58,7 +58,7 @@ func TestMandatoryBodyLen_BindTransmitter(t *testing.T) {
 }
 
 func TestMandatoryBodyLen_BindReceiver(t *testing.T) {
-	body := EncodeBindTransceiver("rx_user", "pass", "")
+	body := EncodeBind(BindReceiver, "rx_user", "pass", "", 0x34)
 	got := MandatoryBodyLen(CmdBindReceiver, body)
 	if got != len(body) {
 		t.Errorf("MandatoryBodyLen(bind_receiver) = %d, want %d", got, len(body))
@@ -131,7 +131,7 @@ func TestMandatoryBodyLen_TruncatedSubmitSM(t *testing.T) {
 }
 
 func TestMandatoryBodyLen_TruncatedBind(t *testing.T) {
-	full := EncodeBindTransceiver("user", "pass", "type")
+	full := EncodeBind(BindTransceiver, "user", "pass", "type", 0x34)
 	// Truncate before the end.
 	for _, n := range []int{0, 1, 5, len(full) - 2, len(full) - 1} {
 		if n > len(full) {

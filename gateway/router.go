@@ -61,7 +61,6 @@ type Router struct {
 	deliveryState
 	rejected        *rejectedSubmits // permanent refusals waiting for the SMSC's failure receipt
 	server          *Server
-	southbound      Submitter
 	poolManager     *PoolManager
 	mtRoutes        *MTRouteTable
 	moRoutes        *MORouteTable
@@ -116,8 +115,8 @@ type Router struct {
 	totalThrottled atomic.Int64
 }
 
-// NewRouter creates a router instance. Server and southbound pool are set
-// after construction via SetServer/SetSouthbound to break circular deps.
+// NewRouter creates a router instance. The server and the pools are set after
+// construction via SetServer and SetPoolManager to break circular deps.
 func NewRouter(store *MessageStore, metrics *Metrics, cfg Config, logger *zap.Logger) *Router {
 	queueSize := cfg.ForwardQueueSize
 	if queueSize <= 0 {
@@ -184,10 +183,10 @@ func (r *Router) SetSettings(s *SettingsStore) {
 
 // accountCost is the cost_per_sms of an ESME account, 0 for none.
 func (r *Router) accountCost(account string) float64 {
-	if r.server == nil || r.server.connConfigStore == nil {
+	if r.server == nil || r.server.accounts == nil {
 		return 0
 	}
-	cfg, err := r.server.connConfigStore.Get(account)
+	cfg, err := r.server.accounts.Get(account)
 	if err != nil || cfg == nil {
 		return 0
 	}
@@ -217,20 +216,7 @@ func (r *Router) SetServer(s *Server) {
 	r.server = s
 }
 
-// SetSouthbound sets the southbound SMPP pool.
-// This is the backward-compatible path: when no route table is configured,
-// the southbound pool is used as the fallback for all outbound submits.
-func (r *Router) SetSouthbound(pool *smpp.Pool) {
-	r.southbound = NewSMPPSubmitter(pool)
-}
-
-// SetSouthboundSubmitter sets the southbound submitter directly.
-// Use this when setting a gRPC bind or a pre-wrapped SMPPSubmitter.
-func (r *Router) SetSouthboundSubmitter(s Submitter) {
-	r.southbound = s
-}
-
-// SetPoolManager sets the multi-pool manager for route-based pool selection.
+// SetPoolManager sets the next hops the MT routes choose from.
 func (r *Router) SetPoolManager(pm *PoolManager) {
 	r.poolManager = pm
 	pm.onAlert = r.HandleAlert
@@ -498,38 +484,26 @@ func (r *Router) enqueueForward(t forwardTask) {
 		r.logger.Error("cannot store a message that waits for the forward queue", zap.String("gw_msg_id", t.msg.GwMsgID), zap.Error(err))
 	}
 	r.metrics.Stage.count(stageFailed)
-	r.sendSyntheticDLR(t.msg.ConnID, t.msg.GwMsgID, t.msg.MSISDN, t.msg.SourceAddr)
+	r.sendUndelivered(t.msg, "the forward queue is full and the message could not be stored")
 }
 
 // forwardSubmitRaw sends the raw submit_sm body byte-for-byte to the downstream
 // SMSC and stores the smscMsgID→gwMsgID mapping for DLR translation.
 // No PDU parsing or rebuilding — the body passes through unchanged.
 func (r *Router) forwardSubmitRaw(p *PendingSubmit) {
-	gwMsgID, connID, destAddr, sourceAddr, rawBody := p.GwMsgID, p.ConnID, p.MSISDN, p.SourceAddr, p.RawBody
-
-	// Try route table first, fall back to single pool.
 	p.tried = nil
-	sub, pol := r.resolveSouth(p)
-	switch sub {
-	case nil:
-	case r.southbound:
-		r.metrics.RouteResolutions.WithLabelValues("mt", "fallback").Inc()
-	default:
+	sub, pol, why := r.resolveSouth(p)
+	if why == nil {
 		r.metrics.RouteResolutions.WithLabelValues("mt", "routed").Inc()
 	}
 	if pol != nil {
-		r.sendHeld(sub, pol, p)
+		r.sendHeld(sub, pol, p, why)
 		return
 	}
 	if sub == nil {
-		r.logger.Error("no southbound pool available",
-			zap.String("gw_msg_id", gwMsgID),
-			zap.String("dest", destAddr),
-		)
-		r.metrics.RouteResolutions.WithLabelValues("mt", "no_route").Inc()
 		r.metrics.SubmitTotal.WithLabelValues("forward_error").Inc()
 		r.metrics.Stage.count(stageFailed)
-		r.enqueueSubmitRetryOrFail(gwMsgID, connID, destAddr, sourceAddr, rawBody, 0, false)
+		r.retryOrFail(p, why.reason, false)
 		return
 	}
 	r.forwardPlain(sub, p)
@@ -550,7 +524,7 @@ func (r *Router) forwardPlain(sub Submitter, p *PendingSubmit) {
 			zap.Error(err),
 		)
 		r.metrics.SubmitTotal.WithLabelValues("forward_error").Inc()
-		r.enqueueSubmitRetryOrFail(gwMsgID, connID, destAddr, sourceAddr, rawBody, p.RetryCount, false)
+		r.retryOrFail(p, err.Error(), false)
 		return
 	}
 
@@ -566,7 +540,7 @@ func (r *Router) forwardPlain(sub Submitter, p *PendingSubmit) {
 			r.awaitRejectReceipt(gwMsgID, connID, destAddr, sourceAddr, se.Status)
 			return
 		}
-		r.enqueueSubmitRetryOrFail(gwMsgID, connID, destAddr, sourceAddr, rawBody, p.RetryCount, bp)
+		r.retryOrFail(p, resp.Error.Error(), bp)
 		return
 	}
 
@@ -1099,48 +1073,47 @@ func (r *Router) TotalForwarded() int64 { return r.totalForwarded.Load() }
 // TotalThrottled returns the total number of throttled submits since start.
 func (r *Router) TotalThrottled() int64 { return r.totalThrottled.Load() }
 
-// enqueueSubmitRetryOrFail either queues a failed submit for retry, or sends
-// a synthetic failure DLR if retries are exhausted. This ensures the engine
-// always learns about delivery failures — without this, cards would stay
-// stuck in awaiting_dlr forever. noOutcome: the last attempt counted no stage
-// outcome (back-pressure), so giving up counts it as failed.
-func (r *Router) enqueueSubmitRetryOrFail(gwMsgID, connID, destAddr, sourceAddr string, rawBody []byte, retryCount int, noOutcome bool) {
-	if r.maxSubmitRetries > 0 && retryCount < r.maxSubmitRetries && r.store != nil {
+// retryOrFail queues a failed submit for its next attempt, or ends it with a
+// failure receipt when its retries are used up, so that the engine always
+// learns about a failure. reason is why the last attempt failed; it is kept in
+// the message log. noOutcome: that attempt counted no stage outcome
+// (back-pressure), so giving up counts it as failed.
+func (r *Router) retryOrFail(p *PendingSubmit, reason string, noOutcome bool) {
+	if p.RetryCount < r.maxSubmitRetries && r.store != nil {
 		err := r.store.EnqueueSubmitRetry(&PendingSubmit{
-			GwMsgID:    gwMsgID,
-			ConnID:     connID,
-			MSISDN:     destAddr,
-			SourceAddr: sourceAddr,
-			RawBody:    rawBody,
-			RetryCount: retryCount + 1,
+			GwMsgID:    p.GwMsgID,
+			ConnID:     p.ConnID,
+			MSISDN:     p.MSISDN,
+			SourceAddr: p.SourceAddr,
+			RawBody:    p.RawBody,
+			RetryCount: p.RetryCount + 1,
 			EnqueuedAt: time.Now().Add(r.submitRetryDelay), // when it is due
 		})
 		if err == nil {
+			_ = r.store.UpdateMessageLog(p.GwMsgID, func(e *MessageLogEntry) { e.Reason = reason })
 			r.logger.Debug("submit queued for retry",
-				zap.String("gw_msg_id", gwMsgID),
-				zap.Int("retry", retryCount+1),
+				zap.String("gw_msg_id", p.GwMsgID),
+				zap.Int("retry", p.RetryCount+1),
 				zap.Int("max", r.maxSubmitRetries),
 			)
 			return
 		}
-		r.logger.Error("cannot store a message for its next attempt", zap.String("gw_msg_id", gwMsgID), zap.Error(err))
+		r.logger.Error("cannot store a message for its next attempt", zap.String("gw_msg_id", p.GwMsgID), zap.Error(err))
 	}
 
-	// Retries exhausted — send synthetic failure DLR to the engine.
 	if noOutcome {
 		r.metrics.Stage.count(stageFailed)
 	}
-	r.sendSyntheticDLR(connID, gwMsgID, destAddr, sourceAddr)
+	r.sendUndelivered(p, reason)
 }
 
-// sendSyntheticDLR generates a failure DLR deliver_sm back to the engine so
-// the card transitions out of awaiting_dlr. The DLR receipt uses the gateway
-// message ID that the engine received in submit_sm_resp.
-func (r *Router) sendSyntheticDLR(connID, gwMsgID, destAddr, sourceAddr string) {
-	r.sendSyntheticDLRWithErr(connID, gwMsgID, destAddr, sourceAddr, "001")
+// sendUndelivered ends a message with an UNDELIV receipt.
+func (r *Router) sendUndelivered(p *PendingSubmit, reason string) {
+	r.sendFinalReceipt(p.ConnID, p.GwMsgID, p.MSISDN, p.SourceAddr, finalReceipt{Stat: "UNDELIV", Err: "001", Reason: reason})
 }
 
-// sendSyntheticDLRWithErr is sendSyntheticDLR with the receipt's err field.
+// sendSyntheticDLRWithErr sends the receipt of a submit the SMSC refused. It
+// uses the gateway message id the engine received in submit_sm_resp.
 func (r *Router) sendSyntheticDLRWithErr(connID, gwMsgID, destAddr, sourceAddr, errCode string) {
 	r.sendFinalReceipt(connID, gwMsgID, destAddr, sourceAddr, finalReceipt{Stat: "UNDELIV", Err: errCode})
 }
@@ -1253,9 +1226,9 @@ func (r *Router) drainSubmitRetries(ctx context.Context) bool {
 	return len(pending) == submitRetryBatch
 }
 
-// sendHeld sends a message to a pool with a delivery policy, or holds it on if
-// the pool is down.
-func (r *Router) sendHeld(sub Submitter, pol *DeliveryPolicy, p *PendingSubmit) {
+// sendHeld sends a message under a delivery policy, or holds it on if there
+// is no way south now (why).
+func (r *Router) sendHeld(sub Submitter, pol *DeliveryPolicy, p *PendingSubmit, why *noWay) {
 	if sub != nil {
 		r.deliverSouth(sub, pol, p)
 		return
@@ -1263,28 +1236,25 @@ func (r *Router) sendHeld(sub Submitter, pol *DeliveryPolicy, p *PendingSubmit) 
 	r.metrics.Stage.count(stageFailed)
 	p.AwaitHandset = false
 	p.setDeadline(pol)
-	r.holdSubmit(p, unroutedDelay, "no connection to the SMSC", false)
+	r.holdSubmit(p, unroutedDelay, why.reason, false)
 }
 
 // retrySubmit sends one queued submit south again.
 func (r *Router) retrySubmit(p *PendingSubmit) {
 	r.metrics.SubmitRetryTotal.Inc()
 
-	// Try route table first, fall back to single pool.
 	p.tried = nil
-	sub, pol := r.resolveSouth(p)
+	sub, pol, why := r.resolveSouth(p)
 	if pol == nil && !p.Deadline.IsZero() {
-		// The message was held by a delivery policy and its route has changed
-		// since. An unknown outcome still must not lead to a second copy.
-		pol = defaultPolicy
+		pol = r.keepHeld(p, why)
 	}
 	if pol != nil {
-		r.sendHeld(sub, pol, p)
+		r.sendHeld(sub, pol, p, why)
 		return
 	}
 	if sub == nil {
 		r.metrics.Stage.count(stageFailed)
-		r.enqueueSubmitRetryOrFail(p.GwMsgID, p.ConnID, p.MSISDN, p.SourceAddr, p.RawBody, p.RetryCount, false)
+		r.retryOrFail(p, why.reason, false)
 		return
 	}
 
@@ -1299,7 +1269,13 @@ func (r *Router) retrySubmit(p *PendingSubmit) {
 	}
 	if err != nil || resp.Error != nil {
 		// Still failing: retry or give up.
-		r.enqueueSubmitRetryOrFail(p.GwMsgID, p.ConnID, p.MSISDN, p.SourceAddr, p.RawBody, p.RetryCount, bp)
+		reason := ""
+		if err != nil {
+			reason = err.Error()
+		} else {
+			reason = resp.Error.Error()
+		}
+		r.retryOrFail(p, reason, bp)
 		return
 	}
 

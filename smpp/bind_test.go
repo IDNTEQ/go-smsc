@@ -201,24 +201,3 @@ func TestEncodeBind_Roundtrip(t *testing.T) {
 		}
 	}
 }
-
-// =============================================================================
-// EncodeBindTransceiver wrapper compatibility
-// =============================================================================
-
-func TestEncodeBindTransceiver_WrapperCompatibility(t *testing.T) {
-	// EncodeBindTransceiver should produce the same output as
-	// EncodeBind(BindTransceiver, ..., 0x34).
-	wrapper := EncodeBindTransceiver("user1", "pass1", "type1")
-	direct := EncodeBind(BindTransceiver, "user1", "pass1", "type1", 0x34)
-
-	if len(wrapper) != len(direct) {
-		t.Fatalf("lengths differ: wrapper=%d, direct=%d", len(wrapper), len(direct))
-	}
-	for i := range wrapper {
-		if wrapper[i] != direct[i] {
-			t.Errorf("byte[%d] differs: wrapper=0x%02X, direct=0x%02X", i, wrapper[i], direct[i])
-			break
-		}
-	}
-}

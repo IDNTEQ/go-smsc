@@ -37,7 +37,8 @@ const (
 	defaultResponseTimeout = 2 * time.Minute
 	// throttleDelay is the wait after "too many messages in progress".
 	throttleDelay = 5 * time.Second
-	// unroutedDelay is the wait when the pool of a held message is down.
+	// unroutedDelay is the wait when a held message has no way south: its pool
+	// is down or no route matches.
 	unroutedDelay = 30 * time.Second
 	// alertSpread is the time over which messages are spread after an alert.
 	alertSpread = 10 * time.Second
@@ -49,9 +50,14 @@ const (
 	maxForwardWorkers = 20000
 )
 
-// defaultPolicy applies to a held message whose route has changed to a pool
-// without a policy.
-var defaultPolicy = (&SouthboundPoolConfig{ResponseAfterDelivery: true}).policy()
+// heldPolicy is the delivery policy of a held message whose route no longer
+// leads to a pool with one of its own (keepHeld): the default schedule, up to
+// the deadline the message already has.
+var heldPolicy = func() *DeliveryPolicy {
+	p := (&SouthboundPoolConfig{ResponseAfterDelivery: true}).policy()
+	p.ReceiptLater = true
+	return p
+}()
 
 var defaultRetrySchedule = []int{60, 120, 300, 600, 1800, 3600}
 
@@ -63,6 +69,9 @@ type DeliveryPolicy struct {
 	MaxAge        time.Duration
 	AlertFallback time.Duration
 	Timeout       time.Duration
+	// ReceiptLater: the pool is an SMSC that answers before the delivery and
+	// reports the result in a receipt (heldPolicy). It is not asked for alerts.
+	ReceiptLater bool
 }
 
 // policy returns the pool's delivery policy, nil for an SMSC that answers
@@ -175,7 +184,10 @@ func deliveryOutcome(resp *smpp.SubmitResponse, err error) (outcome, *smpp.Statu
 func (r *Router) deliverSouth(sub Submitter, pol *DeliveryPolicy, p *PendingSubmit) {
 	// The alert request is this pool's (or the message's, or the account's):
 	// p keeps the body as submitted, so another pool decides anew.
-	body := r.withAlertRequest(p, pol)
+	body := p.RawBody
+	if !pol.ReceiptLater {
+		body = r.withAlertRequest(p, pol)
+	}
 	p.setDeadline(pol)
 	if time.Now().After(p.Deadline) {
 		r.metrics.Stage.count(stageFailed)
@@ -206,7 +218,7 @@ func (r *Router) deliverSouth(sub Submitter, pol *DeliveryPolicy, p *PendingSubm
 		}
 	}
 	defer release()
-	_ = r.metrics.Stage.attempt(resp, err, true, path) // back-pressure is outcomeThrottled below
+	_ = r.metrics.Stage.attempt(resp, err, !pol.ReceiptLater, path) // back-pressure is outcomeThrottled below
 	result, se := deliveryOutcome(resp, err)
 
 	if result == outcomeDelivered {
@@ -464,27 +476,58 @@ func (r *Router) nextSouth(p *PendingSubmit, reason string) (Submitter, *Deliver
 	return sub, r.poolManager.Policy(via.Pool), true
 }
 
-// resolveSouth finds the way south for a destination and records it in p
-// (route and pool, for the message log and the CDRs). If the pool that should
-// take the message is down, sub is nil and pol the policy of that pool.
-func (r *Router) resolveSouth(p *PendingSubmit) (sub Submitter, pol *DeliveryPolicy) {
-	dest := p.MSISDN
-	if r.poolManager == nil || r.mtRoutes == nil {
-		return r.southbound, nil
+// noWay says why a message cannot go south now.
+type noWay struct {
+	result string // result label of smscgw_route_resolutions_total and smscgw_held_route_changed_total
+	reason string // for the message log and the receipt's log entry
+}
+
+// resolveSouth finds the way south for a destination by the MT routes and
+// records it in p (route and pool, for the message log and the CDRs). Without
+// one, sub is nil, why says what is missing, and pol is the policy of the
+// route's pools: a message for a pool that is down waits under it.
+func (r *Router) resolveSouth(p *PendingSubmit) (sub Submitter, pol *DeliveryPolicy, why *noWay) {
+	var route *MTRoute
+	if r.poolManager != nil {
+		s, via, err := r.mtRoutes.resolveVia(p.MSISDN, r.poolManager, p.tried)
+		if err == nil {
+			p.Route, p.Pool = via.Route, via.Pool
+			return s, r.poolManager.Policy(via.Pool), nil
+		}
+		route = r.mtRoutes.Match(p.MSISDN)
 	}
-	if s, via, err := r.mtRoutes.resolveVia(dest, r.poolManager, p.tried); err == nil && s != nil {
-		p.Route, p.Pool = via.Route, via.Pool
-		return s, r.poolManager.Policy(via.Pool)
-	}
-	if r.southbound != nil {
-		return r.southbound, nil
-	}
-	for _, name := range r.mtRoutes.PoolsFor(dest) {
-		if pol = r.poolManager.Policy(name); pol != nil {
-			break
+	if route == nil {
+		why = &noWay{"no_route", "no MT route matches the destination"}
+	} else {
+		why = &noWay{"pool_down", "no pool of MT route " + route.Prefix + " is connected"}
+		for _, rp := range route.Pools {
+			if pol = r.poolManager.Policy(rp.Name); pol != nil {
+				break
+			}
 		}
 	}
-	return nil, pol
+	r.metrics.RouteResolutions.WithLabelValues("mt", why.result).Inc()
+	r.logger.Error("no way south for a message", zap.String("gw_msg_id", p.GwMsgID),
+		zap.String("dest", p.MSISDN), zap.String("reason", why.reason))
+	return nil, pol, why
+}
+
+// keepHeld returns the policy for a message that waits under a delivery policy
+// while its route no longer leads to a pool with one: an operator changed or
+// deleted the route or the pool. The message is not lost (it can have used up
+// the few retries of an ordinary submit long ago) and an unknown outcome does
+// not lead to a second copy. Every such attempt is logged and counted, because
+// it can also mean that a route was changed by mistake.
+func (r *Router) keepHeld(p *PendingSubmit, why *noWay) *DeliveryPolicy {
+	now := "pool_without_policy"
+	if why != nil {
+		now = why.result
+	}
+	r.metrics.HeldRouteChanged.WithLabelValues(now).Inc()
+	r.logger.Warn("the route of a held message changed: it keeps its deadline and the default retry schedule",
+		zap.String("gw_msg_id", p.GwMsgID), zap.String("dest", p.MSISDN), zap.String("route_now", now),
+		zap.String("pool", p.Pool), zap.Time("deadline", p.Deadline))
+	return heldPolicy
 }
 
 // retryHeld runs the due messages in the background: a delivery can take

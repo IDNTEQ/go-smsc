@@ -9,6 +9,7 @@ import (
 	"context"
 	"crypto/rand"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -32,8 +33,8 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
-	cfg := gateway.LoadConfig()
-	if err := cfg.Validate(); err != nil {
+	cfg, err := gateway.LoadConfig()
+	if err != nil {
 		logger.Fatal("invalid configuration", zap.Error(err))
 	}
 	if err := run(ctx, cfg, logger); err != nil {
@@ -95,13 +96,12 @@ func run(ctx context.Context, cfg gateway.Config, logger *zap.Logger) error {
 	router.SetPoolManager(poolManager)
 
 	// 6. Northbound server, wired to the router (not listening yet).
-	server := gateway.NewServer(cfg, metrics, logger.Named("server"))
+	connConfigStore := gateway.NewConnectionConfigStore(store)
+	server := gateway.NewServer(cfg, connConfigStore, metrics, logger.Named("server"))
 	server.SetRouter(router)
 	router.SetServer(server)
 
 	// Client accounts must exist before the listener accepts binds.
-	connConfigStore := gateway.NewConnectionConfigStore(store)
-	server.SetConnConfigStore(connConfigStore)
 	if created, err := gateway.BootstrapClients(connConfigStore, cfg.BootstrapClients); err != nil {
 		return err
 	} else if len(created) > 0 {
@@ -109,7 +109,10 @@ func run(ctx context.Context, cfg gateway.Config, logger *zap.Logger) error {
 	}
 
 	// MO routes decide where an MO goes, so they are loaded before the pools.
-	moRoutes, _ := routeConfig.LoadAllMORoutes()
+	moRoutes, err := routeConfig.LoadAllMORoutes()
+	if err != nil {
+		return fmt.Errorf("stored MO routes: %w", err)
+	}
 	router.SetMORoutes(moRoutes)
 
 	// Load persisted pool configs from Pebble and connect each.
@@ -159,9 +162,7 @@ func run(ctx context.Context, cfg gateway.Config, logger *zap.Logger) error {
 		defer fiveG.Stop()
 	}
 
-	// Bootstrap convenience: if no pools persisted in Pebble and GW_SMSC_HOST
-	// is configured, create a "default" pool via PoolManager so it gets
-	// persisted and can be managed via the admin UI afterwards.
+	// The bootstrap file adds pools that are not stored yet, routes and devices.
 	if cfg.BootstrapFile != "" {
 		res, err := gateway.ApplyBootstrapFile(ctx, cfg.BootstrapFile, poolManager, routeConfig, deviceStore)
 		if err != nil {
@@ -170,73 +171,43 @@ func run(ctx context.Context, cfg gateway.Config, logger *zap.Logger) error {
 		logger.Info("bootstrap file applied", zap.String("file", cfg.BootstrapFile),
 			zap.Strings("pools_created", res.PoolsCreated), zap.Strings("mt_routes", res.MTRoutes),
 			zap.Strings("devices", res.Devices))
-	} else if len(poolConfigs) == 0 && cfg.SMSCHost != "" {
-		sourceTON, err := gateway.ParseAddrByte("GW_SMSC_SOURCE_ADDR_TON", cfg.SMSCSourceAddrTON)
-		if err != nil {
-			return err
-		}
-		sourceNPI, err := gateway.ParseAddrByte("GW_SMSC_SOURCE_ADDR_NPI", cfg.SMSCSourceAddrNPI)
-		if err != nil {
-			return err
-		}
-		defaultPoolCfg := &gateway.SouthboundPoolConfig{
-			Name:             "default",
-			Host:             cfg.SMSCHost,
-			Port:             cfg.SMSCPort,
-			SystemID:         cfg.SMSCSystemID,
-			Password:         cfg.SMSCPassword,
-			SourceAddr:       cfg.SMSCSourceAddr,
-			SourceAddrTON:    sourceTON,
-			SourceAddrNPI:    sourceNPI,
-			Connections:      cfg.PoolConnections,
-			WindowSize:       cfg.PoolWindowSize,
-			BindMode:         cfg.BindMode,
-			InterfaceVersion: cfg.SMPPVersion,
-		}
-		if err := poolManager.Add(ctx, defaultPoolCfg); err != nil {
-			logger.Warn("bootstrap default pool failed (create pools via admin UI)",
-				zap.Error(err),
-			)
-		} else {
-			// Persist so subsequent startups load from Pebble.
-			if err := routeConfig.SavePoolConfig(defaultPoolCfg); err != nil {
-				logger.Warn("failed to persist bootstrap default pool config", zap.Error(err))
-			}
-			// Without a route the pool is never used: with a pool manager the
-			// router only submits through MT routes. Add a catch-all route to
-			// the bootstrap pool unless routes were configured already.
-			if existing, _ := routeConfig.LoadAllMTRoutes(); len(existing) == 0 {
-				defaultRoute := &gateway.MTRoute{
-					Prefix:   "*",
-					Strategy: "failover",
-					Pools:    []gateway.RoutePool{{Name: defaultPoolCfg.Name}},
-				}
-				if err := routeConfig.SaveMTRoute(defaultRoute); err != nil {
-					logger.Warn("failed to persist bootstrap default MT route", zap.Error(err))
-				} else {
-					logger.Info("bootstrap: created catch-all MT route to the default pool")
-				}
-			}
-			logger.Info("bootstrap: created default pool from env vars",
-				zap.String("host", cfg.SMSCHost),
-				zap.Int("port", cfg.SMSCPort),
-			)
-		}
-	} else if len(poolConfigs) == 0 {
-		logger.Info("No southbound pools configured — create pools via admin UI")
 	}
 	defer router.StopDeliveries() // after the pools are closed, before the store is
 	defer poolManager.Close()
 
 	// MT routes only steer submits, which arrive once the listener is open.
 	// They are loaded after the bootstrap, which can add some.
-	mtRoutes, _ := routeConfig.LoadAllMTRoutes()
+	mtRoutes, err := routeConfig.LoadAllMTRoutes()
+	if err != nil {
+		return fmt.Errorf("stored MT routes: %w", err)
+	}
 	router.SetMTRoutes(mtRoutes)
+	if missing := router.MissingSetup(); len(missing) > 0 {
+		logger.Warn("the gateway cannot send messages on yet: it needs a next-hop pool that is connected and an MT route. Add them in the admin UI (Next-hop pools, Routes), with the admin API or with GW_BOOTSTRAP_FILE",
+			zap.Strings("missing", missing))
+	}
 
 	// Before any new message can arrive.
 	if err := router.RecoverDeliveries(); err != nil {
 		logger.Error("cannot recover the deliveries that were in progress", zap.Error(err))
 	}
+
+	// The HTTP and metrics listeners: an address that is taken or a bad
+	// certificate stops the start. They serve once everything is in place.
+	httpTLS, err := gateway.LoadTLSConfig(cfg.HTTPTLSCertFile, cfg.HTTPTLSKeyFile)
+	if err != nil {
+		return fmt.Errorf("GW_HTTP_TLS_CERT, GW_HTTP_TLS_KEY: %w", err)
+	}
+	httpListener, err := net.Listen("tcp", cfg.HTTPAddr)
+	if err != nil {
+		return fmt.Errorf("GW_HTTP_ADDR: %w", err)
+	}
+	defer func() { _ = httpListener.Close() }()
+	metricsListener, err := net.Listen("tcp", cfg.MetricsAddr)
+	if err != nil {
+		return fmt.Errorf("GW_METRICS_ADDR: %w", err)
+	}
+	defer func() { _ = metricsListener.Close() }()
 
 	// 7. Start northbound listener
 	if err := server.Start(); err != nil {
@@ -314,63 +285,51 @@ func run(ctx context.Context, cfg gateway.Config, logger *zap.Logger) error {
 	go router.RunCallbackRetryLoop(ctx, 10*time.Second)
 
 	// Start HTTP server
+	httpServer := &http.Server{
+		Handler:      httpMux,
+		TLSConfig:    httpTLS,
+		ReadTimeout:  30 * time.Second,
+		WriteTimeout: 30 * time.Second,
+	}
 	go func() {
-		httpAddr := cfg.HTTPAddr
-		srv := &http.Server{
-			Addr:         httpAddr,
-			Handler:      httpMux,
-			ReadTimeout:  30 * time.Second,
-			WriteTimeout: 30 * time.Second,
+		serve := func() error { return httpServer.Serve(httpListener) }
+		if httpTLS != nil {
+			serve = func() error { return httpServer.ServeTLS(httpListener, "", "") }
 		}
-
-		// Use HTTP TLS if configured, fall back to SMPP TLS cert
-		certFile := cfg.HTTPTLSCertFile
-		keyFile := cfg.HTTPTLSKeyFile
-		if certFile == "" {
-			certFile = cfg.TLSCertFile
+		if err := serve(); err != nil && ctx.Err() == nil {
+			logger.Error("HTTP server error", zap.Error(err))
 		}
-		if keyFile == "" {
-			keyFile = cfg.TLSKeyFile
-		}
-
-		if certFile != "" && keyFile != "" {
-			logger.Info("HTTP server starting with TLS",
-				zap.String("addr", httpAddr),
-			)
-			if err := srv.ListenAndServeTLS(certFile, keyFile); err != nil && err != http.ErrServerClosed {
-				logger.Error("HTTP server error", zap.Error(err))
-			}
-		} else {
-			logger.Info("HTTP server starting",
-				zap.String("addr", httpAddr),
-			)
-			if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-				logger.Error("HTTP server error", zap.Error(err))
-			}
+	}()
+	// Requests end before the store closes; the live event streams are cut.
+	defer func() {
+		sctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if err := httpServer.Shutdown(sctx); err != nil {
+			_ = httpServer.Close()
 		}
 	}()
 
 	// 12. Prometheus metrics endpoint
+	metricsMux := http.NewServeMux()
+	metricsMux.Handle("/metrics", promhttp.Handler())
+	metricsServer := &http.Server{
+		Handler:      metricsMux,
+		ReadTimeout:  5 * time.Second,
+		WriteTimeout: 10 * time.Second,
+	}
 	go func() {
-		mux := http.NewServeMux()
-		mux.Handle("/metrics", promhttp.Handler())
-		srv := &http.Server{
-			Addr:         cfg.MetricsAddr,
-			Handler:      mux,
-			ReadTimeout:  5 * time.Second,
-			WriteTimeout: 10 * time.Second,
-		}
-		logger.Info("metrics server starting", zap.String("addr", cfg.MetricsAddr))
-		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		if err := metricsServer.Serve(metricsListener); err != nil && ctx.Err() == nil {
 			logger.Error("metrics server error", zap.Error(err))
 		}
 	}()
 
 	logger.Info("SMSC Gateway running",
 		zap.String("northbound", cfg.ListenAddr),
-		zap.String("southbound", cfg.SMSCHost),
-		zap.String("http", cfg.HTTPAddr),
-		zap.Int("pool_connections", cfg.PoolConnections),
+		zap.String("http", httpListener.Addr().String()),
+		zap.Bool("http_tls", httpTLS != nil),
+		zap.String("metrics", metricsListener.Addr().String()),
+		zap.Strings("pools", poolManager.Names()),
+		zap.Int("mt_routes", len(mtRoutes)),
 		zap.Int("forward_workers", cfg.ForwardWorkers),
 	)
 

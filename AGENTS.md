@@ -8,7 +8,7 @@ Use Go 1.26 locally to match `go.mod` and CI.
 
 - `go build ./...` builds all packages.
 - `CGO_ENABLED=0 go build -o smsc-gateway ./cmd/smsc-gateway` builds the static gateway binary.
-- `go run ./cmd/smsc-gateway` starts the gateway from source.
+- `GW_DATA_DIR=./data go run ./cmd/smsc-gateway` starts the gateway from source.
 - `go test ./...` runs the full test suite.
 - `go test ./... -race -count=1 -timeout 300s` matches the main CI test job.
 - `go test ./e2e/... -v -count=1 -timeout 60s` runs end-to-end integration tests.

@@ -49,7 +49,7 @@
   (or `secret.key` in the data directory, made at the first start). The admin API never returns
   them. A stored pool with a plain text password (from an earlier version) or one that does not
   open with the key is left out at start with an error in the log; create it again (the admin
-  API, the bootstrap file and `GW_SMSC_*` do so by name).
+  API and the bootstrap file do so by name).
 - HTTP callbacks (MO routes with an http target, the REST `callback_url`) cannot reach loopback,
   private, link-local, unspecified or other internal addresses unless `GW_CALLBACK_ALLOW` lists
   them. The URL is checked when it is set (the request is refused) and the address at every
@@ -94,8 +94,55 @@
   the release binaries with the workflow run. Nothing is published: no GitHub release, no image
   on GHCR, no package. Build the image from the repository (README).
 
+### Configuration
+
+- The gateway does not start with a setting it cannot use. Malformed numbers, durations and
+  booleans, values out of range, missing required settings and removed variables are named all at
+  once, without their values. Before, a malformed value silently became the default.
+- `GW_DATA_DIR` is required. It was `/tmp/smscgw-data`, which a reboot empties.
+- The HTTP server has TLS only with `GW_HTTP_TLS_CERT` and `GW_HTTP_TLS_KEY`; it no longer borrows
+  the SMPP certificate. With `GW_TLS_CERT` set the gateway asks for them, or for
+  `GW_HTTP_PLAINTEXT=true`, so that no gateway goes from HTTPS to HTTP unnoticed.
+- An HTTP or metrics address that is taken, or a certificate that does not load, stops the start.
+- A gateway without pools or MT routes connects to nothing. It starts, warns in the log and on the
+  dashboard, and lists what is missing as `setup` in `/admin/api/stats` and the live snapshot.
+- Unknown fields and invalid pool settings in the bootstrap file are errors.
+- SMPP 5.0 is negotiated per client: one that binds with 5.0 gets `sc_interface_version`.
+
+### Routing
+
+- A message goes south only by an MT route. One that no route matches, or whose pools are down, ends
+  with a failure receipt after its retries, with the reason in the message log.
+  `smscgw_route_resolutions_total{type="mt"}` has the results `routed`, `no_route` and `pool_down`
+  (new; it was part of `no_route`); `fallback` is gone.
+- The message log has the reason of a failed attempt for every pool, not only for those with
+  `response_after_delivery`.
+- `smscgw_held_route_changed_total{route_now}` and a warning in the log for messages that wait under
+  a delivery policy while their route no longer leads to a pool with one. They keep their deadline.
+  A pool without a policy now gets them as submitted, without `set_dpf`, and they count as
+  `forwarded`, not `delivered`.
+- The HTTP server ends its requests before the store closes at a stop.
+
 ### Removed
 
+- The single next hop from the environment: `GW_SMSC_HOST`, `GW_SMSC_PORT`, `GW_SMSC_SYSTEM_ID`,
+  `GW_SMSC_PASSWORD`, `GW_SMSC_SOURCE_ADDR`, `GW_SMSC_SOURCE_ADDR_TON`, `GW_SMSC_SOURCE_ADDR_NPI`,
+  `GW_POOL_CONNECTIONS`, `GW_POOL_WINDOW_SIZE`, `GW_BIND_MODE` and `GW_SMPP_VERSION`. Pools come from
+  `GW_BOOTSTRAP_FILE`, the admin UI or the admin API, each with its own settings. A pool and route
+  that these variables created in an earlier version are in the store and stay in use.
+- The shared client password: `GW_SERVER_PASSWORD` and `GW_ALLOWED_ENGINES`. Every client has an
+  account.
+- `GW_CONGESTION_THRESHOLD` and `GW_MAX_MESSAGES`, which had no effect.
+- The gateway does not start while one of these variables is set.
+- Go API, package `smpp`: `EncodeBindTransceiver`. Use
+  `EncodeBind(BindTransceiver, systemID, password, systemType, 0x34)`.
+- Go API, package `gateway`: `Router.SetSouthbound`, `Router.SetSouthboundSubmitter` (use a
+  `PoolManager` and MT routes), `PoolManager.Get` and `SMPPSubmitter.Pool` (use `GetSubmitter`),
+  `PoolManager.PoolNames` (`Names` is sorted), `MTRouteTable.PoolsFor`, `Server.SetConnConfigStore`
+  (an argument of `NewServer`), `ParseAddrByte`, `ParseBindTransceiver`, `EncodeBindTransceiverResp`,
+  `EncodeSubmitSMResp`, `ParseSubmitSMRespBody`, and the `Config` fields of the variables above.
+  `LoadConfig` returns an error and validates.
+- `has_config` of `/admin/api/connections`: every bound client has an account.
 - The WebSocket feed of the old UI (replaced by server-sent events at `/admin/api/live`).
 - `GW_BLACKLIST_FILE`: blocked numbers are kept in the store and managed on the Filters page. To
   move a list over, paste it into Block numbers or import it as `filters.numbers` in a

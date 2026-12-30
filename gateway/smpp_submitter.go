@@ -56,8 +56,3 @@ func (s *SMPPSubmitter) Window() (used, size int) {
 func (s *SMPPSubmitter) Close() error {
 	return s.pool.Close()
 }
-
-// Pool returns the underlying smpp.Pool for backward compatibility.
-func (s *SMPPSubmitter) Pool() *smpp.Pool {
-	return s.pool
-}

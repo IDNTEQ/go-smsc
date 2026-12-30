@@ -181,20 +181,23 @@ func TestStageDeliveryOutcomes(t *testing.T) {
 // again after all (no retries left, or past its deadline) it counts as failed.
 func TestStageBackpressureGiveUpCountsFailed(t *testing.T) {
 	r, _ := newTestRouter(t)
-	r.SetServer(NewServer(Config{}, newTestMetrics(), zaptest.NewLogger(t)))
+	r.SetServer(NewServer(Config{}, nil, newTestMetrics(), zaptest.NewLogger(t)))
 	failed := func() float64 { return outcomeTotal(r.metrics.Stage, stageFailed) }
 
-	r.enqueueSubmitRetryOrFail("gw-1", "conn", "491700000001", "1234", []byte{0}, r.maxSubmitRetries, true)
+	msg := func(id string, retries int) *PendingSubmit {
+		return &PendingSubmit{GwMsgID: id, ConnID: "conn", MSISDN: "491700000001", SourceAddr: "1234", RawBody: []byte{0}, RetryCount: retries}
+	}
+	r.retryOrFail(msg("gw-1", r.maxSubmitRetries), "throttled", true)
 	if got := failed(); got != 1 {
 		t.Fatalf("retries exhausted after back-pressure: failed = %v, want 1", got)
 	}
 	// an attempt that counted its own outcome is not counted again
-	r.enqueueSubmitRetryOrFail("gw-2", "conn", "491700000001", "1234", []byte{0}, r.maxSubmitRetries, false)
+	r.retryOrFail(msg("gw-2", r.maxSubmitRetries), "refused", false)
 	if got := failed(); got != 1 {
 		t.Fatalf("retries exhausted after a counted attempt: failed = %v, want 1", got)
 	}
 	// queued again while retries are left: no outcome
-	r.enqueueSubmitRetryOrFail("gw-3", "conn", "491700000001", "1234", []byte{0}, 0, true)
+	r.retryOrFail(msg("gw-3", 0), "throttled", true)
 	if got := failed(); got != 1 {
 		t.Fatalf("queued for a retry: failed = %v, want 1", got)
 	}

@@ -55,7 +55,7 @@ func forwardQueueRouter(t *testing.T, south *countingSubmitter, cfg Config) *Rou
 	ctx, cancel := context.WithCancel(context.Background())
 	south.sent = map[uint32][]time.Time{}
 	r := NewRouter(openTestStore(t), newTestMetrics(), cfg, zaptest.NewLogger(t))
-	r.SetSouthboundSubmitter(south)
+	routeAllTo(t, r, south)
 	t.Cleanup(r.StopDeliveries)
 	t.Cleanup(cancel)
 	go r.RunSubmitRetryLoop(ctx, 20*time.Millisecond)
@@ -131,7 +131,7 @@ func TestCrashHelper(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := NewRouter(store, newTestMetrics(), Config{ForwardQueueSize: 500}, zap.NewNop())
-	r.SetSouthboundSubmitter(&fileSubmitter{countingSubmitter{sent: map[uint32][]time.Time{}}, f})
+	routeAllTo(t, r, &fileSubmitter{countingSubmitter{sent: map[uint32][]time.Time{}}, f})
 	for n := range crashMessages { // the first 500 wait in the queue, the others in the store
 		p := testMessage(n)
 		if err := r.recordDelivery(p); err != nil { // as when a message is accepted
@@ -202,7 +202,7 @@ func TestStopWithABacklog(t *testing.T) {
 	store := openTestStore(t)
 	first := &countingSubmitter{sent: map[uint32][]time.Time{}}
 	r := NewRouter(store, newTestMetrics(), Config{ForwardQueueSize: 300}, zaptest.NewLogger(t))
-	r.SetSouthboundSubmitter(first)
+	routeAllTo(t, r, first)
 	for n := range messages {
 		p := testMessage(n)
 		if err := r.recordDelivery(p); err != nil {
@@ -236,7 +236,7 @@ func restartRouter(t *testing.T, store *MessageStore) *countingSubmitter {
 	t.Helper()
 	south := &countingSubmitter{sent: map[uint32][]time.Time{}}
 	r := NewRouter(store, newTestMetrics(), Config{ForwardQueueSize: 300}, zap.NewNop())
-	r.SetSouthboundSubmitter(south)
+	routeAllTo(t, r, south)
 	if err := r.RecoverDeliveries(); err != nil {
 		t.Fatal(err)
 	}

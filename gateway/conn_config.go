@@ -223,14 +223,15 @@ func (cs *ConnectionConfigStore) Authenticate(systemID, plainPassword string) (*
 // already exist are left unchanged. Returns the system IDs it created.
 func BootstrapClients(cs *ConnectionConfigStore, entries []string) ([]string, error) {
 	var created []string
-	for _, entry := range entries {
+	for i, entry := range entries {
 		entry = strings.TrimSpace(entry)
 		if entry == "" {
 			continue
 		}
 		systemID, password, ok := strings.Cut(entry, ":")
 		if !ok || systemID == "" || password == "" {
-			return created, fmt.Errorf("bootstrap client %q: want system_id:password", systemID)
+			// Without the entry itself: what there is of it can be a password.
+			return created, fmt.Errorf("GW_BOOTSTRAP_CLIENTS: entry %d is not system_id:password", i+1)
 		}
 		existing, err := cs.Get(systemID)
 		if err != nil {

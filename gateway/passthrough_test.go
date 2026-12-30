@@ -172,14 +172,13 @@ func TestOTAReceiptPassthrough(t *testing.T) {
 	router.SetMTRoutes([]*MTRoute{{Prefix: "*", Strategy: "failover", Pools: []RoutePool{{Name: "sb"}}}})
 	router.StartForwardWorkers(2)
 
-	srv := NewServer(cfg, newTestMetrics(), logger)
-	srv.SetRouter(router)
-	router.SetServer(srv)
 	ccs := NewConnectionConfigStore(store)
-	srv.SetConnConfigStore(ccs)
 	if _, err := BootstrapClients(ccs, []string{"engine:secret"}); err != nil {
 		t.Fatal(err)
 	}
+	srv := NewServer(cfg, ccs, newTestMetrics(), logger)
+	srv.SetRouter(router)
+	router.SetServer(srv)
 	if err := srv.Start(); err != nil {
 		t.Fatal(err)
 	}

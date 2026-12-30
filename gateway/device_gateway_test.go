@@ -69,9 +69,8 @@ func newDevTest(t *testing.T, mod func(*DeviceConfig)) *devTest {
 	obs, logs := observer.New(zapcore.DebugLevel)
 	logger := zap.New(zapcore.NewTee(zaptest.NewLogger(t).Core(), obs))
 	store := openTestStore(t)
-	// The plain server password: no bcrypt, which is slow under -race.
 	cfg := Config{ListenAddr: fmt.Sprintf("127.0.0.1:%d", freePort(t)), ForwardQueueSize: 100,
-		ReconnectGraceSec: 5, RejectReceiptWaitMs: 100, ServerPassword: "secret"}
+		ReconnectGraceSec: 5, RejectReceiptWaitMs: 100}
 	router := NewRouter(store, newTestMetrics(), cfg, logger)
 	pm := NewPoolManager(router.HandleDeliver, logger)
 	router.SetPoolManager(pm)
@@ -97,7 +96,7 @@ func newDevTest(t *testing.T, mod func(*DeviceConfig)) *devTest {
 	// (the order of main): a delivery still in progress reads the store.
 	t.Cleanup(router.StopDeliveries)
 
-	srv := NewServer(cfg, newTestMetrics(), logger)
+	srv := NewServer(cfg, testAccounts(t, store, "engine:secret"), newTestMetrics(), logger)
 	srv.SetRouter(router)
 	router.SetServer(srv)
 	if err := srv.Start(); err != nil {
