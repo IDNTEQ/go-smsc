@@ -71,9 +71,11 @@ func run(stop context.Context, cfg gateway.Config, logger *zap.Logger) error {
 	closed := make(chan struct{})
 	defer close(closed) // after everything else
 
-	// What runs in the background goes on during the drain.
+	// A stop ends the start, e.g. a pool that is connecting; once the gateway
+	// runs, what works in the background goes on during the drain.
 	ctx, cancel := context.WithCancel(context.WithoutCancel(stop))
 	defer cancel()
+	started := context.AfterFunc(stop, cancel)
 
 	// 1. Metrics
 	metrics := gateway.NewMetrics(cfg.InstanceName())
@@ -357,6 +359,7 @@ func run(stop context.Context, cfg gateway.Config, logger *zap.Logger) error {
 	)
 
 	// 13. Wait for shutdown
+	started() // from here on a stop drains first
 	<-stop.Done()
 	server.StopAccepting()
 	router.Drain(time.Duration(cfg.DrainTimeoutSec)*time.Second, secondSignal)

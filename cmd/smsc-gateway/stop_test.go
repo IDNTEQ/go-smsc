@@ -128,14 +128,13 @@ type rawClient struct {
 	receipts chan string
 }
 
-func bindClient(t *testing.T, addr, id string) *rawClient {
+func (p *gatewayProcess) bind(id string) *rawClient {
+	t := p.t
 	t.Helper()
-	var c net.Conn
-	waitUntil(t, "the gateway listens", func() bool {
-		var err error
-		c, err = net.Dial("tcp", addr)
-		return err == nil
-	})
+	c, err := net.Dial("tcp", p.smpp)
+	if err != nil {
+		t.Fatalf("%v\n%s", err, p.log())
+	}
 	t.Cleanup(func() { _ = c.Close() })
 	rc := &rawClient{t: t, c: c, answers: make(chan uint32, 1000), receipts: make(chan string, 1000)}
 	rc.send(smpp.CmdBindTransceiver, []byte(id+"\x00pw-"+id+"\x00\x00\x34\x00\x00\x00"))
@@ -223,8 +222,12 @@ func newProcess(t *testing.T, hop *nextHop, drainSec, window int) *gatewayProces
 	return p
 }
 
+// start returns when the gateway runs. It does not dial before that: a dial to
+// a local port that nobody listens on can connect to itself and take the port.
 func (p *gatewayProcess) start() {
 	p.t.Helper()
+	const running = "SMSC Gateway running"
+	before := strings.Count(p.log(), running)
 	f, err := os.OpenFile(filepath.Join(p.dir, "log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
 		p.t.Fatal(err)
@@ -237,6 +240,16 @@ func (p *gatewayProcess) start() {
 	p.cmd, p.exited = cmd, exited
 	go func() { _ = cmd.Wait(); _ = f.Close(); close(exited) }()
 	p.t.Cleanup(func() { _ = cmd.Process.Kill(); <-exited })
+	for end := time.Now().Add(20 * time.Second); strings.Count(p.log(), running) == before; time.Sleep(20 * time.Millisecond) {
+		select {
+		case <-exited:
+			p.t.Fatalf("the gateway did not start:\n%s", p.log())
+		default:
+		}
+		if time.Now().After(end) {
+			p.t.Fatalf("the gateway does not run after 20 s:\n%s", p.log())
+		}
+	}
 }
 
 func (p *gatewayProcess) signal() {
@@ -270,7 +283,7 @@ func TestStopLetsDeliveriesFinish(t *testing.T) {
 	hop := newNextHop(t, 1500*time.Millisecond)
 	p := newProcess(t, hop, 30, 100)
 	p.start()
-	a := bindClient(t, p.smpp, "a")
+	a := p.bind("a")
 	for i := range 5 {
 		if s := a.submit(fmt.Sprintf("49160000%02d", i)); s != 0 {
 			t.Fatalf("submit: 0x%X", s)
@@ -289,10 +302,39 @@ func TestStopLetsDeliveriesFinish(t *testing.T) {
 		t.Fatal(p.log())
 	}
 	p.start()
-	bindClient(t, p.smpp, "a")
+	p.bind("a")
 	time.Sleep(3 * time.Second)
 	if n, copies := hop.count(); n != 5 || copies != 5 {
 		t.Fatalf("%d messages, %d copies", n, copies)
+	}
+}
+
+// A signal during the start ends it, also while a pool is connecting.
+func TestStopDuringTheStart(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0") // takes connections, never answers a bind
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	p := newProcess(t, &nextHop{ln: ln}, 60, 1)
+	f, err := os.Create(filepath.Join(p.dir, "log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = f.Close() }()
+	p.cmd, p.exited = exec.Command(p.bin), make(chan struct{})
+	p.cmd.Env, p.cmd.Stdout, p.cmd.Stderr = p.env, f, f
+	if err := p.cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = p.cmd.Wait(); close(p.exited) }()
+	defer func() { _ = p.cmd.Process.Kill(); <-p.exited }()
+	waitUntil(t, "the pool is connecting", func() bool { return strings.Contains(p.log(), "connecting to SMSC") })
+	p.signal()
+	select {
+	case <-p.exited:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("still starting\n%s", p.log())
 	}
 }
 
@@ -314,7 +356,7 @@ func TestStopWithoutAnswers(t *testing.T) {
 			hop := newNextHop(t, -1)
 			p := newProcess(t, hop, tc.limit, 4)
 			p.start()
-			a, b := bindClient(t, p.smpp, "a"), bindClient(t, p.smpp, "b")
+			a, b := p.bind("a"), p.bind("b")
 			const each = 6
 			for i := range each {
 				a.submit(fmt.Sprintf("49160001%02d", i))
@@ -347,7 +389,7 @@ func TestStopWithoutAnswers(t *testing.T) {
 			hop.setDelay(0)
 			p.start()
 			oldA, oldB := a, b
-			a, b = bindClient(t, p.smpp, "a"), bindClient(t, p.smpp, "b")
+			a, b = p.bind("a"), p.bind("b")
 			waitUntil(t, "the stored ones go out", func() bool { n, _ := hop.count(); return n == 2*each })
 			// the clients hear of the unknown ones before the gateway goes, or after the restart
 			waitUntil(t, "UNKNOWN receipts", func() bool {

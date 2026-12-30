@@ -693,9 +693,9 @@ type deliveryState struct {
 	deliveryWorkers int
 	stopped         bool
 
-	southMu sync.Mutex
-	south   map[*PendingSubmit]handedOver // what is with a pool now (shutdown.go)
-	deliveries      sync.WaitGroup
-	handsets        map[string]*handset // by waitKeyDigits
-	retrying        int                 // handsets with retrying set
+	southMu    sync.Mutex
+	south      map[*PendingSubmit]handedOver // what is with a pool now (shutdown.go)
+	deliveries sync.WaitGroup
+	handsets   map[string]*handset // by waitKeyDigits
+	retrying   int                 // handsets with retrying set
 }
