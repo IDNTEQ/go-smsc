@@ -250,7 +250,7 @@ func (lg *loadGenerator) run(ctx context.Context) error {
 	}
 
 	if lg.cfg.RegisterDLR {
-		lg.waitForDLRs()
+		lg.waitForDLRs(ctx)
 	}
 
 	return lg.writeArtifacts(lg.buildSummary())
@@ -401,13 +401,19 @@ func (lg *loadGenerator) handleDeliver(d *smpp.Deliver) error {
 	return nil
 }
 
-func (lg *loadGenerator) waitForDLRs() {
+// waitForDLRs returns when every receipt is in, the settle timeout is over or
+// the program is told to stop; the summary is written in each case.
+func (lg *loadGenerator) waitForDLRs(ctx context.Context) {
 	deadline := time.Now().Add(lg.cfg.SettleTimeout)
 	for time.Now().Before(deadline) {
 		if lg.dlrReceived.Load() >= lg.success.Load() {
 			return
 		}
-		time.Sleep(250 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(250 * time.Millisecond):
+		}
 	}
 }
 

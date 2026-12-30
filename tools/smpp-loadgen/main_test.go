@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -126,5 +127,17 @@ func TestPacer(t *testing.T) {
 	// a full window that took 500 ms is not
 	if d := p.wait(t0.Add(507 * time.Millisecond)); d != time.Millisecond {
 		t.Fatalf("after a stall: wait %v, want 1ms", d)
+	}
+}
+
+func TestWaitForDLRs_StopsOnCancel(t *testing.T) {
+	lg := &loadGenerator{cfg: loadgenConfig{SettleTimeout: time.Minute}}
+	lg.success.Store(1)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	start := time.Now()
+	lg.waitForDLRs(ctx)
+	if d := time.Since(start); d > 10*time.Second {
+		t.Fatalf("waited %v after the cancel", d)
 	}
 }
