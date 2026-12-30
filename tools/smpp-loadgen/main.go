@@ -245,15 +245,15 @@ func (lg *loadGenerator) run(ctx context.Context) error {
 		zap.Bool("register_dlr", lg.cfg.RegisterDLR),
 	)
 
-	if err := lg.runSubmits(ctx); err != nil {
-		return err
-	}
-
+	lg.runSubmits(ctx)
 	if lg.cfg.RegisterDLR {
 		lg.waitForDLRs(ctx)
 	}
 
-	return lg.writeArtifacts(lg.buildSummary())
+	if err := lg.writeArtifacts(lg.buildSummary()); err != nil {
+		return err
+	}
+	return ctx.Err() // stopped by a signal: the summary is of a part of the run
 }
 
 // pacer spaces the submits. Only what a late timer costs is caught up, not the
@@ -275,20 +275,20 @@ func (p *pacer) wait(now time.Time) time.Duration {
 // runSubmits starts the messages at the configured rate, whatever the target
 // takes to answer, with at most Binds x Window of them waiting for a response.
 // A target that answers slowly fills the window; then the rate drops.
-func (lg *loadGenerator) runSubmits(ctx context.Context) error {
+func (lg *loadGenerator) runSubmits(ctx context.Context) {
 	payload := makePayload(lg.cfg.PayloadSize)
 	slots := make(chan struct{}, lg.cfg.Binds*lg.cfg.Window)
 	var wg sync.WaitGroup
-	defer wg.Wait()
 	pace := pacer{next: time.Now()}
 	if lg.cfg.RateTPS > 0 {
 		pace.interval = time.Second / time.Duration(lg.cfg.RateTPS)
 	}
+submits:
 	for i := 0; i < lg.cfg.Messages; i++ {
 		select {
 		case slots <- struct{}{}:
 		case <-ctx.Done():
-			return ctx.Err()
+			break submits
 		}
 		if lg.cfg.RateTPS > 0 {
 			if d := pace.wait(time.Now()); d > 0 {
@@ -305,7 +305,6 @@ func (lg *loadGenerator) runSubmits(ctx context.Context) error {
 	lg.submitTime = time.Since(lg.startedAt)
 	wg.Wait()
 	lg.respTime = time.Since(lg.startedAt)
-	return nil
 }
 
 func (lg *loadGenerator) submit(i int, payload []byte) {

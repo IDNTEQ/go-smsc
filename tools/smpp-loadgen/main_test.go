@@ -141,3 +141,26 @@ func TestWaitForDLRs_StopsOnCancel(t *testing.T) {
 		t.Fatalf("waited %v after the cancel", d)
 	}
 }
+
+// A run that is stopped fails, but leaves the summary of what it did.
+func TestRun_StoppedWritesSummary(t *testing.T) {
+	srv := mocksmsc.NewServer(mocksmsc.Config{Host: "127.0.0.1", RespDelayMs: 5, DLRSuccessRate: 1}, zap.NewNop())
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Stop()
+	dir := t.TempDir()
+	lg := &loadGenerator{logger: zap.NewNop(), cfg: loadgenConfig{
+		TargetHost: "127.0.0.1", TargetPort: srv.Port(), SystemID: "t", Password: "t", SourceAddr: "T", DestPrefix: "999",
+		Binds: 1, Window: 5, RateTPS: 100, Messages: 100000, PayloadSize: 32, RegisterDLR: true, SettleTimeout: time.Minute, ArtifactsDir: dir,
+		DeliverWorkers: 1, DeliverQueue: 100,
+	}}
+	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	defer cancel()
+	if err := lg.run(ctx); err == nil {
+		t.Fatal("no error")
+	}
+	if files, _ := filepath.Glob(filepath.Join(dir, "summary-*.json")); len(files) != 1 || lg.success.Load() == 0 {
+		t.Fatalf("summaries %v, %d submits", files, lg.success.Load())
+	}
+}
