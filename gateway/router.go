@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -82,8 +84,12 @@ type Router struct {
 	earlyReceiptWait time.Duration
 	releasing        chan struct{} // a slot per released receipt on its way north
 
-	// Bounded worker pool for southbound forwarding.
+	// Accepted messages on their way to the lane of their next hop (lanes.go).
 	forwardCh chan forwardTask
+	laneMu    sync.RWMutex
+	lanes     map[string]*lane // by pool name
+	laneSize  int              // messages that wait in memory in each lane
+	refill    chan struct{}    // a lane has room for messages from the store
 
 	// Rate limiting: max submits per second per connection (0 = unlimited).
 	rateLimitTPS int
@@ -142,6 +148,9 @@ func NewRouter(store *MessageStore, metrics *Metrics, cfg Config, logger *zap.Lo
 		rateLimitTPS:      cfg.RateLimitTPS,
 		maxSubmitRetries:  cfg.MaxSubmitRetries,
 		forwardCh:         make(chan forwardTask, queueSize),
+		lanes:             map[string]*lane{},
+		laneSize:          queueSize,
+		refill:            make(chan struct{}, 1),
 		submitRetryDelay:  cfg.SubmitRetryInterval,
 	}
 	r.redelivery.init(cfg.RetryDrainLimit)
@@ -219,12 +228,7 @@ func (r *Router) SetServer(s *Server) {
 func (r *Router) SetPoolManager(pm *PoolManager) {
 	r.poolManager = pm
 	pm.onAlert = r.HandleAlert
-	pm.onPool = func(slots int, pol *DeliveryPolicy) {
-		r.addForwardWorkers(slots)
-		if pol != nil {
-			r.early.allowSubmitTime(pol.Timeout)
-		}
-	}
+	pm.watch(r.openLane, r.closeLane)
 }
 
 // SetMTRoutes adds MT routes to the route table.
@@ -252,8 +256,8 @@ func (r *Router) SetRouteConfig(rc *RouteConfigStore) {
 	r.routeConfig = rc
 }
 
-// StartForwardWorkers launches a fixed pool of goroutines that consume from
-// the forwarding channel, replacing the previous unbounded per-submit goroutine.
+// StartForwardWorkers starts the goroutines that choose the next hop of each
+// accepted message and pass it to that hop's lane (lanes.go).
 func (r *Router) StartForwardWorkers(n int) {
 	if n <= 0 {
 		n = 64
@@ -265,21 +269,7 @@ func (r *Router) StartForwardWorkers(n int) {
 
 func (r *Router) forwardWorker() {
 	for task := range r.forwardCh {
-		// When the gateway stops, what is left in the queue stays recorded as
-		// active and RecoverDeliveries takes it up.
-		if r.beginDelivery() {
-			switch {
-			case r.parkPaused(task.msg):
-			case task.msg.RetryCount == 0:
-				r.forwardSubmitRaw(task.msg)
-			default:
-				r.retrySubmit(task.msg)
-			}
-			r.deliveries.Done()
-		}
-		if task.conn != nil {
-			task.conn.InFlightAdd(-1)
-		}
+		r.run(task, r.route)
 	}
 }
 
@@ -493,43 +483,64 @@ func (r *Router) enqueueForward(t forwardTask) {
 		t.conn.InFlightAdd(-1)
 	}
 	if r.store != nil {
-		err := r.store.EnqueueSubmitRetry(t.msg)
-		if err == nil {
-			return
-		}
-		r.logger.Error("cannot store a message that waits for the forward queue", zap.String("gw_msg_id", t.msg.GwMsgID), zap.Error(err))
+		r.park(t.msg)
+		return
 	}
 	r.metrics.Stage.count(stageFailed)
-	r.sendUndelivered(t.msg, "the forward queue is full and the message could not be stored")
+	r.sendUndelivered(t.msg, "the forward queue is full and there is no store")
 }
 
-// forwardSubmitRaw sends the raw submit_sm body byte-for-byte to the downstream
-// SMSC and stores the smscMsgID→gwMsgID mapping for DLR translation.
-// No PDU parsing or rebuilding — the body passes through unchanged.
-func (r *Router) forwardSubmitRaw(p *PendingSubmit) {
-	p.tried = nil
+// resolve finds the way south for the next attempt of a message (resolveSouth).
+func (r *Router) resolve(p *PendingSubmit) (Submitter, *DeliveryPolicy, *noWay) {
+	p.Tried = nil
 	sub, pol, why := r.resolveSouth(p)
-	if why == nil {
+	if why == nil && p.RetryCount == 0 && p.Deadline.IsZero() {
 		r.metrics.RouteResolutions.WithLabelValues("mt", "routed").Inc()
 	}
+	if pol == nil && !p.Deadline.IsZero() {
+		pol = r.keepHeld(p, why)
+	}
+	return sub, pol, why
+}
+
+// noSouth handles a message without a way south now: under a delivery policy it
+// waits, otherwise the attempt has failed.
+func (r *Router) noSouth(pol *DeliveryPolicy, p *PendingSubmit, why *noWay) {
+	r.metrics.Stage.count(stageFailed)
 	if pol != nil {
-		r.sendHeld(sub, pol, p, why)
+		p.AwaitHandset = false
+		p.setDeadline(pol)
+		r.holdSubmit(p, unroutedDelay, why.reason, false)
 		return
 	}
-	if sub == nil {
+	if p.RetryCount == 0 {
 		r.metrics.SubmitTotal.WithLabelValues("forward_error").Inc()
-		r.metrics.Stage.count(stageFailed)
-		r.retryOrFail(p, why.reason, false)
-		return
 	}
-	r.forwardPlain(sub, p)
+	r.retryOrFail(p, why.reason)
+}
+
+// send sends a message to its next hop and handles the result. The raw
+// submit_sm body goes south byte for byte.
+func (r *Router) send(sub Submitter, pol *DeliveryPolicy, p *PendingSubmit) {
+	first := p.RetryCount == 0 && p.NextAttempt.IsZero()
+	if !first {
+		r.metrics.SubmitRetryTotal.Inc()
+	}
+	switch {
+	case pol != nil:
+		r.deliverSouth(sub, pol, p)
+	case first:
+		r.forwardPlain(sub, p)
+	default:
+		r.retryPlain(sub, p)
+	}
 }
 
 // forwardPlain sends a submit to a pool without a delivery policy: its SMSC
 // accepts it and reports the delivery in a receipt.
 func (r *Router) forwardPlain(sub Submitter, p *PendingSubmit) {
 	gwMsgID, connID, destAddr, sourceAddr, rawBody := p.GwMsgID, p.ConnID, p.MSISDN, p.SourceAddr, p.RawBody
-	resp, path, release, err := r.submitSouth(sub, destAddr, rawBody)
+	resp, path, release, err := r.submitSouth(sub, destAddr, rawBody, nil)
 	defer release()
 	bp := r.metrics.Stage.attempt(resp, err, false, path)
 	if err != nil {
@@ -540,7 +551,7 @@ func (r *Router) forwardPlain(sub Submitter, p *PendingSubmit) {
 			zap.Error(err),
 		)
 		r.metrics.SubmitTotal.WithLabelValues("forward_error").Inc()
-		r.retryOrFail(p, err.Error(), false)
+		r.retryOrFail(p, err.Error())
 		return
 	}
 
@@ -556,7 +567,11 @@ func (r *Router) forwardPlain(sub Submitter, p *PendingSubmit) {
 			r.awaitRejectReceipt(gwMsgID, connID, destAddr, sourceAddr, se.Status)
 			return
 		}
-		r.retryOrFail(p, resp.Error.Error(), bp)
+		if bp {
+			r.waitThrottled(p, resp.Error.Error())
+			return
+		}
+		r.retryOrFail(p, resp.Error.Error())
 		return
 	}
 
@@ -1053,9 +1068,8 @@ func (r *Router) TotalThrottled() int64 { return r.totalThrottled.Load() }
 // retryOrFail queues a failed submit for its next attempt, or ends it with a
 // failure receipt when its retries are used up, so that the engine always
 // learns about a failure. reason is why the last attempt failed; it is kept in
-// the message log. noOutcome: that attempt counted no stage outcome
-// (back-pressure), so giving up counts it as failed.
-func (r *Router) retryOrFail(p *PendingSubmit, reason string, noOutcome bool) {
+// the message log.
+func (r *Router) retryOrFail(p *PendingSubmit, reason string) {
 	if p.RetryCount < r.maxSubmitRetries && r.store != nil {
 		err := r.store.EnqueueSubmitRetry(&PendingSubmit{
 			GwMsgID:    p.GwMsgID,
@@ -1078,9 +1092,32 @@ func (r *Router) retryOrFail(p *PendingSubmit, reason string, noOutcome bool) {
 		r.logger.Error("cannot store a message for its next attempt", zap.String("gw_msg_id", p.GwMsgID), zap.Error(err))
 	}
 
-	if noOutcome {
-		r.metrics.Stage.count(stageFailed)
+	r.sendUndelivered(p, reason)
+}
+
+// throttledMaxAge is how long a message is tried again while the SMSC keeps
+// answering that it gets too many.
+const throttledMaxAge = 24 * time.Hour
+
+// waitThrottled queues a message the SMSC refused with ESME_RTHROTTLED or
+// ESME_RMSGQFUL. Nothing is wrong with the message, so this does not use up a
+// retry; but it means that the pool sends faster than was agreed (max_tps).
+func (r *Router) waitThrottled(p *PendingSubmit, reason string) {
+	now := time.Now()
+	q := *p
+	if q.ThrottledSince.IsZero() {
+		q.ThrottledSince = now
 	}
+	q.EnqueuedAt = now.Add(throttleDelay + rand.N(throttleDelay/5)) // when it is due
+	if r.store != nil && now.Sub(q.ThrottledSince) < throttledMaxAge {
+		err := r.store.EnqueueSubmitRetry(&q)
+		if err == nil {
+			_ = r.store.UpdateMessageLog(p.GwMsgID, func(e *MessageLogEntry) { e.Reason = reason })
+			return
+		}
+		r.logger.Error("cannot store a message for its next attempt", zap.String("gw_msg_id", p.GwMsgID), zap.Error(err))
+	}
+	r.metrics.Stage.count(stageFailed) // back-pressure counted no outcome
 	r.sendUndelivered(p, reason)
 }
 
@@ -1161,9 +1198,13 @@ func (r *Router) RunSubmitRetryLoop(ctx context.Context, poll time.Duration) {
 
 	for {
 		select {
+		case <-r.refill:
+			r.fillLanes(ctx)
 		case <-ticker.C:
 			for r.drainSubmitRetries(ctx) {
+				r.fillLanes(ctx)
 			}
+			r.fillLanes(ctx)
 		case <-ctx.Done():
 			return
 		}
@@ -1203,39 +1244,19 @@ func (r *Router) drainSubmitRetries(ctx context.Context) bool {
 	return len(pending) == submitRetryBatch
 }
 
-// sendHeld sends a message under a delivery policy, or holds it on if there
-// is no way south now (why).
-func (r *Router) sendHeld(sub Submitter, pol *DeliveryPolicy, p *PendingSubmit, why *noWay) {
-	if sub != nil {
-		r.deliverSouth(sub, pol, p)
+// retrySubmit sends a message that was held under a delivery policy again.
+func (r *Router) retrySubmit(p *PendingSubmit) {
+	sub, pol, why := r.resolve(p)
+	if sub == nil {
+		r.noSouth(pol, p, why)
 		return
 	}
-	r.metrics.Stage.count(stageFailed)
-	p.AwaitHandset = false
-	p.setDeadline(pol)
-	r.holdSubmit(p, unroutedDelay, why.reason, false)
+	r.send(sub, pol, p)
 }
 
-// retrySubmit sends one queued submit south again.
-func (r *Router) retrySubmit(p *PendingSubmit) {
-	r.metrics.SubmitRetryTotal.Inc()
-
-	p.tried = nil
-	sub, pol, why := r.resolveSouth(p)
-	if pol == nil && !p.Deadline.IsZero() {
-		pol = r.keepHeld(p, why)
-	}
-	if pol != nil {
-		r.sendHeld(sub, pol, p, why)
-		return
-	}
-	if sub == nil {
-		r.metrics.Stage.count(stageFailed)
-		r.retryOrFail(p, why.reason, false)
-		return
-	}
-
-	resp, path, release, err := r.submitSouth(sub, p.MSISDN, p.RawBody)
+// retryPlain sends a failed submit again to a pool without a delivery policy.
+func (r *Router) retryPlain(sub Submitter, p *PendingSubmit) {
+	resp, path, release, err := r.submitSouth(sub, p.MSISDN, p.RawBody, nil)
 	defer release()
 	bp := r.metrics.Stage.attempt(resp, err, false, path)
 	if err == nil && resp.Error != nil {
@@ -1252,7 +1273,11 @@ func (r *Router) retrySubmit(p *PendingSubmit) {
 		} else {
 			reason = resp.Error.Error()
 		}
-		r.retryOrFail(p, reason, bp)
+		if bp {
+			r.waitThrottled(p, reason)
+			return
+		}
+		r.retryOrFail(p, reason)
 		return
 	}
 

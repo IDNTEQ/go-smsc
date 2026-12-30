@@ -499,6 +499,10 @@ func (a *AdminAPI) planPools(p *ConfigPlan, pools []ConfigPool) {
 			p.errf("pools: %v", err)
 			continue
 		}
+		if err := next.checkAgreed(); err != nil {
+			p.errf("pools: %v", err)
+			continue
+		}
 		if old == nil {
 			p.poolsPut = append(p.poolsPut, &next)
 			p.change("pools", "create", name, auditDiff(nil, &next))
@@ -522,7 +526,7 @@ func (a *AdminAPI) planPools(p *ConfigPlan, pools []ConfigPool) {
 // file without them does not show as a change.
 func withPoolDefaults(c SouthboundPoolConfig) *SouthboundPoolConfig {
 	if c.Connections <= 0 {
-		c.Connections = 2
+		c.Connections = defaultConnections
 	}
 	if c.WindowSize <= 0 {
 		c.WindowSize = defaultWindow

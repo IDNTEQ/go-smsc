@@ -104,7 +104,7 @@ func TestStartupDeliverBeforeBindResp(t *testing.T) {
 	go fakeSMSC(t, ln, statuses)
 
 	cfg := testConfig(t)
-	cfg.BootstrapFile = writeBootstrap(t, `{"pools":[{"name":"sim","host":"127.0.0.1","port":%d,"system_id":"gw","password":"pw","connections":1}],
+	cfg.BootstrapFile = writeBootstrap(t, `{"pools":[{"name":"sim","host":"127.0.0.1","port":%d,"system_id":"gw","password":"pw","connections":1,"max_tps":0}],
 		"mt_routes":[{"prefix":"*","pools":[{"name":"sim"}]}]}`, ln.Addr().(*net.TCPAddr).Port)
 	done, _ := startGateway(t, cfg, zap.NewNop())
 
@@ -302,7 +302,7 @@ func TestStartWithoutPools(t *testing.T) {
 	default:
 	}
 
-	a.do("POST", "pools", fmt.Sprintf(`{"name":"smsc","host":"127.0.0.1","port":%d,"system_id":"gw","password":"pw","connections":1,"interface_version":"5.0"}`, startMock(t)), nil)
+	a.do("POST", "pools", fmt.Sprintf(`{"name":"smsc","host":"127.0.0.1","port":%d,"system_id":"gw","password":"pw","connections":1,"max_tps":0,"interface_version":"5.0"}`, startMock(t)), nil)
 	a.do("POST", "routes/mt", `{"prefix":"*","strategy":"failover","pools":[{"name":"smsc"}]}`, nil)
 	a.do("GET", "stats", "", &stats)
 	if len(stats.Setup) != 0 || !slices.Equal(stats.PoolNames, []string{"smsc"}) {

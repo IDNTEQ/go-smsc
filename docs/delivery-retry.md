@@ -27,7 +27,8 @@ settings as `GW_5G_*` variables.
 |-------|---------|---------|
 | `response_after_delivery` | `false` | The response is the result of the delivery |
 | `response_timeout_sec` | `120` (other pools: `30`) | How long to wait for a response |
-| `window_size` | `5000` (other pools: `100`) | Messages in progress per connection |
+| `window_size` | `5000` (other pools: `10`) | Messages in progress per connection |
+| `max_tps` | no limit (other pools: required) | Messages per second over all connections ([tuning.md](tuning.md)) |
 | `interface_version` | `5.0` (other pools: `3.4`) | Must be 5.0, see [Reason of a failure](#reason-of-a-failure) |
 | `retry_schedule_sec` | `[60, 120, 300, 600, 1800, 3600]` | Wait before each new attempt; the last value repeats |
 | `retry_max_age_min` | `1440` | Give up after this time, or at the end of the message's `validity_period` if that comes first |
@@ -131,10 +132,11 @@ ask for one.
 
 With answers after the delivery, throughput per connection is the window divided by the delivery
 time: a window of 10 and 2 seconds per delivery give 5 messages per second, a window of 5000 gives
-2,500. The gateway adds forward workers to match the window.
+2,500. [tuning.md](tuning.md) has the settings and the trade-offs.
 
-Messages that come in faster than they can be delivered wait in the store. They follow as soon as
-there is room.
+Each pool has its own queue and its own workers, as many as its window. Messages that come in faster
+than a pool can deliver them wait, in memory and then in the store, and follow as soon as there is
+room. A pool that is slow or does not answer holds up its own messages only.
 
 ## Stop and crash
 
@@ -143,7 +145,8 @@ memory for its turn. After a stop or a crash the gateway sends what was not sent
 that was being delivered it depends on the pool:
 
 - With `response_after_delivery` the outcome is unknown: the sender gets a receipt with `UNKNOWN`
-  and the message is not sent again.
+  and the message is not sent again. These are the messages in the window at that moment; one that
+  still waited for its turn was not sent and follows.
 - Other pools send it again, as they do when a submit gets no answer. The SMSC can then have two
   copies.
 

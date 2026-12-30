@@ -94,6 +94,7 @@ func run(ctx context.Context, cfg gateway.Config, logger *zap.Logger) error {
 	// 5. Pool Manager (manages multiple named southbound pools)
 	poolManager := gateway.NewPoolManager(router.HandleDeliver, logger.Named("pool-mgr"))
 	router.SetPoolManager(poolManager)
+	router.RegisterMetrics(prometheus.DefaultRegisterer)
 
 	// 6. Northbound server, wired to the router (not listening yet).
 	connConfigStore := gateway.NewConnectionConfigStore(store)

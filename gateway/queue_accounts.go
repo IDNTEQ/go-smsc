@@ -139,39 +139,33 @@ func (s *MessageStore) countReceiptQueue() error {
 func (s *MessageStore) PurgeSubmitRetries(account string, final finalReceipt) ([]*PendingSubmit, error) {
 	s.submitRetryMu.Lock()
 	defer s.submitRetryMu.Unlock()
-	iter, err := s.db.NewIter(&pebble.IterOptions{
-		LowerBound: []byte("submit-retry:"),
-		UpperBound: prefixUpperBound([]byte("submit-retry:")),
-	})
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = iter.Close() }()
 	batch := s.db.NewBatch()
 	defer func() { _ = batch.Close() }()
 	var out []*PendingSubmit
-	for iter.First(); iter.Valid(); iter.Next() {
-		val, err := iter.ValueAndErr()
-		if err != nil {
-			continue
-		}
-		var p PendingSubmit
-		if json.Unmarshal(val, &p) != nil || p.ConnID != account {
-			continue
-		}
-		_ = batch.Delete(append([]byte(nil), iter.Key()...), nil)
-		if _, wait := p.retryKeys(); wait != nil {
-			_ = batch.Delete(wait, nil)
-		}
-		f := final
-		p.Final = &f
-		data, err := json.Marshal(&p)
+	for _, prefix := range []string{submitRetryPrefix, submitLanePrefix} {
+		err := s.ScanPrefix(prefix, func(key string, val []byte) error {
+			var p PendingSubmit
+			if json.Unmarshal(val, &p) != nil || p.ConnID != account {
+				return nil
+			}
+			_ = batch.Delete([]byte(key), nil)
+			if _, wait := p.retryKeys(); wait != nil {
+				_ = batch.Delete(wait, nil)
+			}
+			f := final
+			p.Final = &f
+			data, err := json.Marshal(&p)
+			if err != nil {
+				return err
+			}
+			_ = batch.Set(p.activeKey(), data, nil)
+			p.Final = nil
+			out = append(out, &p)
+			return nil
+		})
 		if err != nil {
 			return nil, err
 		}
-		_ = batch.Set(p.activeKey(), data, nil)
-		p.Final = nil
-		out = append(out, &p)
 	}
 	if len(out) == 0 {
 		return nil, nil
@@ -180,8 +174,7 @@ func (s *MessageStore) PurgeSubmitRetries(account string, final finalReceipt) ([
 		return nil, err
 	}
 	for _, p := range out {
-		s.submitQueued[p.queue()].Add(-1)
-		s.accounts.add(p.ConnID, p.queue(), -1)
+		s.countQueued(p, -1)
 	}
 	return out, nil
 }

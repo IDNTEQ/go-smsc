@@ -46,14 +46,14 @@ func main() {
     logger, _ := zap.NewProduction()
     ctx := context.Background()
 
-    // Create a pool of 5 SMPP connections
+    // Two SMPP connections. Set what your operator allows (docs/tuning.md)
     cfg := smpp.Config{
         Host:     "smsc.example.com",
         Port:     2775,
         SystemID: "myapp",
         Password: "secret",
     }
-    poolCfg := smpp.DefaultPoolConfig()
+    poolCfg := smpp.PoolConfig{Connections: 2, WindowSize: 10, MaxTPS: 50}
 
     pool := smpp.NewPool(cfg, poolCfg, func(src, dst string, esm byte, body []byte) {
         log.Printf("Received deliver_sm from %s", src)
@@ -80,7 +80,7 @@ func main() {
 ### Features
 
 - **Connection pooling** — round-robin across N connections with automatic reconnection
-- **Windowed flow control** — per-connection submit windows prevent overloading the SMSC
+- **Windowed flow control** — per-connection submit windows and an even rate limit (`MaxTPS`) prevent overloading the SMSC
 - **TLS** — optional TLS with custom `tls.Config`
 - **DLR parsing** — `ParseDLRReceipt()` handles real-world SMSC receipt format variations
 - **OpenTelemetry** — built-in metrics for deliver queue depth, backpressure, and drops
@@ -108,7 +108,7 @@ the route to it:
 {
   "pools": [
     {"name": "smsc", "host": "smsc.example.com", "port": 2775, "system_id": "myapp",
-     "password_env": "SMSC_PASSWORD", "connections": 5, "window_size": 100, "interface_version": "3.4"}
+     "password_env": "SMSC_PASSWORD", "connections": 2, "window_size": 10, "max_tps": 50, "interface_version": "3.4"}
   ],
   "mt_routes": [{"prefix": "*", "strategy": "failover", "pools": [{"name": "smsc"}]}]
 }
@@ -136,8 +136,9 @@ The gateway connects only to the pools it is given: in the bootstrap file, in th
 the admin API. The file's pools are created when no pool of that name is stored, its routes are
 created or replaced by prefix at every start, and a field the gateway does not know is an error. The
 pool fields are `name`, `host`, `port`, `system_id`, `password` or `password_env` (the name of an
-environment variable), `connections`, `window_size` (throughput is at most window / response time:
-with 100 and 100 ms, 1,000 messages/s per connection), `bind_mode` (`transceiver`, `transmitter`,
+environment variable), `connections` (default 1), `window_size` (messages waiting for an answer per
+connection, default 10), `max_tps` (messages per second over all connections: the rate agreed with
+the operator, required, 0 for no limit; [docs/tuning.md](docs/tuning.md)), `bind_mode` (`transceiver`, `transmitter`,
 `receiver`), `interface_version` (`3.4`, `5.0`), `source_addr` with `source_addr_ton` and
 `source_addr_npi`, `tls_enabled`, and the settings of
 [docs/delivery-retry.md](docs/delivery-retry.md).
@@ -176,7 +177,7 @@ CGO_ENABLED=0 go build -o smsc-gateway ./cmd/smsc-gateway
 - **Prometheus metrics** — 20+ gauges and counters, plus the stage metrics that every process of a message chain shares: how full the gateway is and how each message left it ([docs/stage-metrics.md](docs/stage-metrics.md))
 - **Retry with backoff** — automatic retry for failed southbound submits
 - **Delivery retries** — schedule, alert-triggered retry and outcome handling for SMSCs without a message store ([docs/delivery-retry.md](docs/delivery-retry.md))
-- **Rate limiting** — per-connection TPS limits
+- **Rate limiting** — messages per second per client and per next hop; a slow next hop holds up only its own messages
 - **Graceful shutdown** — drain in-flight messages before stopping
 - **Device route** — a handset app with a SIM in a PC/SC reader acts as the SMSC for one MSISDN over a WebSocket (SMS-PP download, MO, BIP tunnel)
 - **5G service based SMS** — SMS-GMSC and SMS-IWMSC of a 5G core (TS 23.540): NRF registration and discovery, routing information from the UDM, MT to the IP-SM-GW or SMSF over HTTP/2, MO from them, alerts from the UDM; per subscriber with fallback to MAP or Diameter ([docs/5g.md](docs/5g.md))
@@ -223,13 +224,14 @@ func main() {
     router.SetServer(server)
 
     // Next hops, and the routes to them
+    agreedTPS := 50 // messages per second, as agreed with the operator
     pools := gateway.NewPoolManager(router.HandleDeliver, logger)
     router.SetPoolManager(pools)
     defer router.StopDeliveries() // after the pools, before the store
     defer pools.Close()
     if err := pools.Add(ctx, &gateway.SouthboundPoolConfig{
         Name: "smsc", Host: "smsc.example.com", Port: 2775,
-        SystemID: "myapp", PasswordEnv: "SMSC_PASSWORD", InterfaceVersion: "3.4",
+        SystemID: "myapp", PasswordEnv: "SMSC_PASSWORD", InterfaceVersion: "3.4", MaxTPS: &agreedTPS,
     }); err != nil {
         logger.Fatal("pool", zap.Error(err))
     }
@@ -349,8 +351,8 @@ version is set; the error names all of them at once, without their values.
 | `GW_SECRET_KEY_FILE` | `secret.key` in `GW_DATA_DIR` | Key (32 bytes or more) that seals the passwords of next-hop pools in the store (AES-256-GCM). Without it the gateway makes `secret.key` in the data directory at the first start (mode 0600); keep that directory private or point this at a key kept elsewhere, such as a systemd credential. A pool whose stored password does not open with the key is left out at start with an error in the log: create it again |
 | `GW_AUDIT_RETENTION_DAYS` | `400` | Days the audit log is kept |
 | `GW_CALLBACK_ALLOW` | | Internal addresses HTTP callbacks may reach (MO routes with an http target and the REST `callback_url`), comma-separated: addresses, networks (`10.1.0.0/16`) or host names. Public addresses need no entry; loopback, private, link-local (`169.254.169.254` too), unspecified, multicast and other reserved addresses are refused unless listed. Checked when the URL is set and again at every connection, so a name that later resolves to an internal address is refused. Redirects are not followed |
-| `GW_FORWARD_WORKERS` | `64` | Southbound forwarding goroutines. Every pool adds connections x window |
-| `GW_FORWARD_QUEUE_SIZE` | `10000` | Messages waiting in memory for a forwarding goroutine; more wait in the store |
+| `GW_FORWARD_WORKERS` | `64` | Goroutines that choose the next hop of each message. Every pool has its own for sending: connections x window |
+| `GW_FORWARD_QUEUE_SIZE` | `10000` | Messages waiting in memory for each next hop; more wait in the store |
 | `GW_RATE_LIMIT_TPS` | `0` | Max submits/sec per client account, over all its sessions (0 = unlimited) |
 | `GW_MAX_SUBMIT_RETRIES` | `3` | Retries before synthetic failure DLR |
 | `GW_SUBMIT_RETRY_INTERVAL_SEC` | `10` | Wait before a failed submit is sent again |

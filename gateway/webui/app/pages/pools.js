@@ -17,8 +17,9 @@ const sections = (edit) => [
       { name: "interface_version", label: "SMPP version", type: "select", options: ["3.4", "5.0"] },
       { name: "path", label: "Delivery path", type: "select", options: ["smpp", "map", "diameter"], help: "smpp: an SMSC; map: ss7-gateway; diameter: diameter-gateway. map and diameter answer after the delivery" },
       { name: "fallback_on", label: "Hand over to the route's next pool on", type: "list", full: true, help: "Paths map and diameter: unknown_user, absent, no_lookup, not_diameter (diameter only). Empty: never. A message that may have reached the handset is never handed over" },
-      { name: "connections", label: "Connections", type: "number", min: 1, help: "Default 2" },
-      { name: "window_size", label: "Window per connection", type: "number", min: 1, help: "Messages in flight per connection; default 100" },
+      { name: "connections", label: "Connections", type: "number", min: 1, help: "Default 1. Not more than the operator allows for the account" },
+      { name: "window_size", label: "Window per connection", type: "number", min: 1, help: "Messages in flight per connection, as agreed with the operator. Default 10, or 5000 when it answers after the delivery" },
+      { name: "max_tps", label: "Messages per second", type: "number", min: 0, help: "The rate agreed with the operator, for all connections together. 0: no limit. Required unless it answers after the delivery" },
       { name: "tls_enabled", label: "TLS", type: "checkbox" },
       { name: "tls_insecure_skip_verify", label: "Accept any certificate (lab only)", type: "checkbox" },
     ],
@@ -51,6 +52,7 @@ function body(v) {
   out.retry_schedule_sec = (v.retry_schedule_sec ?? []).map(Number).filter((x) => x > 0);
   if (!out.retry_schedule_sec.length) delete out.retry_schedule_sec;
   if (!out.fallback_on?.length) delete out.fallback_on;
+  if (v.max_tps == null || v.max_tps === "") delete out.max_tps;
   if (!out.password) delete out.password;
   if (!out.password_env) delete out.password_env;
   return out;
@@ -61,7 +63,7 @@ export function editPool(pool, done) {
   return k.formDialog({
     title: edit ? `Edit ${pool.name}` : "New next-hop pool",
     sections: sections(edit),
-    values: { bind_mode: "transceiver", interface_version: "3.4", path: "smpp", connections: 2, window_size: 100, ...pool },
+    values: { bind_mode: "transceiver", interface_version: "3.4", path: "smpp", ...pool },
     submit: edit ? "Save and reconnect" : "Create and connect",
     intro: edit ? "Saving connects the pool with the new settings first; if that fails, the running pool stays as it is." : "The pool connects when it is created; it is only saved if a connection works.",
     wide: true,
@@ -78,6 +80,13 @@ export function editPool(pool, done) {
 async function deletePool(name, done) {
   const ok = await k.confirm({ title: `Delete ${name}`, text: "The pool disconnects now. Routes that name it skip it; a route with no other pool stops delivering.", confirm: "Delete pool", danger: true });
   if (ok) await act(() => k.del(`api/pools/${seg(name)}`), `${name} deleted`, done);
+}
+
+// What makes messages wait for this next hop, null for nothing.
+export function heldBy(e) {
+  if (e.limited_by === "rate") return "held back by its messages per second";
+  if (e.limited_by === "window") return e.kind === "5g" ? "held back by GW_5G_WINDOW" : "held back by its window";
+  return null;
 }
 
 const builtIn = { device: "devices", "5g": "5g" };
@@ -139,6 +148,7 @@ function detail(ctx, name) {
       ["Delivery path", p.path || "smpp"],
       ["Hands over on", p.fallback_on?.length ? p.fallback_on.join(", ") : "never"],
       ["Connections", `${p.connections} × window ${p.window_size}`],
+      ["Messages per second", p.max_tps ? `at most ${k.num(p.max_tps)}` : p.max_tps === 0 || p.response_after_delivery ? "no limit" : k.chip("warn", "not set: enter the operator's rate")],
       ["Password", p.password_env ? `from ${p.password_env}` : p.password_set ? "set" : "none"],
       ["TLS", p.tls_enabled ? (p.tls_insecure_skip_verify ? "on, any certificate" : "on") : "off"],
       ["Source address", or(p.source_addr)],
@@ -155,7 +165,8 @@ function detail(ctx, name) {
       { label: "State", value: e.healthy ? (e.active < e.connections ? "partial" : "up") : "down", tone: e.healthy ? (e.active < e.connections ? "warn" : "ok") : "crit" },
       { label: "Connections up", value: `${e.active} of ${e.connections}` },
       { label: "Window in use", value: e.window_size ? `${k.num(e.window_used)} of ${k.num(e.window_size)}` : "–" },
-      { label: "Sent", value: rate(e.tps), unit: "per s" },
+      { label: "Sent", value: rate(e.tps), unit: e.max_tps ? `of ${k.num(e.max_tps)} per s` : "per s" },
+      { label: "Waiting", value: k.num(e.waiting), sub: heldBy(e) ?? "", tone: e.limited_by ? "warn" : "" },
     ]) : k.empty("This pool is not running."));
   });
   section(ctx, used, (s) => k.get("api/routes/mt", s), (routes) => k.table({

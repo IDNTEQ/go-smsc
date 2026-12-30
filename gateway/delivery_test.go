@@ -642,20 +642,20 @@ func TestHeldMessageAfterARouteChange(t *testing.T) {
 // the queue in several batches.
 func TestRetriesToOneHandsetDoNotOverlap(t *testing.T) {
 	r := NewRouter(openTestStore(t), newTestMetrics(), Config{}, openTestStore(t).logger)
-	if !r.startRetrying("+111") || r.startRetrying("111") {
+	if !r.startRetrying("+111", "p") || r.startRetrying("111", "p") {
 		t.Error("two workers for one handset")
 	}
 	r.retryHeld([]*PendingSubmit{{GwMsgID: "a", MSISDN: "111", NextAttempt: time.Now(), Deadline: time.Now().Add(time.Hour)}})
 	if n := r.store.PendingSubmitRetryCount(); n != 1 {
 		t.Errorf("%d messages put back, want 1", n)
 	}
-	r.stopRetrying("111")
-	if !r.startRetrying("111") || len(r.handsets) != 1 {
+	r.stopRetrying("111", "p")
+	if !r.startRetrying("111", "p") || len(r.handsets) != 1 {
 		t.Error("handset not free again")
 	}
-	r.stopRetrying("111")
-	if len(r.handsets) != 0 || r.retrying != 0 {
-		t.Errorf("left over: %v %d", r.handsets, r.retrying)
+	r.stopRetrying("111", "p")
+	if len(r.handsets) != 0 || len(r.retrying) != 0 {
+		t.Errorf("left over: %v %v", r.handsets, r.retrying)
 	}
 }
 

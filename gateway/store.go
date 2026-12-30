@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
+	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -51,13 +54,21 @@ type PendingSubmit struct {
 	// AwaitHandset: the last attempt found the handset unavailable
 	// (delivery_failure_reason 0); the message waits for it to come back.
 	AwaitHandset bool `json:"await_handset,omitempty"`
+	// Lane is the next hop the message waits for room at (lanes.go); empty in
+	// the general queue.
+	Lane string `json:"lane,omitempty"`
+	// ThrottledSince: the SMSC has refused the message as one too many since
+	// then (waitThrottled).
+	ThrottledSince time.Time `json:"throttled_since,omitzero"`
 	// Only in an active record: how far the delivery has come.
 	Sent      bool          `json:"sent,omitempty"`        // the SMSC may have the message
 	SmscMsgID string        `json:"smsc_msg_id,omitempty"` // it was delivered
 	Final     *finalReceipt `json:"final,omitempty"`       // it was given up
-	// tried are the pools that said, in the current attempt, that they do not
-	// serve the destination (notServedError); not stored.
-	tried map[string]bool
+	// Tried are the pools that said, in the current attempt, that they do not
+	// serve the destination (notServedError).
+	Tried map[string]bool `json:"tried,omitempty"`
+	// inLane: a lane's worker sends the message (lanes.go).
+	inLane bool
 }
 
 // PendingDeliver represents a DLR/MO that couldn't be delivered to an engine
@@ -77,6 +88,7 @@ type PendingDeliver struct {
 //   - "msg:{smppMsgID}"                  -> SubmitRecord (message cache)
 //   - "retry:{timestamp}:{id}"          -> PendingDeliver (northbound retry queue)
 //   - "submit-retry:{due}:{id}"         -> PendingSubmit (southbound retry queue)
+//   - "submit-lane:{pool}:{due}:{id}"   -> PendingSubmit waiting for room at its next hop (lanes.go)
 //   - "submit-wait:{msisdn}:{id}"       -> key of a held message in the retry queue
 //   - "mo-callback:{received}-{n}"      -> pendingMOCallback (MO an HTTP target has not taken yet)
 //   - "submit-active:{id}"              -> PendingSubmit an accepted message that is not in the retry queue and has no result yet
@@ -96,6 +108,10 @@ type MessageStore struct {
 	// submitRetryMu: draining the submit retry queue and moving messages in it
 	// exclude each other.
 	submitRetryMu sync.Mutex
+
+	// Messages waiting for room at a next hop, by its name (submit-lane:).
+	laneMu    sync.Mutex
+	laneCount map[string]int
 
 	// Queues per account (queue_accounts.go).
 	accounts accountQueues
@@ -128,7 +144,7 @@ func NewMessageStore(dataDir string, logger *zap.Logger) (*MessageStore, error) 
 		return nil, fmt.Errorf("open pebble store at %s: %w", dataDir, err)
 	}
 
-	s := &MessageStore{db: db, logger: logger, stop: make(chan struct{})}
+	s := &MessageStore{db: db, logger: logger, stop: make(chan struct{}), laneCount: map[string]int{}}
 	s.accounts.init()
 	if err := s.countSubmitQueues(); err != nil {
 		_ = db.Close()
@@ -273,6 +289,14 @@ func (s *MessageStore) DropDeliver(d *storedDeliver) error {
 	return nil
 }
 
+const (
+	submitRetryPrefix = "submit-retry:"
+	submitLanePrefix  = "submit-lane:"
+)
+
+// lanePrefix is the key prefix of the messages waiting for room at a next hop.
+func lanePrefix(pool string) string { return submitLanePrefix + url.QueryEscape(pool) + ":" }
+
 // retryKeys returns the keys of a queued submit: its place in the queue, by
 // the time it is due, and for a held message the one to find it by handset.
 func (p *PendingSubmit) retryKeys() (queue, wait []byte) {
@@ -281,7 +305,11 @@ func (p *PendingSubmit) retryKeys() (queue, wait []byte) {
 		due = p.NextAttempt
 		wait = []byte("submit-wait:" + waitKeyDigits(p.MSISDN) + ":" + p.GwMsgID)
 	}
-	return []byte(fmt.Sprintf("submit-retry:%020d:%s", due.UnixNano(), p.GwMsgID)), wait
+	prefix := submitRetryPrefix
+	if p.Lane != "" {
+		prefix = lanePrefix(p.Lane)
+	}
+	return []byte(fmt.Sprintf("%s%020d:%s", prefix, due.UnixNano(), p.GwMsgID)), wait
 }
 
 // queue is what a message in the submit retry queue waits for.
@@ -289,8 +317,8 @@ func (p *PendingSubmit) queue() int {
 	switch {
 	case p.AwaitHandset:
 		return queueCoverage
-	case p.NextAttempt.IsZero() && p.RetryCount == 0:
-		return queueReady // did not fit in the forward queue
+	case p.NextAttempt.IsZero() && p.RetryCount == 0 && p.ThrottledSince.IsZero():
+		return queueReady // waits for room
 	default:
 		return queueRetry
 	}
@@ -354,9 +382,35 @@ func (s *MessageStore) EnqueueSubmitRetry(pending *PendingSubmit) error {
 	if err := batch.Commit(pebble.NoSync); err != nil {
 		return err
 	}
-	s.submitQueued[pending.queue()].Add(1)
-	s.accounts.add(pending.ConnID, pending.queue(), 1)
+	s.countQueued(pending, 1)
 	return nil
+}
+
+// countQueued counts a message into or out of the submit queue.
+func (s *MessageStore) countQueued(p *PendingSubmit, delta int) {
+	s.submitQueued[p.queue()].Add(int64(delta))
+	s.accounts.add(p.ConnID, p.queue(), delta)
+	if p.Lane != "" {
+		s.laneMu.Lock()
+		if s.laneCount[p.Lane] += delta; s.laneCount[p.Lane] <= 0 {
+			delete(s.laneCount, p.Lane)
+		}
+		s.laneMu.Unlock()
+	}
+}
+
+// LaneWaiting returns the stored messages that wait for room at a next hop.
+func (s *MessageStore) LaneWaiting(pool string) int {
+	s.laneMu.Lock()
+	defer s.laneMu.Unlock()
+	return s.laneCount[pool]
+}
+
+// Lanes returns the next hops that stored messages wait for.
+func (s *MessageStore) Lanes() []string {
+	s.laneMu.Lock()
+	defer s.laneMu.Unlock()
+	return slices.Collect(maps.Keys(s.laneCount))
 }
 
 // ReleaseSubmitRetries makes the messages held for a handset due at the given
@@ -397,13 +451,24 @@ func (s *MessageStore) ReleaseSubmitRetries(msisdn string, due time.Time) (int, 
 
 // DrainSubmitRetries takes up to limit submit retries that are due out of the
 // queue. They are recorded as active in the same write, until EndDelivery or
-// EnqueueSubmitRetry. Pass limit <= 0 for unlimited.
+// EnqueueSubmitRetry. Pass limit <= 0 for unlimited. A paused account's
+// messages stay in the queue until it is resumed.
 func (s *MessageStore) DrainSubmitRetries(limit int) ([]*PendingSubmit, error) {
+	return s.drainSubmits(submitRetryPrefix, limit)
+}
+
+// DrainLane does the same for the messages that wait for room at a next hop.
+// Those of a paused account go to the general queue.
+func (s *MessageStore) DrainLane(pool string, limit int) ([]*PendingSubmit, error) {
+	return s.drainSubmits(lanePrefix(pool), limit)
+}
+
+func (s *MessageStore) drainSubmits(prefix string, limit int) ([]*PendingSubmit, error) {
 	s.submitRetryMu.Lock()
 	defer s.submitRetryMu.Unlock()
 	iter, err := s.db.NewIter(&pebble.IterOptions{
-		LowerBound: []byte("submit-retry:"),
-		UpperBound: []byte(fmt.Sprintf("submit-retry:%020d:", time.Now().UnixNano())),
+		LowerBound: []byte(prefix),
+		UpperBound: []byte(fmt.Sprintf("%s%020d:", prefix, time.Now().UnixNano())),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("create submit retry iterator: %w", err)
@@ -411,6 +476,7 @@ func (s *MessageStore) DrainSubmitRetries(limit int) ([]*PendingSubmit, error) {
 	defer func() { _ = iter.Close() }()
 
 	var results []*PendingSubmit
+	var parked []string // lanes of the messages moved to the general queue
 	batch := s.db.NewBatch()
 	defer func() { _ = batch.Close() }()
 	deleted := 0
@@ -428,12 +494,23 @@ func (s *MessageStore) DrainSubmitRetries(limit int) ([]*PendingSubmit, error) {
 		if err := json.Unmarshal(val, &pending); err != nil {
 			continue
 		}
-		if s.accounts.paused(pending.ConnID) {
-			continue // stays in the queue until the account is resumed
-		}
-		results = append(results, &pending)
 		keyCopy := make([]byte, len(iter.Key()))
 		copy(keyCopy, iter.Key())
+		if s.accounts.paused(pending.ConnID) {
+			if pending.Lane != "" {
+				parked = append(parked, pending.Lane)
+				pending.Lane = ""
+				data, err := json.Marshal(&pending)
+				if err != nil {
+					return nil, err
+				}
+				queue, _ := pending.retryKeys()
+				_ = batch.Delete(keyCopy, pebble.NoSync)
+				_ = batch.Set(queue, data, pebble.NoSync)
+			}
+			continue
+		}
+		results = append(results, &pending)
 		_ = batch.Delete(keyCopy, pebble.NoSync)
 		if _, wait := pending.retryKeys(); wait != nil {
 			_ = batch.Delete(wait, pebble.NoSync)
@@ -441,7 +518,7 @@ func (s *MessageStore) DrainSubmitRetries(limit int) ([]*PendingSubmit, error) {
 		_ = batch.Set(pending.activeKey(), val, pebble.NoSync)
 		deleted++
 	}
-	if deleted == 0 {
+	if deleted == 0 && len(parked) == 0 {
 		return nil, nil
 	}
 
@@ -450,9 +527,16 @@ func (s *MessageStore) DrainSubmitRetries(limit int) ([]*PendingSubmit, error) {
 		return nil, fmt.Errorf("commit submit retry drain batch: %w", err)
 	}
 	for _, p := range results {
-		s.submitQueued[p.queue()].Add(-1)
-		s.accounts.add(p.ConnID, p.queue(), -1)
+		s.countQueued(p, -1)
+		p.Lane = ""
 	}
+	s.laneMu.Lock()
+	for _, l := range parked {
+		if s.laneCount[l]--; s.laneCount[l] <= 0 {
+			delete(s.laneCount, l)
+		}
+	}
+	s.laneMu.Unlock()
 
 	return results, nil
 }
@@ -482,15 +566,18 @@ func (s *MessageStore) SubmitQueues() (q [queueCount]int) {
 
 // countSubmitQueues counts the submit retry queue when the store opens.
 func (s *MessageStore) countSubmitQueues() error {
-	return s.ScanPrefix("submit-retry:", func(_ string, data []byte) error {
+	count := func(_ string, data []byte) error {
 		var p PendingSubmit
 		if err := json.Unmarshal(data, &p); err != nil {
 			return nil // DrainSubmitRetries skips it as well
 		}
-		s.submitQueued[p.queue()].Add(1)
-		s.accounts.add(p.ConnID, p.queue(), 1)
+		s.countQueued(&p, 1)
 		return nil
-	})
+	}
+	if err := s.ScanPrefix(submitRetryPrefix, count); err != nil {
+		return err
+	}
+	return s.ScanPrefix(submitLanePrefix, count)
 }
 
 // Cleanup removes submit records older than ttl

@@ -198,7 +198,7 @@ func TestNoMessageIsLostInACrash(t *testing.T) {
 // What waits in the forward queue when the gateway stops is sent after the
 // next start, once.
 func TestStopWithABacklog(t *testing.T) {
-	const messages = 1000
+	const messages = 5000
 	store := openTestStore(t)
 	first := &countingSubmitter{sent: map[uint32][]time.Time{}}
 	r := NewRouter(store, newTestMetrics(), Config{ForwardQueueSize: 300}, zaptest.NewLogger(t))
@@ -250,7 +250,7 @@ func restartRouter(t *testing.T, store *MessageStore) *countingSubmitter {
 // activeIDs returns the messages of the store that have no result yet.
 func activeIDs(t *testing.T, store *MessageStore) []string {
 	var ids []string
-	for _, prefix := range []string{"submit-active:", "submit-retry:"} {
+	for _, prefix := range []string{"submit-active:", submitRetryPrefix, submitLanePrefix} {
 		if err := store.ScanPrefix(prefix, func(key string, _ []byte) error { ids = append(ids, key); return nil }); err != nil {
 			t.Fatal(err)
 		}

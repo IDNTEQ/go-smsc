@@ -22,6 +22,15 @@ type pathed interface {
 	Path() string
 }
 
+// reserver is a submitter whose messages wait for a place in a window and for
+// their turn under a rate limit before they are sent.
+type reserver interface {
+	pathed
+	// Reserve waits until a message can be sent now. The caller sends exactly
+	// one with the returned function.
+	Reserve() (send func(body []byte) (*smpp.SubmitResponse, error), err error)
+}
+
 // pathSubmitter is a submitter that chooses the delivery path per message and
 // reports it with the response.
 type pathSubmitter interface {
