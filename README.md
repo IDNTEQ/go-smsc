@@ -176,6 +176,9 @@ The log has a warning, the dashboard a notice, and `GET /admin/api/stats` lists 
 after its retries. The message log says why, and `smscgw_route_resolutions_total{type="mt"}` counts
 each such attempt as `no_route` or `pool_down`.
 
+How to choose window, connections and rate, and how to find what holds messages back:
+[docs/tuning.md](docs/tuning.md); for several systems in a row: [docs/tuning-chain.md](docs/tuning-chain.md).
+
 ### Build Static Binary
 
 ```bash
