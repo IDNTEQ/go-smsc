@@ -7,7 +7,10 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -196,6 +199,11 @@ type eeSubscriptions struct {
 type eeSub struct {
 	gpsi, id, token, root string
 	expires               time.Time
+	overIP                bool     // it covers reachability over IP too
+	refs                  []string // its monitoring configurations
+	// retired: no longer wanted while the UDM still has it. Set before its id
+	// was known, the request that creates it removes it.
+	retired bool
 }
 
 func (s *eeSubscriptions) has(gpsi string) bool {
@@ -212,14 +220,43 @@ func (s *eeSubscriptions) count() int {
 }
 
 func (s *eeSubscriptions) remove(e *eeSub) {
-	delete(s.byGPSI, e.gpsi)
+	if s.byGPSI[e.gpsi] == e {
+		delete(s.byGPSI, e.gpsi)
+	}
 	delete(s.byToken, e.token)
+}
+
+// overIP reports whether the return of a subscriber over SMS over IP matters:
+// an IP-SM-GW serves it, or the UDM named no node at all and an IMS
+// registration may be how it comes back (never when GW_5G_DOMAIN_ORDER leaves
+// IMS out). For a subscriber with only an SMSF it does not: that event tells of
+// a reachable UE "regardless of an SMSF being registered" (TS 29.503
+// 6.4.6.3.8), too early for SMS over NAS.
+func (g *FiveG) overIP(targets []target) bool {
+	if len(targets) == 0 {
+		return slices.Contains(g.cfg.DomainOrder, DomainIMS)
+	}
+	return slices.ContainsFunc(targets, func(t target) bool { return t.kind == sbi.TargetIPSMGW })
+}
+
+// monitoring is what a subscription asks for: memory available, reachable for
+// SMS over NAS (through an SMSF) and over IP (through an IP-SM-GW).
+func (g *FiveG) monitoring(overIP bool) map[string]sbi.MonitoringConfiguration {
+	m := map[string]sbi.MonitoringConfiguration{"2": {EventType: sbi.EventUEMemoryAvailableForSM}}
+	if slices.Contains(g.cfg.DomainOrder, DomainNAS) {
+		m["1"] = sbi.MonitoringConfiguration{EventType: sbi.EventUEReachabilityForSMS, ReachabilityForSmsCfg: sbi.ReachabilityForSMSOverNAS}
+	}
+	if overIP {
+		m["3"] = sbi.MonitoringConfiguration{EventType: sbi.EventUEReachabilityForSMS, ReachabilityForSmsCfg: sbi.ReachabilityForSMSOverIP}
+	}
+	return m
 }
 
 // subscribe asks the UDM to tell when the UE is reachable for SMS or has
 // memory again (TS 23.540 5.1.5 step 11, 5.1.8), unless a subscription for it
-// is open. It reports whether one is open now.
-func (g *FiveG) subscribe(ctx context.Context, gpsi string) bool {
+// is open. overIP: also when it is reachable over SMS over IP; an open
+// subscription without that is replaced. It reports whether one is open now.
+func (g *FiveG) subscribe(ctx context.Context, gpsi string, overIP bool) bool {
 	b := make([]byte, 16)
 	if _, err := rand.Read(b); err != nil {
 		return false
@@ -228,14 +265,20 @@ func (g *FiveG) subscribe(ctx context.Context, gpsi string) bool {
 	expires := time.Now().Add(g.cfg.AlertTTL)
 	// One subscription per subscriber; its token is known before the UDM
 	// can use it, so an early notification finds it.
-	e := &eeSub{gpsi: gpsi, token: token, expires: expires}
+	monitoring := g.monitoring(overIP)
+	e := &eeSub{gpsi: gpsi, token: token, expires: expires, overIP: overIP, refs: slices.Collect(maps.Keys(monitoring))}
 	g.subs.mu.Lock()
-	if old, ok := g.subs.byGPSI[gpsi]; ok && time.Now().Before(old.expires) {
+	old, ok := g.subs.byGPSI[gpsi]
+	if ok && !time.Now().Before(old.expires) {
+		g.subs.remove(old)
+		old = nil
+	}
+	if old != nil && (old.overIP || !overIP) {
 		g.subs.mu.Unlock()
 		return true
-	} else if ok {
-		g.subs.remove(old)
 	}
+	// An old one that lacks something stays known by its token until the new
+	// one is there.
 	g.subs.byGPSI[gpsi] = e
 	g.subs.byToken[token] = e
 	g.subs.mu.Unlock()
@@ -243,16 +286,16 @@ func (g *FiveG) subscribe(ctx context.Context, gpsi string) bool {
 		g.subs.mu.Lock()
 		if g.subs.byToken[token] == e {
 			g.subs.remove(e)
+			if old != nil && g.subs.byToken[old.token] == old {
+				g.subs.byGPSI[gpsi] = old
+			}
 		}
 		g.subs.mu.Unlock()
 	}
 	sub := &sbi.EeSubscription{
-		CallbackReference: g.cfg.sbiRoot() + eeCallbackPath + token,
-		MonitoringConfigurations: map[string]sbi.MonitoringConfiguration{
-			"1": {EventType: sbi.EventUEReachabilityForSMS, ReachabilityForSmsCfg: sbi.ReachabilityForSMSOverNAS},
-			"2": {EventType: sbi.EventUEMemoryAvailableForSM},
-		},
-		ReportingOptions: &sbi.ReportingOptions{MaxNumOfReports: 1, Expiry: expires.UTC().Format(time.RFC3339)},
+		CallbackReference:        g.cfg.sbiRoot() + eeCallbackPath + token,
+		MonitoringConfigurations: monitoring,
+		ReportingOptions:         &sbi.ReportingOptions{MaxNumOfReports: 1, Expiry: expires.UTC().Format(time.RFC3339)},
 	}
 	root, source, err := g.udmRoot(ctx, g.gmsc, sbi.ServiceNudmEE, gpsi, "")
 	if err != nil {
@@ -271,10 +314,24 @@ func (g *FiveG) subscribe(ctx context.Context, gpsi string) bool {
 	}
 	g.subs.mu.Lock()
 	e.id, e.root = id, root
+	var ended []eeSub
+	if e.retired {
+		ended = append(ended, *e) // reported or replaced before the answer came
+	}
+	if old != nil && g.subs.byToken[old.token] == old {
+		g.subs.remove(old)
+		old.retired = true
+		if old.id != "" {
+			ended = append(ended, *old)
+		}
+	}
 	n := len(g.subs.byGPSI)
 	g.subs.mu.Unlock()
+	for _, s := range ended {
+		g.unsubscribe(ctx, s)
+	}
 	g.m.subscriptions.Set(float64(n))
-	g.logger.Info("alert subscription at the UDM", zap.String("gpsi", gpsi), zap.String("subscription", id))
+	g.logger.Info("alert subscription at the UDM", zap.String("gpsi", gpsi), zap.String("subscription", id), zap.Bool("over_ip", overIP))
 	return true
 }
 
@@ -294,8 +351,19 @@ func (g *FiveG) handleEENotify(w http.ResponseWriter, r *http.Request) {
 	}
 	g.subs.mu.Lock()
 	e := g.subs.byToken[token]
+	var ended *eeSub
 	if e != nil {
-		g.subs.remove(e) // one report per subscription; the UDM deletes it
+		// The first report is enough: the messages are released. maxNumOfReports
+		// counts per event (TS 29.503 5.5.2.2.2), so the UDM keeps the
+		// subscription while others are open, and we remove it.
+		g.subs.remove(e)
+		e.retired = slices.ContainsFunc(e.refs, func(ref string) bool {
+			return !slices.ContainsFunc(reports, func(r sbi.MonitoringReport) bool { return strconv.Itoa(r.ReferenceID) == ref })
+		})
+		if e.retired && e.id != "" {
+			c := *e
+			ended = &c
+		}
 	}
 	n := len(g.subs.byGPSI)
 	g.subs.mu.Unlock()
@@ -309,6 +377,15 @@ func (g *FiveG) handleEENotify(w http.ResponseWriter, r *http.Request) {
 		g.m.inc("notify|" + rep.EventType)
 	}
 	w.WriteHeader(http.StatusNoContent)
+	if ended != nil {
+		g.wg.Add(1)
+		go func() {
+			defer g.wg.Done()
+			ctx, cancel := context.WithTimeout(g.ctx, g.cfg.Timeout)
+			defer cancel()
+			g.unsubscribe(ctx, *ended)
+		}()
+	}
 	msisdn := strings.TrimPrefix(e.gpsi, "msisdn-")
 	g.logger.Info("UDM: handset reachable for SMS", zap.String("msisdn", msisdn), zap.String("event", reports[0].EventType))
 	if f := g.alert.Load(); f != nil {
@@ -357,7 +434,15 @@ func (g *FiveG) unsubscribeAll(ctx context.Context) {
 		if e.id == "" {
 			continue // still being created; it expires at the UDM
 		}
-		err := (&sbi.UDM{Root: e.root, Client: g.client}).DeleteEeSubscription(ctx, g.gmsc, e.gpsi, e.id)
-		g.m.request("Nudm_EventExposure_Unsubscribe", err)
+		g.unsubscribe(ctx, e)
+	}
+}
+
+// unsubscribe removes a subscription at the UDM. One that fails expires there.
+func (g *FiveG) unsubscribe(ctx context.Context, e eeSub) {
+	err := (&sbi.UDM{Root: e.root, Client: g.client}).DeleteEeSubscription(ctx, g.gmsc, e.gpsi, e.id)
+	g.m.request("Nudm_EventExposure_Unsubscribe", err)
+	if err != nil {
+		g.logger.Info("alert subscription not removed at the UDM", zap.String("gpsi", e.gpsi), zap.Error(err))
 	}
 }

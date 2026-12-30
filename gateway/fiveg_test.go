@@ -65,7 +65,9 @@ type fakeCore struct {
 	mts         []fakeMT
 	callbacks   map[string]string // gpsi -> callbackReference
 	subscribed  int
-	token       string // answer of the NRF to a token request; "" refuses
+	eeSubs      map[string]sbi.EeSubscription // open subscriptions by id
+	eeHold      chan struct{}                 // the next one is answered when this closes
+	token       string                        // answer of the NRF to a token request; "" refuses
 }
 
 type fakeMT struct {
@@ -86,7 +88,7 @@ func h2cServer(t *testing.T, h http.Handler) *httptest.Server {
 
 func newFakeCore(t *testing.T) *fakeCore {
 	c := &fakeCore{t: t, registered: map[string]*sbi.NFProfile{}, heartbeats: map[string]int{},
-		udmPlans: map[string][]udmAnswer{}, mtPlans: map[string][]smsfAnswer{}, callbacks: map[string]string{}}
+		udmPlans: map[string][]udmAnswer{}, mtPlans: map[string][]smsfAnswer{}, callbacks: map[string]string{}, eeSubs: map[string]sbi.EeSubscription{}}
 	nrf := http.NewServeMux()
 	nrf.HandleFunc("PUT /nnrf-nfm/v1/nf-instances/{id}", func(w http.ResponseWriter, r *http.Request) {
 		var p sbi.NFProfile
@@ -169,18 +171,34 @@ func newFakeCore(t *testing.T) *fakeCore {
 	udm.HandleFunc("POST /nudm-ee/v1/{gpsi}/ee-subscriptions", func(w http.ResponseWriter, r *http.Request) {
 		var s sbi.EeSubscription
 		_ = json.NewDecoder(r.Body).Decode(&s)
-		if s.MonitoringConfigurations["1"].EventType != sbi.EventUEReachabilityForSMS || s.ReportingOptions == nil || s.ReportingOptions.MaxNumOfReports != 1 {
+		if s.MonitoringConfigurations["2"].EventType != sbi.EventUEMemoryAvailableForSM || s.ReportingOptions == nil || s.ReportingOptions.MaxNumOfReports != 1 {
 			sbi.WriteProblem(w, 400, "", "unexpected subscription")
 			return
 		}
 		c.mu.Lock()
 		c.callbacks[r.PathValue("gpsi")] = s.CallbackReference
 		c.subscribed++
+		id := fmt.Sprintf("sub-%d", c.subscribed)
+		c.eeSubs[id] = s
+		hold := c.eeHold
+		c.eeHold = nil
 		c.mu.Unlock()
-		w.Header().Set("Location", c.udm.URL+"/nudm-ee/v1/"+r.PathValue("gpsi")+"/ee-subscriptions/sub-1")
+		if hold != nil {
+			<-hold
+		}
+		w.Header().Set("Location", c.udm.URL+"/nudm-ee/v1/"+r.PathValue("gpsi")+"/ee-subscriptions/"+id)
 		writeJSONStatus(w, 201, sbi.CreatedEeSubscription{EeSubscription: s})
 	})
-	udm.HandleFunc("DELETE /nudm-ee/v1/{gpsi}/ee-subscriptions/{id}", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) })
+	udm.HandleFunc("DELETE /nudm-ee/v1/{gpsi}/ee-subscriptions/{id}", func(w http.ResponseWriter, r *http.Request) {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if _, ok := c.eeSubs[r.PathValue("id")]; !ok {
+			sbi.WriteProblem(w, 404, sbi.CauseSubscriptionNotFound, "")
+			return
+		}
+		delete(c.eeSubs, r.PathValue("id"))
+		w.WriteHeader(204)
+	})
 	udm.HandleFunc("GET /nudm-sdm/v2/{supi}/am-data", func(w http.ResponseWriter, r *http.Request) {
 		supi := r.PathValue("supi")
 		if !strings.HasPrefix(supi, supiOf) {
@@ -789,7 +807,7 @@ func TestFiveG_OneSubscriptionPerSubscriber(t *testing.T) {
 			defer wg.Done()
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
-			h.g.subscribe(ctx, "msisdn-99910000230")
+			h.g.subscribe(ctx, "msisdn-99910000230", true)
 		}()
 	}
 	wg.Wait()

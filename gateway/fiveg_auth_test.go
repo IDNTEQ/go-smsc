@@ -94,7 +94,7 @@ func TestFiveG_MONeedsAnAccessToken(t *testing.T) {
 	// The notification of an open subscription is taken without a token.
 	alerts := make(chan string, 1)
 	h.g.SetAlertHandler(func(a *smpp.Alert) { alerts <- a.SourceAddr })
-	if !h.g.subscribe(context.Background(), "msisdn-99910000241") {
+	if !h.g.subscribe(context.Background(), "msisdn-99910000241", false) {
 		t.Fatal("no subscription")
 	}
 	h.core.mu.Lock()

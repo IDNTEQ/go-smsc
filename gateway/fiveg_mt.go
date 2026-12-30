@@ -168,7 +168,7 @@ func (g *FiveG) deliverMT(ctx context.Context, msisdn string, sm *submitSM, tpdu
 	ri, f := g.routingInfo(ctx, gpsi)
 	if f != nil {
 		if f.awaitHandset {
-			g.afterAbsence(gpsi, f, alert)
+			g.afterAbsence(gpsi, f, nil, alert)
 		}
 		return &mtResult{path: PathFiveG, fail: f}
 	}
@@ -184,7 +184,7 @@ func (g *FiveG) deliverMT(ctx context.Context, msisdn string, sm *submitSM, tpdu
 		g.m.mtOutcome("udm", "absent")
 		f := absent(stageLookup, layerGateway, gwNoNode, 0xFFFF, "the UDM named no node that can take SMS")
 		f.notServed = g.condition(FallbackAbsent)
-		g.afterAbsence(gpsi, f, alert)
+		g.afterAbsence(gpsi, f, nil, alert)
 		return &mtResult{path: PathFiveG, fail: f}
 	}
 
@@ -212,7 +212,7 @@ func (g *FiveG) deliverMT(ctx context.Context, msisdn string, sm *submitSM, tpdu
 		}
 	}
 	if last.fail != nil && last.fail.awaitHandset {
-		g.afterAbsence(gpsi, last.fail, alert)
+		g.afterAbsence(gpsi, last.fail, targets, alert)
 	}
 	return last
 }
@@ -639,10 +639,11 @@ func (g *FiveG) emitReceipt(msgID, msisdn string, sm *submitSM, submitted time.T
 
 // afterAbsence subscribes at the UDM for the handset's return when the
 // sender asked for an alert, and reports the delivery status if configured.
-func (g *FiveG) afterAbsence(gpsi string, f *mtFailure, alert bool) {
+// targets are the nodes the UDM named, none when it had none.
+func (g *FiveG) afterAbsence(gpsi string, f *mtFailure, targets []target, alert bool) {
 	if alert {
 		ctx, cancel := context.WithTimeout(g.ctx, g.cfg.Timeout)
-		g.subscribe(ctx, gpsi)
+		g.subscribe(ctx, gpsi, g.overIP(targets))
 		cancel()
 	}
 	if g.cfg.ReportStatus == "failure" {
