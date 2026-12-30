@@ -989,8 +989,12 @@ func (r *Router) drainRetries(maxAge time.Duration) {
 				_ = r.store.EnqueueRetry(fmt.Sprintf("retry-%d", time.Now().UnixNano()), p)
 				continue
 			}
-			// MO: try round-robin fallback.
-			connID = r.server.RoundRobinConnID()
+			// MO: another client gets it once the reconnect grace is over.
+			if at, away := r.server.DisconnectedAt(connID); away && time.Since(at) < r.reconnectGrace {
+				connID = ""
+			} else {
+				connID = r.server.RoundRobinConnID()
+			}
 		}
 		if connID == "" {
 			// No engines — re-enqueue.
