@@ -2,8 +2,6 @@ package gateway
 
 import (
 	"fmt"
-	"net"
-	"net/http"
 	"os"
 	"strconv"
 	"sync"
@@ -26,14 +24,6 @@ func TestFiveGMoreMessagesThanStreams(t *testing.T) {
 		delay, _ = time.ParseDuration(os.Getenv("GW_5G_LOAD_DELAY"))
 	}
 	h := startFiveG(t, func(c *FiveGConfig) { c.Window, c.MTTimeout, c.Timeout = window, 30*time.Second, 10*time.Second })
-	const streams = 100 // the least RFC 9113 6.5.2 recommends
-	var conns atomic.Int64
-	h.core.smsf.Config.HTTP2 = &http.HTTP2Config{MaxConcurrentStreams: streams}
-	h.core.smsf.Config.ConnState = func(_ net.Conn, s http.ConnState) {
-		if s == http.StateNew {
-			conns.Add(1)
-		}
-	}
 	const numbers = 200
 	for i := range numbers {
 		dest := fmt.Sprintf("99910%06d", i)
@@ -62,14 +52,14 @@ func TestFiveGMoreMessagesThanStreams(t *testing.T) {
 	wg.Wait()
 	d := time.Since(start)
 	t.Logf("%d messages, window %d, SMSF answers after %s with %d streams per connection: %.0f msg/s, %d connections, %d failed",
-		messages, window, delay, streams, float64(messages)/d.Seconds(), conns.Load(), failed.Load())
+		messages, window, delay, smsfStreams, float64(messages)/d.Seconds(), h.core.smsfConns.Load(), failed.Load())
 	if d > time.Duration((messages+window-1)/window)*delay*5 && !load {
 		t.Errorf("%d messages took %s: they waited for each other", messages, d)
 	}
 	if failed.Load() > 0 {
 		t.Errorf("%d messages failed", failed.Load())
 	}
-	if want := int64((window + streams - 1) / streams); conns.Load() > want {
-		t.Errorf("%d connections for %d messages at a time, want at most %d", conns.Load(), window, want)
+	if want := int64((window + smsfStreams - 1) / smsfStreams); h.core.smsfConns.Load() > want {
+		t.Errorf("%d connections for %d messages at a time, want at most %d", h.core.smsfConns.Load(), window, want)
 	}
 }
