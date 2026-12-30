@@ -127,6 +127,14 @@
   `forwarded`, not `delivered`.
 - The HTTP server ends its requests before the store closes at a stop.
 
+### HTTP callbacks
+
+- An MO whose HTTP target does not answer 2xx is stored and sent again (after 5 s, 30 s, then every
+  3 minutes, up to `GW_MAX_RETRY_AGE_MIN`). Before, it was lost and counted as delivered, and a 5G
+  handset that asked for a status report was told so.
+- A receipt callback that is sent again has the message's real status and numbers. Before, every
+  repeated callback said `DELIVRD`.
+
 ### Removed
 
 - The single next hop from the environment: `GW_SMSC_HOST`, `GW_SMSC_PORT`, `GW_SMSC_SYSTEM_ID`,

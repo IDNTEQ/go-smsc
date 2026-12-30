@@ -78,6 +78,7 @@ type PendingDeliver struct {
 //   - "retry:{timestamp}:{id}"          -> PendingDeliver (northbound retry queue)
 //   - "submit-retry:{due}:{id}"         -> PendingSubmit (southbound retry queue)
 //   - "submit-wait:{msisdn}:{id}"       -> key of a held message in the retry queue
+//   - "mo-callback:{received}-{n}"      -> pendingMOCallback (MO an HTTP target has not taken yet)
 //   - "submit-active:{id}"              -> PendingSubmit an accepted message that is not in the retry queue and has no result yet
 //
 // Counts are approximate; atomic counters track entry counts so

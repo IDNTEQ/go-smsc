@@ -282,7 +282,7 @@ func run(ctx context.Context, cfg gateway.Config, logger *zap.Logger) error {
 	gateway.RegisterUIRoutes(httpMux, gateway.Manifest(cfg.InstanceName(), identitySecret != nil, fiveG != nil))
 
 	// Callback retry loop
-	go router.RunCallbackRetryLoop(ctx, 10*time.Second)
+	go router.RunCallbackRetryLoop(ctx, 10*time.Second, cfg.MaxRetryAge)
 
 	// Start HTTP server
 	httpServer := &http.Server{

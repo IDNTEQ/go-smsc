@@ -623,13 +623,12 @@ func (r *Router) HandleDeliver(d *smpp.Deliver) error {
 
 	if smpp.IsDLR(d.ESMClass) {
 		r.handleDLR(d, start)
-	} else {
-		_, _ = r.handleMO(d, start)
+		return nil
 	}
-
-	// Always return nil to ACK the downstream SMSC immediately.
-	// If we can't deliver to the engine right now, we buffer it in Pebble.
-	return nil
+	// An MO no client takes now is stored. The SMSC gets a NACK only for one
+	// that could not be stored either, so that it keeps the message.
+	_, err := r.handleMO(d, start)
+	return err
 }
 
 // handleDLR routes a DLR deliver_sm to the engine that submitted the message.
@@ -778,10 +777,14 @@ func (r *Router) handleMO(d *smpp.Deliver, start time.Time) (bool, error) {
 		if target != nil {
 			r.metrics.RouteResolutions.WithLabelValues("mo", "routed").Inc()
 			if target.Type == "http" {
-				r.deliverMOCallback(target.CallbackURL, sourceAddr, destAddr, d.Payload)
-				r.metrics.MOTotal.WithLabelValues("http_route").Inc()
-				r.metrics.DeliverLatency.Observe(time.Since(start).Seconds())
-				return true, nil
+				delivered, err := r.deliverMOCallback(target.CallbackURL, sourceAddr, destAddr, d.Payload)
+				if delivered {
+					r.metrics.MOTotal.WithLabelValues("http_route").Inc()
+					r.metrics.DeliverLatency.Observe(time.Since(start).Seconds())
+				} else {
+					r.metrics.MOTotal.WithLabelValues("buffered").Inc()
+				}
+				return delivered, err
 			}
 			if target.Type == "smpp" && target.ConnID != "" {
 				// Route to specific SMPP connection.
