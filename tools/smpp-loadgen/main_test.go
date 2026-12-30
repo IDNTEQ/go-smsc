@@ -1,0 +1,86 @@
+package main
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"go.uber.org/zap"
+
+	"github.com/idnteq/go-smsc/mocksmsc"
+)
+
+func TestLoadConfig_ReportsEveryBadValue(t *testing.T) {
+	t.Setenv("LOADGEN_WINDOW", "many")
+	t.Setenv("LOADGEN_BINDS", "0")
+	t.Setenv("LOADGEN_REGISTER_DLR", "maybe")
+	_, err := loadConfig()
+	for _, v := range []string{"LOADGEN_TARGET_HOST", "LOADGEN_WINDOW", "LOADGEN_BINDS", "LOADGEN_REGISTER_DLR"} {
+		if err == nil || !strings.Contains(err.Error(), v) {
+			t.Errorf("%s not in %v", v, err)
+		}
+	}
+}
+
+// A receipt can come before the response to its submit.
+func TestCorrelate_EitherOrder(t *testing.T) {
+	lg := &loadGenerator{}
+	t0 := time.Now()
+	lg.correlate("a", t0, true)
+	lg.correlate("a", t0.Add(time.Second), false)
+	lg.correlate("b", t0.Add(time.Second), false)
+	if n := lg.dlrUnknown.Load(); n != 1 {
+		t.Fatalf("unknown = %d before the submit is seen, want 1", n)
+	}
+	lg.correlate("b", t0, true)
+	if lg.dlrReceived.Load() != 2 || lg.dlrUnknown.Load() != 0 {
+		t.Fatalf("received %d, unknown %d", lg.dlrReceived.Load(), lg.dlrUnknown.Load())
+	}
+	for _, d := range lg.dlrLat.Snapshot() {
+		if d != time.Second {
+			t.Errorf("latency %v, want 1s", d)
+		}
+	}
+}
+
+func TestRun_AgainstMockSMSC(t *testing.T) {
+	srv := mocksmsc.NewServer(mocksmsc.Config{Host: "127.0.0.1", RespDelayMs: 5, DLRSuccessRate: 1}, zap.NewNop())
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Stop()
+	dir := t.TempDir()
+	lg := &loadGenerator{logger: zap.NewNop(), cfg: loadgenConfig{
+		TargetHost: "127.0.0.1", TargetPort: srv.Port(), SystemID: "t", Password: "t", SourceAddr: "T", DestPrefix: "999", DestCount: 10,
+		Binds: 2, Window: 5, Messages: 100, PayloadSize: 32, RegisterDLR: true, SettleTimeout: 10 * time.Second, ArtifactsDir: dir,
+		DeliverWorkers: 2, DeliverQueue: 100,
+	}}
+	if err := lg.run(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	files, _ := filepath.Glob(filepath.Join(dir, "summary-*.json"))
+	if len(files) != 1 {
+		t.Fatalf("summaries: %v", files)
+	}
+	data, err := os.ReadFile(files[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var r resultSummary
+	if err := json.Unmarshal(data, &r); err != nil {
+		t.Fatal(err)
+	}
+	if r.SubmitSuccess != 100 || r.SubmitFailures != 0 || r.DLRReceived != 100 || r.DLRUnknown != 0 || r.MaxInFlight > 10 {
+		t.Fatalf("summary %+v", r)
+	}
+	numbers := map[string]bool{}
+	for _, m := range srv.Store().List() {
+		numbers[m.DestAddr] = true
+	}
+	if len(numbers) != 10 {
+		t.Fatalf("%d numbers used, want 10", len(numbers))
+	}
+}
