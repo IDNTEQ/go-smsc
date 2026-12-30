@@ -983,7 +983,7 @@ func (r *Router) drainRetries(maxAge time.Duration) {
 		isDLR := smpp.IsDLR(p.ESMClass)
 		connID := p.TargetConnID
 
-		if connID == "" || r.server.GetConnection(connID) == nil {
+		if connID == "" || r.server.receiver(connID) == nil {
 			if isDLR {
 				// DLRs must go back to the original engine — never round-robin.
 				_ = r.store.EnqueueRetry(fmt.Sprintf("retry-%d", time.Now().UnixNano()), p)
