@@ -310,6 +310,7 @@ func (s *Server) handleConnection(conn net.Conn) {
 					}
 					if err := s.writePDU(conn, resp); err == nil {
 						s.sendDLR(conn, messageID, destAddr, success)
+						s.answerMO(conn, messageID, sourceAddr, destAddr, success)
 					}
 				}()
 				continue
@@ -332,15 +333,7 @@ func (s *Server) handleConnection(conn net.Conn) {
 				case <-time.After(time.Duration(s.config.DLRDelayMs)*time.Millisecond + jitter):
 				}
 				s.sendDLR(c, mid, dest, ok)
-				if ok && s.config.EnableMO && len(s.config.MOPayload) > 0 {
-					moJitter := time.Duration(rand.Int63n(int64(s.config.MODelayMs)+1)) * time.Millisecond
-					select {
-					case <-s.done:
-						return
-					case <-time.After(time.Duration(s.config.MODelayMs)*time.Millisecond + moJitter):
-					}
-					s.sendMO(c, mid, dest, src, s.config.MOPayload)
-				}
+				s.answerMO(c, mid, src, dest, ok)
 			}(conn, messageID, sourceAddr, destAddr, success)
 
 		case smpp.CmdEnquireLink:
@@ -485,6 +478,21 @@ func (s *Server) sendDLR(conn net.Conn, messageID string, destAddr string, succe
 		zap.String("dest", destAddr),
 		zap.String("status", status),
 	)
+}
+
+// answerMO sends the configured MO, if any, some time after the receipt of a
+// delivered message.
+func (s *Server) answerMO(conn net.Conn, messageID, sourceAddr, destAddr string, delivered bool) {
+	if !delivered || !s.config.EnableMO || len(s.config.MOPayload) == 0 {
+		return
+	}
+	jitter := time.Duration(rand.Int63n(int64(s.config.MODelayMs)+1)) * time.Millisecond
+	select {
+	case <-s.done:
+		return
+	case <-time.After(time.Duration(s.config.MODelayMs)*time.Millisecond + jitter):
+	}
+	s.sendMO(conn, messageID, destAddr, sourceAddr, s.config.MOPayload)
 }
 
 // sendMO sends a simulated MO/PoR deliver_sm back to the client.

@@ -27,6 +27,13 @@
 - Admin UI: page **5G core**, dashboard widgets `idnteq-smsc-paths` and `idnteq-smsc-core`, pool
   path in the pool form; the manifest lists them.
 
+### Tools
+
+- `mock-smsc` has a Dockerfile and new options: `-dlr-success-rate`, `-mo-payload`, `-mo-delay` and
+  `-v`. The mock SMSC also sends its MO when it answers the submit after the delivery.
+- `tools/smpp-loadgen`, the SMPP load generator, moved here from ota-platform. `LOADGEN_TARGET_HOST`
+  is required, and a malformed setting stops it.
+
 ### Admin UI
 
 - Admin kit 1.1.1: an address with an invalid percent-encoding shows "not found", and names with a
