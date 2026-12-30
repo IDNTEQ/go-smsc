@@ -5,11 +5,14 @@ Some systems do not: a protocol gateway in front of a mobile network tries the d
 answers `submit_sm` with the result. It has no message store, so keeping the message and trying
 again is up to the sender.
 
-Set `response_after_delivery` on the pool for such a system. All other pools work as before.
+Set `response_after_delivery` on the pool for such a system. All other pools work as before. The
+5G module (the built-in pool `5g`, [5g.md](5g.md)) answers the same way and has the same
+settings as `GW_5G_*` variables.
 
 ```json
 {
   "name": "network",
+  "path": "map",
   "host": "127.0.0.1",
   "port": 2775,
   "system_id": "smsc",
@@ -31,6 +34,7 @@ Set `response_after_delivery` on the pool for such a system. All other pools wor
 | `request_alert` | `false` | Ask to be told when an absent handset is back |
 | `alert_fallback_min` | `60` | Try again after this time when an alert was promised but did not come |
 | `password_env` | | Environment variable with the password (any pool) |
+| `path` | `smpp` | What is behind the pool, for the stage metrics and the dashboard: `smpp` (an SMSC), `map` (ss7-gateway) or `diameter` (the Diameter gateway). `map` and `diameter` need `response_after_delivery` |
 
 ## Results
 

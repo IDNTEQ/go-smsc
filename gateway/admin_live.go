@@ -30,6 +30,30 @@ type LiveSnapshot struct {
 	Queue    LiveQueue      `json:"queue"`
 	Throttle LiveThrottle   `json:"throttle"`
 	Events   []SessionEvent `json:"events"`
+	// Paths are the delivery paths with traffic since the start (stage
+	// metrics), Core the 5G core when the 5G module runs.
+	Paths []LivePath `json:"paths"`
+	Core  *LiveCore  `json:"core,omitempty"`
+}
+
+// LivePath is one delivery path: attempts per second now, by outcome, and in
+// total since the start.
+type LivePath struct {
+	Path     string             `json:"path"`
+	Rate     float64            `json:"rate"`
+	Outcomes map[string]float64 `json:"outcomes"` // per second
+	Total    uint64             `json:"total"`
+}
+
+// LiveCore is the state of the 5G module.
+type LiveCore struct {
+	NFs           []nfState      `json:"nfs"` // NRF registrations; empty without an NRF
+	PeersUp       int            `json:"peers_up"`
+	Peers         int            `json:"peers"`
+	InFlight      map[string]int `json:"in_flight"` // by path
+	Window        int            `json:"window"`
+	Subscriptions int            `json:"subscriptions"`
+	DomainOrder   []string       `json:"domain_order"`
 }
 
 // LiveESME is a client account with its session.
@@ -51,7 +75,7 @@ type LiveESME struct {
 // LiveElement is a next-hop pool (an SMSC or the SS7 gateway behind it).
 type LiveElement struct {
 	Name        string  `json:"name"`
-	Kind        string  `json:"kind"` // smpp | device
+	Kind        string  `json:"kind"` // smpp | map | diameter | device | 5g
 	Host        string  `json:"host,omitempty"`
 	Connections int     `json:"connections"`
 	Active      int     `json:"active"`
@@ -103,6 +127,7 @@ type liveFeed struct {
 	in, out   int64
 	throttled int64
 	pools     map[string]poolState
+	paths     map[string]uint64
 }
 
 type poolState struct{ active, connections int }
@@ -286,9 +311,17 @@ func (f *liveFeed) build() LiveSnapshot {
 	pools := map[string]poolState{}
 	if pm := a.poolManager; pm != nil {
 		for _, p := range pm.ListWithHealth() {
-			el := LiveElement{Name: p.Name, Kind: "smpp", Connections: p.Connections, Active: p.ActiveConnections, Healthy: p.Healthy}
-			if p.Name == DevicePoolName {
+			el := LiveElement{Name: p.Name, Kind: PathSMPP, Connections: p.Connections, Active: p.ActiveConnections, Healthy: p.Healthy}
+			switch {
+			case p.Name == DevicePoolName:
 				el.Kind = "device"
+			case p.Name == FiveGPoolName:
+				el.Kind = "5g"
+				if a.fiveG != nil {
+					el.Connections = len(a.fiveG.peers.list())
+				}
+			case p.Path != "":
+				el.Kind = p.Path
 			}
 			if p.Host != "" {
 				el.Host = net.JoinHostPort(p.Host, strconv.Itoa(p.Port))
@@ -349,6 +382,28 @@ func (f *liveFeed) build() LiveSnapshot {
 	s.Throttle.ThrottledRate = rate(uint64(thr), uint64(f.throttled))
 	if s.Throttle.Accounts == nil {
 		s.Throttle.Accounts = []LiveThrottleRecord{}
+	}
+	// Delivery paths: those with attempts since the start.
+	counts := a.router.metrics.Stage.pathCounts()
+	s.Paths = []LivePath{}
+	for _, path := range stagePaths {
+		lp := LivePath{Path: path, Outcomes: map[string]float64{}}
+		for _, o := range stageOutcomes {
+			k := path + "|" + o
+			lp.Total += counts[k]
+			if r := rate(counts[k], f.paths[k]); r > 0 {
+				lp.Outcomes[o] = r
+				lp.Rate += r
+			}
+		}
+		if lp.Total > 0 {
+			lp.Rate = round1(lp.Rate)
+			s.Paths = append(s.Paths, lp)
+		}
+	}
+	f.paths = counts
+	if g := a.fiveG; g != nil {
+		s.Core = g.liveCore()
 	}
 	f.in, f.out, f.throttled, f.at = in, out, thr, now
 	return s

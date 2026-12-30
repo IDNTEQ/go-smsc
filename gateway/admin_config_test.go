@@ -188,7 +188,10 @@ func TestConfig_ImportErrors(t *testing.T) {
 		{"route to no pool", `{"format":"go-smsc-config","version":1,"mt_routes":[{"prefix":"1","pools":[{"name":"none"}]}]}`, "no pool named none"},
 		{"bad number", `{"format":"go-smsc-config","version":1,"filters":{"numbers":[{"number":"abc"}]}}`, "not a number"},
 		{"bad settings", `{"format":"go-smsc-config","version":1,"settings":{"cdr_retention_days":-1,"cdr_charge_on":"submit"}}`, "cdr_retention_days"},
-		{"device pool", `{"format":"go-smsc-config","version":1,"pools":[{"name":"device","host":"x","port":1}]}`, "device gateway"},
+		{"device pool", `{"format":"go-smsc-config","version":1,"pools":[{"name":"device","host":"x","port":1}]}`, "built-in next hop"},
+		{"5g pool", `{"format":"go-smsc-config","version":1,"pools":[{"name":"5g","host":"x","port":1}]}`, "built-in next hop"},
+		{"map pool without response after delivery", `{"format":"go-smsc-config","version":1,"pools":[{"name":"ss7","host":"x","port":1,"path":"map"}]}`, "needs response_after_delivery"},
+		{"unknown path", `{"format":"go-smsc-config","version":1,"pools":[{"name":"ss7","host":"x","port":1,"path":"sigtran"}]}`, "path must be smpp, map or diameter"},
 	}
 	for _, c := range cases {
 		rr := do(ts.mux, "POST", "/admin/api/config/preview", c.file, h)

@@ -10,6 +10,7 @@ import (
 type SMPPSubmitter struct {
 	pool *smpp.Pool
 	sent atomic.Uint64
+	path string // delivery path of the pool (stage metrics)
 }
 
 // NewSMPPSubmitter creates a Submitter backed by an SMPP connection pool.
@@ -21,6 +22,15 @@ func NewSMPPSubmitter(pool *smpp.Pool) *SMPPSubmitter {
 func (s *SMPPSubmitter) SubmitRaw(body []byte) (*smpp.SubmitResponse, error) {
 	s.sent.Add(1)
 	return s.pool.SubmitRaw(body)
+}
+
+// Path returns the delivery path of the pool: smpp, or map or diameter for a
+// network gateway behind it.
+func (s *SMPPSubmitter) Path() string {
+	if s.path == "" {
+		return PathSMPP
+	}
+	return s.path
 }
 
 // Sent returns how many submits were handed to the pool.

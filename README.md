@@ -2,11 +2,12 @@
 
 An SMPP 3.4 / 5.0 library and SMSC gateway for Go.
 
-Three packages, one module:
+Four packages, one module:
 
 - **`smpp/`** — SMPP client library with connection pooling, windowed flow control, and TLS
 - **`gateway/`** — Embeddable SMSC gateway with MSISDN-sticky routing, store-and-forward, REST API, admin UI, and prefix-based routing
 - **`mocksmsc/`** — Mock SMSC server for testing
+- **`sbi/`** — 5G service based interface for SMS: HTTP/2 client, NRF, UDM, SMSF, IP-SM-GW and SMS-IWMSC operations, RP and CP layer
 
 Plus a standalone binary: **`cmd/smsc-gateway/`**
 
@@ -146,6 +147,8 @@ CGO_ENABLED=0 go build -o smsc-gateway ./cmd/smsc-gateway
 - **Rate limiting** — per-connection TPS limits
 - **Graceful shutdown** — drain in-flight messages before stopping
 - **Device route** — a handset app with a SIM in a PC/SC reader acts as the SMSC for one MSISDN over a WebSocket (SMS-PP download, MO, BIP tunnel)
+- **5G service based SMS** — SMS-GMSC and SMS-IWMSC of a 5G core (TS 23.540): NRF registration and discovery, routing information from the UDM, MT to the IP-SM-GW or SMSF over HTTP/2, MO from them, alerts from the UDM; per subscriber with fallback to MAP or Diameter ([docs/5g.md](docs/5g.md))
+- **Delivery paths** — per route and prefix: SMPP to an SMSC, MAP via ss7-gateway, Diameter via the Diameter gateway (both SMPP 5.0 with answers after the delivery), the 5G core, the device route
 
 ### Embed in Your Application
 
@@ -239,9 +242,30 @@ Route the number with an MT route `{"prefix":"99910000096","pools":[{"name":"dev
 (admin API or `GW_BOOTSTRAP_FILE`). The bootstrap file can also list devices by
 `token_sha256` (`printf %s "$TOKEN" | sha256sum`).
 
+### 5G service based SMS
+
+With `GW_5G_SBI_ADDR` set, go-smsc is also the SMS-GMSC and SMS-IWMSC of a 5G core: the built-in
+pool `5g` asks the UDM which SMSF or IP-SM-GW serves a subscriber (Nudm_UECM_SendRoutingInfoForSM),
+delivers with MtForwardSm (Nipsmgw_SMService, Nsmsf_SMService; IMS first, then NAS, configurable),
+and serves MoForwardSm (Niwmsc_SMService) for MO. It registers with the NRF and discovers its peers
+there, or uses static peers. Results map to the same SMPP 5.0 codes and optional parameters as
+ss7-gateway's, so retries, alerts (from UDM event notifications) and receipts with the OTA proof of
+receipt (`0x1400`) work the same. A subscriber the 5G core does not serve goes to the route's next
+pool, e.g. MAP:
+
+```bash
+GW_5G_SBI_ADDR=127.0.10.20:7777 GW_5G_SC_ADDRESS=99990000001 \
+GW_5G_NRF_URI=http://127.0.10.10:7777 GW_5G_PEER_SCHEME=http ./smsc-gateway
+# MT route: {"prefix":"*","strategy":"failover","pools":[{"name":"5g"},{"name":"ss7"}]}
+```
+
+Specifications, operations, configuration and limitations: [docs/5g.md](docs/5g.md). The `sbi/`
+package holds the protocol side (HTTP/2 client, multipart bodies, NRF, UDM, SMSF, IP-SM-GW, RP and
+CP layer) and can be used on its own.
+
 ### Configuration
 
-All settings via environment variables:
+All settings via environment variables (`GW_5G_*` for the 5G module: [docs/5g.md](docs/5g.md#configuration)):
 
 | Variable | Default | Description |
 |----------|---------|-------------|

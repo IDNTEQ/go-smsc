@@ -508,6 +508,7 @@ func (r *Router) forwardSubmitRaw(p *PendingSubmit) {
 	gwMsgID, connID, destAddr, sourceAddr, rawBody := p.GwMsgID, p.ConnID, p.MSISDN, p.SourceAddr, p.RawBody
 
 	// Try route table first, fall back to single pool.
+	p.tried = nil
 	sub, pol := r.resolveSouth(p)
 	switch sub {
 	case nil:
@@ -531,10 +532,16 @@ func (r *Router) forwardSubmitRaw(p *PendingSubmit) {
 		r.enqueueSubmitRetryOrFail(gwMsgID, connID, destAddr, sourceAddr, rawBody, 0, false)
 		return
 	}
+	r.forwardPlain(sub, p)
+}
 
-	resp, release, err := r.submitSouth(sub, destAddr, rawBody)
+// forwardPlain sends a submit to a pool without a delivery policy: its SMSC
+// accepts it and reports the delivery in a receipt.
+func (r *Router) forwardPlain(sub Submitter, p *PendingSubmit) {
+	gwMsgID, connID, destAddr, sourceAddr, rawBody := p.GwMsgID, p.ConnID, p.MSISDN, p.SourceAddr, p.RawBody
+	resp, path, release, err := r.submitSouth(sub, destAddr, rawBody)
 	defer release()
-	bp := r.metrics.Stage.attempt(resp, err, false)
+	bp := r.metrics.Stage.attempt(resp, err, false, path)
 	if err != nil {
 		r.logger.Warn("southbound submit failed",
 			zap.String("conn_id", connID),
@@ -543,7 +550,7 @@ func (r *Router) forwardSubmitRaw(p *PendingSubmit) {
 			zap.Error(err),
 		)
 		r.metrics.SubmitTotal.WithLabelValues("forward_error").Inc()
-		r.enqueueSubmitRetryOrFail(gwMsgID, connID, destAddr, sourceAddr, rawBody, 0, false)
+		r.enqueueSubmitRetryOrFail(gwMsgID, connID, destAddr, sourceAddr, rawBody, p.RetryCount, false)
 		return
 	}
 
@@ -559,7 +566,7 @@ func (r *Router) forwardSubmitRaw(p *PendingSubmit) {
 			r.awaitRejectReceipt(gwMsgID, connID, destAddr, sourceAddr, se.Status)
 			return
 		}
-		r.enqueueSubmitRetryOrFail(gwMsgID, connID, destAddr, sourceAddr, rawBody, 0, bp)
+		r.enqueueSubmitRetryOrFail(gwMsgID, connID, destAddr, sourceAddr, rawBody, p.RetryCount, bp)
 		return
 	}
 
@@ -643,7 +650,7 @@ func (r *Router) HandleDeliver(d *smpp.Deliver) error {
 	if smpp.IsDLR(d.ESMClass) {
 		r.handleDLR(d, start)
 	} else {
-		r.handleMO(d, start)
+		_, _ = r.handleMO(d, start)
 	}
 
 	// Always return nil to ACK the downstream SMSC immediately.
@@ -736,7 +743,7 @@ func (r *Router) routeReceipt(d *smpp.Deliver, start time.Time, smscID, status s
 	}
 
 	// SMPP-originated submissions: deliver DLR back to engine via SMPP.
-	delivered := r.deliverWithGrace(connID, body, corr.MSISDN, esmClass, sourceAddr, destAddr, corr.GwMsgID, true)
+	delivered, _ := r.deliverWithGrace(connID, body, corr.MSISDN, esmClass, sourceAddr, destAddr, corr.GwMsgID, true)
 
 	if delivered {
 		// Clean up correlation after DLR delivered.
@@ -769,9 +776,25 @@ func (r *Router) logReceipt(smscID, status string, corr *correlation, outcome st
 	)
 }
 
+// RouteMO routes an MO deliver_sm from a built-in next hop (the 5G module)
+// as one from a pool, and reports whether a client took it at once. An MO
+// that waits is in the store; an error means it is neither delivered nor
+// stored, so the sender must not be told it was taken.
+func (r *Router) RouteMO(d *smpp.Deliver) (delivered bool, err error) {
+	if r.server == nil {
+		return false, errNoServer
+	}
+	return r.handleMO(d, time.Now())
+}
+
+// errNotKept: an MO or receipt could not be delivered and not be stored.
+var errNotKept = errors.New("no client took it and it could not be stored")
+
 // handleMO routes an MO deliver_sm to the engine based on MO route table
-// or MSISDN affinity fallback. The PDU body goes north unchanged.
-func (r *Router) handleMO(d *smpp.Deliver, start time.Time) {
+// or MSISDN affinity fallback. The PDU body goes north unchanged. It reports
+// whether a client (or the HTTP target) took it at once, and an error when it
+// was neither taken nor stored.
+func (r *Router) handleMO(d *smpp.Deliver, start time.Time) (bool, error) {
 	r.totalMO.Add(1)
 	sourceAddr, destAddr, esmClass, body := d.SourceAddr, d.DestAddr, d.ESMClass, d.Body
 
@@ -784,18 +807,18 @@ func (r *Router) handleMO(d *smpp.Deliver, start time.Time) {
 				r.deliverMOCallback(target.CallbackURL, sourceAddr, destAddr, d.Payload)
 				r.metrics.MOTotal.WithLabelValues("http_route").Inc()
 				r.metrics.DeliverLatency.Observe(time.Since(start).Seconds())
-				return
+				return true, nil
 			}
 			if target.Type == "smpp" && target.ConnID != "" {
 				// Route to specific SMPP connection.
-				delivered := r.deliverWithGrace(target.ConnID, body, sourceAddr, esmClass, sourceAddr, destAddr, fmt.Sprintf("mo-%d", time.Now().UnixNano()), false)
+				delivered, err := r.deliverWithGrace(target.ConnID, body, sourceAddr, esmClass, sourceAddr, destAddr, fmt.Sprintf("mo-%d", time.Now().UnixNano()), false)
 				if delivered {
 					r.metrics.MOTotal.WithLabelValues("smpp_route").Inc()
 					r.metrics.DeliverLatency.Observe(time.Since(start).Seconds())
 				} else {
 					r.metrics.MOTotal.WithLabelValues("buffered").Inc()
 				}
-				return
+				return delivered, err
 			}
 		}
 	}
@@ -810,8 +833,9 @@ func (r *Router) handleMO(d *smpp.Deliver, start time.Time) {
 			r.logger.Warn("no engines connected for MO",
 				zap.String("source", sourceAddr),
 			)
+			err := errNotKept
 			if r.store != nil {
-				_ = r.store.EnqueueRetry(fmt.Sprintf("mo-%d", time.Now().UnixNano()), &PendingDeliver{
+				err = r.store.EnqueueRetry(fmt.Sprintf("mo-%d", time.Now().UnixNano()), &PendingDeliver{
 					MSISDN:     sourceAddr,
 					PDUBody:    body,
 					ESMClass:   esmClass,
@@ -821,11 +845,11 @@ func (r *Router) handleMO(d *smpp.Deliver, start time.Time) {
 				})
 			}
 			r.metrics.MOTotal.WithLabelValues("buffered").Inc()
-			return
+			return false, err
 		}
 	}
 
-	delivered := r.deliverWithGrace(connID, body, sourceAddr, esmClass, sourceAddr, destAddr, fmt.Sprintf("mo-%d", time.Now().UnixNano()), false)
+	delivered, err := r.deliverWithGrace(connID, body, sourceAddr, esmClass, sourceAddr, destAddr, fmt.Sprintf("mo-%d", time.Now().UnixNano()), false)
 
 	if delivered {
 		r.metrics.MOTotal.WithLabelValues("true").Inc()
@@ -833,6 +857,7 @@ func (r *Router) handleMO(d *smpp.Deliver, start time.Time) {
 	} else {
 		r.metrics.MOTotal.WithLabelValues("buffered").Inc()
 	}
+	return delivered, err
 }
 
 // deliverWithGrace attempts to deliver a PDU to a specific engine connection.
@@ -848,12 +873,19 @@ func (r *Router) handleMO(d *smpp.Deliver, start time.Time) {
 // For MO (isDLR=false): Falls back to round-robin after the grace period
 // since MO routing is best-effort based on MSISDN affinity.
 //
-// Returns true if delivery succeeded (engine ACKed the deliver_sm).
-func (r *Router) deliverWithGrace(connID string, body []byte, msisdn string, esmClass byte, sourceAddr, destAddr, retryID string, isDLR bool) bool {
+// Returns true if delivery succeeded (engine ACKed the deliver_sm), and an
+// error when it did not and could not be stored for later either.
+func (r *Router) deliverWithGrace(connID string, body []byte, msisdn string, esmClass byte, sourceAddr, destAddr, retryID string, isDLR bool) (bool, error) {
 	// Try direct delivery first.
 	_, err := r.server.DeliverToConn(connID, body)
 	if err == nil {
-		return true
+		return true, nil
+	}
+	keep := func(pd *PendingDeliver) error {
+		if r.store == nil {
+			return errNotKept
+		}
+		return r.store.EnqueueRetry(retryID, pd)
 	}
 
 	// Engine disconnected. Check if it disconnected recently.
@@ -867,18 +899,15 @@ func (r *Router) deliverWithGrace(connID string, body []byte, msisdn string, esm
 			zap.Duration("since_disconnect", time.Since(disconnectTime)),
 			zap.Duration("grace_period", r.reconnectGrace),
 		)
-		if r.store != nil {
-			_ = r.store.EnqueueRetry(retryID, &PendingDeliver{
-				TargetConnID: connID,
-				MSISDN:       msisdn,
-				PDUBody:      body,
-				ESMClass:     esmClass,
-				SourceAddr:   sourceAddr,
-				DestAddr:     destAddr,
-				EnqueuedAt:   time.Now(),
-			})
-		}
-		return false
+		return false, keep(&PendingDeliver{
+			TargetConnID: connID,
+			MSISDN:       msisdn,
+			PDUBody:      body,
+			ESMClass:     esmClass,
+			SourceAddr:   sourceAddr,
+			DestAddr:     destAddr,
+			EnqueuedAt:   time.Now(),
+		})
 	}
 
 	// Grace period expired or engine was never connected.
@@ -893,7 +922,7 @@ func (r *Router) deliverWithGrace(connID string, body []byte, msisdn string, esm
 					zap.String("original_conn", connID),
 					zap.String("fallback_conn", fallbackID),
 				)
-				return true
+				return true, nil
 			}
 		}
 	}
@@ -908,18 +937,15 @@ func (r *Router) deliverWithGrace(connID string, body []byte, msisdn string, esm
 			zap.String("conn_id", connID),
 		)
 	}
-	if r.store != nil {
-		_ = r.store.EnqueueRetry(retryID, &PendingDeliver{
-			TargetConnID: connID,
-			MSISDN:       msisdn,
-			PDUBody:      body,
-			ESMClass:     esmClass,
-			SourceAddr:   sourceAddr,
-			DestAddr:     destAddr,
-			EnqueuedAt:   time.Now(),
-		})
-	}
-	return false
+	return false, keep(&PendingDeliver{
+		TargetConnID: connID,
+		MSISDN:       msisdn,
+		PDUBody:      body,
+		ESMClass:     esmClass,
+		SourceAddr:   sourceAddr,
+		DestAddr:     destAddr,
+		EnqueuedAt:   time.Now(),
+	})
 }
 
 // RunRetryLoop periodically drains buffered DLR/MO and attempts redelivery.
@@ -1157,7 +1183,7 @@ func (r *Router) sendFinalReceipt(connID, gwMsgID, destAddr, sourceAddr string, 
 	body := BuildDeliverSMBody(sourceAddr, destAddr, 0x04, []byte(receipt)) // 0x04 = DLR esm_class
 	body = append(body, f.TLVs.Encode()...)
 
-	delivered := r.deliverWithGrace(connID, body, destAddr, 0x04, sourceAddr, destAddr, fmt.Sprintf("synth-%s", gwMsgID), true)
+	delivered, _ := r.deliverWithGrace(connID, body, destAddr, 0x04, sourceAddr, destAddr, fmt.Sprintf("synth-%s", gwMsgID), true)
 
 	if delivered {
 		r.logger.Info("synthetic failure DLR sent",
@@ -1245,6 +1271,7 @@ func (r *Router) retrySubmit(p *PendingSubmit) {
 	r.metrics.SubmitRetryTotal.Inc()
 
 	// Try route table first, fall back to single pool.
+	p.tried = nil
 	sub, pol := r.resolveSouth(p)
 	if pol == nil && !p.Deadline.IsZero() {
 		// The message was held by a delivery policy and its route has changed
@@ -1261,9 +1288,9 @@ func (r *Router) retrySubmit(p *PendingSubmit) {
 		return
 	}
 
-	resp, release, err := r.submitSouth(sub, p.MSISDN, p.RawBody)
+	resp, path, release, err := r.submitSouth(sub, p.MSISDN, p.RawBody)
 	defer release()
-	bp := r.metrics.Stage.attempt(resp, err, false)
+	bp := r.metrics.Stage.attempt(resp, err, false, path)
 	if err == nil && resp.Error != nil {
 		if se, ok := resp.Error.(*smpp.StatusError); ok && !se.Transient() {
 			r.awaitRejectReceipt(p.GwMsgID, p.ConnID, p.MSISDN, p.SourceAddr, se.Status)

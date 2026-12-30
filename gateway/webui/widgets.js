@@ -28,8 +28,8 @@ class SmscWidget extends IdnteqWidget {
 
 const CX = 320, CY = 300, R = 228, TRACK = 214;
 
-/** The device gateway with no handset connected: waiting, not down. */
-export const idleDevice = (e) => e.kind === "device" && !e.connections;
+/** The device gateway with no handset connected, or the 5G core before it talked to a peer: waiting, not down. */
+export const idleDevice = (e) => (e.kind === "device" || e.kind === "5g") && !e.connections;
 
 /** Positions of n nodes on the upper (sign -1) or lower (sign 1) arc. */
 function arc(n, sign) {
@@ -85,8 +85,8 @@ class Orbit extends SmscWidget {
       links.push(isDown
         ? `<path d="M${CX + (p.x - CX) * 0.3} ${CY + 66} L${p.x} ${p.y - 34}" stroke="var(--c-crit)" stroke-width="2" stroke-dasharray="4 6"/>`
         : `<path d="M${CX + (p.x - CX) * 0.3} ${CY + 66} L${p.x} ${p.y - 34}" stroke="var(--c-violet)" stroke-width="2" class="${moving ? "flow" : "flow-slow"}" opacity="${moving ? 1 : 0.45}"/>`);
-      const sub = waiting ? "no device connected" : isDown ? `down · ${e.active} of ${e.connections}` : e.window_size ? `${num(e.window_used)}/${num(e.window_size)} · ${tps(e.tps)}/s` : `${tps(e.tps)}/s`;
-      const label = `${e.name}: next hop ${e.kind === "device" ? "device gateway" : e.host}, ${waiting ? "no device connected" : isDown ? "down" : `${e.active} of ${e.connections} connections up`}, window ${e.window_used} of ${e.window_size}, ${tps(e.tps)} messages per second`;
+      const sub = waiting ? (e.kind === "5g" ? "5G core · no peer yet" : "no device connected") : e.kind === "5g" ? `5G core · ${e.active} of ${e.connections} peers · ${tps(e.tps)}/s` : isDown ? `down · ${e.active} of ${e.connections}` : e.window_size ? `${num(e.window_used)}/${num(e.window_size)} · ${tps(e.tps)}/s` : `${tps(e.tps)}/s`;
+      const label = `${e.name}: next hop ${e.kind === "device" ? "device gateway" : e.kind === "5g" ? "5G core (SMSF, IP-SM-GW)" : `${e.host}${e.kind !== "smpp" ? ` (${e.kind})` : ""}`}, ${waiting ? "no device connected" : isDown ? "down" : `${e.active} of ${e.connections} connections up`}, window ${e.window_used} of ${e.window_size}, ${tps(e.tps)} messages per second`;
       nodes.push(node(p, { name: e.name, sub, fill, color: "var(--c-violet)", live: !isDown && !waiting && e.active === e.connections, down: isDown, idle: waiting, sign: 1, small: shownP.length > 5, attrs: this.selectable({ kind: "pool", id: e.name, instance: inst, label: e.name }, label) }));
     });
     const more = [];
@@ -186,6 +186,63 @@ class Throttle extends SmscWidget {
   }
 }
 
+// ---- delivery paths ----
+
+const PATHS = {
+  smpp: "SMPP (SMSC)", map: "MAP (ss7-gateway)", diameter: "Diameter", smsf: "5G SMSF (NAS)", ipsmgw: "5G IP-SM-GW (IMS)",
+  smsrouter: "5G SMS Router", "5g": "5G core lookup", device: "Device", none: "Before a path",
+};
+const GOOD = ["delivered", "forwarded"];
+const BAD = ["failed", "unknown_subscriber", "rejected", "throttled"];
+
+/** <idnteq-smsc-paths>: attempts per second on each delivery path, split into delivered, away and failed. */
+class Paths extends SmscWidget {
+  render(d) {
+    const paths = (d.paths ?? []).filter((p) => p.path !== "none");
+    if (!paths.length) return nodata("no message has left go-smsc yet");
+    const max = nice(Math.max(1, ...paths.map((p) => p.rate)));
+    const rows = paths.sort((a, b) => b.rate - a.rate || b.total - a.total).map((p) => {
+      const o = p.outcomes ?? {};
+      const sum = (keys) => keys.reduce((n, k) => n + (o[k] ?? 0), 0);
+      const good = sum(GOOD), away = o.absent_subscriber ?? 0, bad = sum(BAD);
+      const seg = (v, c) => (v > 0 ? `<i style="width:${((v / max) * 100).toFixed(1)}%;background:${c}"></i>` : "");
+      const label = `${PATHS[p.path] ?? p.path}: ${tps(p.rate)} attempts per second, ${tps(good)} delivered or forwarded, ${tps(away)} handset away, ${tps(bad)} failed; ${num(p.total)} since the start`;
+      return `<tr><td><span ${this.selectable({ kind: "path", id: p.path, instance: this.getAttribute("instance") || d.instance, label: PATHS[p.path] ?? p.path }, label)}>${esc(PATHS[p.path] ?? p.path)}</span></td>
+<td style="width:48%"><div class="pbar" role="img" aria-label="${esc(label)}">${seg(good, "var(--c-ok)")}${seg(away, "var(--c-warn)")}${seg(bad, "var(--c-crit)")}</div></td>
+<td class="mono" style="text-align:right">${tps(p.rate)}/s</td><td class="mono dim" style="text-align:right">${num(p.total)}</td></tr>`;
+    }).join("");
+    return `<div class="stack"><table><thead><tr><th>Path</th><th>Now</th><th style="text-align:right">Rate</th><th style="text-align:right">Total</th></tr></thead><tbody>${rows}</tbody></table>
+<div class="legendrow"><span><i style="background:var(--c-ok)"></i>delivered or forwarded</span><span><i style="background:var(--c-warn)"></i>handset away</span><span><i style="background:var(--c-crit)"></i>failed</span><span class="dim">scale ${num(max)}/s</span></div></div>`;
+  }
+}
+
+// ---- 5G core ----
+
+/** <idnteq-smsc-core>: the 5G module: NRF registrations, peers answering, deliveries in progress and alert subscriptions. */
+class Core extends SmscWidget {
+  render(d) {
+    const c = d.core;
+    if (!c) return nodata("the 5G module is off (GW_5G_SBI_ADDR)");
+    const nfs = (c.nfs ?? []).map((n) => {
+      const ok = n.registered;
+      const known = n.registered || n.last_error || n.since;
+      return `<div class="qrow"><span>${esc(n.nf_type)}</span><span class="${ok ? "ok" : known ? "crit" : "muted"}">${ok ? "registered" : known ? "not registered" : "no NRF"}</span></div>`;
+    }).join("");
+    const fl = c.in_flight ?? {};
+    const used = (fl.smsf ?? 0) + (fl.ipsmgw ?? 0) + (fl.smsrouter ?? 0);
+    const fill = c.window ? used / c.window : 0;
+    return `<div class="stack">
+<div class="stats three">
+<div class="tile"><div class="stat-l">Peers answering</div><div class="stat-v ${c.peers && !c.peers_up ? "crit" : c.peers_up ? "ok" : "none"}">${num(c.peers_up)}<small>of ${num(c.peers)}</small></div></div>
+<div class="tile"><div class="stat-l">In progress</div><div class="stat-v ${fill > 0.9 ? "warn" : ""}">${num(used)}<small>of ${num(c.window)}</small></div></div>
+<div class="tile"><div class="stat-l">Waiting for UE</div><div class="stat-v">${num(c.subscriptions)}<small>alerts</small></div></div>
+</div>
+<div class="bar ${fill > 0.9 ? "warn" : ""}" role="meter" aria-label="5G deliveries in progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(clamp(fill) * 100)}"><i style="width:${(clamp(fill) * 100).toFixed(1)}%"></i></div>
+<div class="qrow"><span class="muted">SMSF ${num(fl.smsf ?? 0)} · IP-SM-GW ${num(fl.ipsmgw ?? 0)} · SMS Router ${num(fl.smsrouter ?? 0)}</span><span class="muted">order ${esc((c.domain_order ?? []).join(" → "))}</span></div>
+${nfs}</div>`;
+  }
+}
+
 // ---- session events ----
 
 const LEVEL = { ok: "ok", warn: "warn", crit: "crit", info: "accent" };
@@ -219,6 +276,10 @@ svg.orbit { width: 100%; height: auto; display: block; max-height: 640px; }
 .qfoot { border-top: 1px solid var(--c-line); padding-top: 8px; }
 .stats.three { grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); }
 .events li { display: flex; gap: 8px; }
+.pbar { display: flex; height: 10px; border-radius: 5px; background: var(--c-track); overflow: hidden; }
+.pbar i { display: block; height: 100%; }
+.legendrow { display: flex; flex-wrap: wrap; gap: 14px; font-size: 12px; color: var(--c-text-2); }
+.legendrow i { display: inline-block; width: 9px; height: 9px; border-radius: 2px; margin-right: 6px; }
 `);
 
 function withExtra(cls) {
@@ -234,3 +295,5 @@ define("idnteq-smsc-orbit", withExtra(Orbit));
 define("idnteq-smsc-queue-tower", withExtra(QueueTower));
 define("idnteq-smsc-throttle", withExtra(Throttle));
 define("idnteq-smsc-events", withExtra(Events));
+define("idnteq-smsc-paths", withExtra(Paths));
+define("idnteq-smsc-core", withExtra(Core));

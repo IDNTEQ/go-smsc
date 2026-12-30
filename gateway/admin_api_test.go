@@ -516,14 +516,14 @@ func TestRouter_PausedAccountIsStoredNotForwarded(t *testing.T) {
 
 func TestUI_ManifestPagesAndStatic(t *testing.T) {
 	mux := http.NewServeMux()
-	RegisterUIRoutes(mux, Manifest("smsc1", false))
+	RegisterUIRoutes(mux, Manifest("smsc1", false, false))
 
 	rr := do(mux, "GET", "/.well-known/idnteq.json", "", nil)
 	var m idnteq.Manifest
 	if err := json.Unmarshal(rr.Body.Bytes(), &m); err != nil {
 		t.Fatal(err)
 	}
-	if m.Contract != 2 || m.Product != "go-smsc" || m.Instance != "smsc1" || len(m.Widgets) != 4 || m.Stages[0] != "go_smsc" {
+	if m.Contract != 2 || m.Product != "go-smsc" || m.Instance != "smsc1" || len(m.Widgets) != 5 || m.Stages[0] != "go_smsc" {
 		t.Errorf("manifest %+v", m)
 	}
 	for _, c := range m.Capabilities {
@@ -531,7 +531,7 @@ func TestUI_ManifestPagesAndStatic(t *testing.T) {
 			t.Error("identity without a key")
 		}
 	}
-	if !strings.Contains(fmt.Sprint(Manifest("x", true).Capabilities), "identity") {
+	if !strings.Contains(fmt.Sprint(Manifest("x", true, false).Capabilities), "identity") {
 		t.Error("identity missing with a key")
 	}
 

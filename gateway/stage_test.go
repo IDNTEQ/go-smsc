@@ -2,6 +2,8 @@ package gateway
 
 import (
 	"errors"
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -54,8 +56,9 @@ func TestStageMetricsExposition(t *testing.T) {
 	s.setFill(func() stageFill {
 		return stageFill{inflight: 7, capacity: 5000, rateLimit: 200, queues: [queueCount]int{3, 2, 1}}
 	})
-	s.attempt(&smpp.SubmitResponse{Error: &smpp.StatusError{Status: smpp.StatusThrottled}}, nil, true)
+	s.attempt(&smpp.SubmitResponse{Error: &smpp.StatusError{Status: smpp.StatusThrottled}}, nil, true, PathMAP)
 	s.count(stageThrottled)
+	s.attempt(&smpp.SubmitResponse{}, nil, true, PathSMSF)
 
 	want := `
 # HELP pipeline_stage_backpressure_received_total Submits the next SMSC refused with ESME_RTHROTTLED or ESME_RMSGQFUL; they are sent again
@@ -67,16 +70,7 @@ pipeline_stage_capacity{instance="smsc-1",stage="go_smsc"} 5000
 # HELP pipeline_stage_inflight Submits sent to the next SMSC and not answered yet (SMPP window in use, all pools)
 # TYPE pipeline_stage_inflight gauge
 pipeline_stage_inflight{instance="smsc-1",stage="go_smsc"} 7
-# HELP pipeline_stage_messages_total Message attempts by how they left the stage: forwarded, delivered, throttled, unknown_subscriber, absent_subscriber, rejected, failed
-# TYPE pipeline_stage_messages_total counter
-pipeline_stage_messages_total{instance="smsc-1",outcome="absent_subscriber",stage="go_smsc"} 0
-pipeline_stage_messages_total{instance="smsc-1",outcome="delivered",stage="go_smsc"} 0
-pipeline_stage_messages_total{instance="smsc-1",outcome="failed",stage="go_smsc"} 0
-pipeline_stage_messages_total{instance="smsc-1",outcome="forwarded",stage="go_smsc"} 0
-pipeline_stage_messages_total{instance="smsc-1",outcome="rejected",stage="go_smsc"} 0
-pipeline_stage_messages_total{instance="smsc-1",outcome="throttled",stage="go_smsc"} 1
-pipeline_stage_messages_total{instance="smsc-1",outcome="unknown_subscriber",stage="go_smsc"} 0
-# HELP pipeline_stage_queue_depth Messages waiting: ready (for a forward worker), retry (for the next attempt), coverage (for the handset to come back)
+` + messagesWant() + `# HELP pipeline_stage_queue_depth Messages waiting: ready (for a forward worker), retry (for the next attempt), coverage (for the handset to come back)
 # TYPE pipeline_stage_queue_depth gauge
 pipeline_stage_queue_depth{instance="smsc-1",queue="coverage",stage="go_smsc"} 1
 pipeline_stage_queue_depth{instance="smsc-1",queue="ready",stage="go_smsc"} 3
@@ -156,7 +150,7 @@ func TestStageDeliveryOutcomes(t *testing.T) {
 	}}}
 	g := deliveryGateway(t, sc, SouthboundPoolConfig{RetryScheduleSec: []int{1}, RequestAlert: true})
 	stage := g.router.metrics.Stage
-	outcome := func(o string) float64 { return testutil.ToFloat64(stage.messages.WithLabelValues(o)) }
+	outcome := func(o string) float64 { return outcomeTotal(stage, o) }
 
 	if f := g.router.stageFill(); f.capacity != defaultDeliveryWindow {
 		t.Errorf("capacity %d, want %d", f.capacity, defaultDeliveryWindow)
@@ -188,7 +182,7 @@ func TestStageDeliveryOutcomes(t *testing.T) {
 func TestStageBackpressureGiveUpCountsFailed(t *testing.T) {
 	r, _ := newTestRouter(t)
 	r.SetServer(NewServer(Config{}, newTestMetrics(), zaptest.NewLogger(t)))
-	failed := func() float64 { return testutil.ToFloat64(r.metrics.Stage.messages.WithLabelValues(stageFailed)) }
+	failed := func() float64 { return outcomeTotal(r.metrics.Stage, stageFailed) }
 
 	r.enqueueSubmitRetryOrFail("gw-1", "conn", "491700000001", "1234", []byte{0}, r.maxSubmitRetries, true)
 	if got := failed(); got != 1 {
@@ -215,4 +209,34 @@ func TestStageBackpressureGiveUpCountsFailed(t *testing.T) {
 	if got := failed(); got != 2 {
 		t.Fatalf("held past its deadline after a counted attempt: failed = %v, want 2", got)
 	}
+}
+
+// outcomeTotal is an outcome summed over the delivery paths.
+func outcomeTotal(s *StageMetrics, outcome string) float64 {
+	var n float64
+	for _, p := range stagePaths {
+		n += testutil.ToFloat64(s.messages.WithLabelValues(outcome, p))
+	}
+	return n
+}
+
+// messagesWant is the exposition of pipeline_stage_messages_total in
+// TestStageMetricsExposition: every outcome on every path from the start,
+// throttled before a path was chosen and one delivery through an SMSF.
+func messagesWant() string {
+	var b strings.Builder
+	b.WriteString("# HELP pipeline_stage_messages_total Message attempts by how they left the stage (forwarded, delivered, throttled, unknown_subscriber, absent_subscriber, rejected, failed) and the delivery path they took (smpp, map, diameter, smsf, ipsmgw, smsrouter, 5g, device, none)\n")
+	b.WriteString("# TYPE pipeline_stage_messages_total counter\n")
+	outcomes := slices.Sorted(slices.Values(stageOutcomes))
+	paths := slices.Sorted(slices.Values(stagePaths))
+	for _, o := range outcomes {
+		for _, p := range paths {
+			v := 0
+			if (o == stageThrottled && p == PathNone) || (o == stageDelivered && p == PathSMSF) {
+				v = 1
+			}
+			fmt.Fprintf(&b, "pipeline_stage_messages_total{instance=\"smsc-1\",outcome=%q,path=%q,stage=\"go_smsc\"} %d\n", o, p, v)
+		}
+	}
+	return b.String()
 }

@@ -26,6 +26,9 @@ type Metrics struct {
 
 	// Routing
 	RouteResolutions *prometheus.CounterVec // labels: type (mt, mo), result (routed, fallback, no_route)
+	// PathFallback counts messages a pool did not serve that went to the next
+	// pool of the route in the same attempt. Labels: from, to (pools), reason.
+	PathFallback *prometheus.CounterVec
 
 	// Pools
 	PoolHealthGauge *prometheus.GaugeVec // labels: pool_name
@@ -126,6 +129,10 @@ func NewMetrics(instance string) *Metrics {
 			Name: "smscgw_route_resolutions_total",
 			Help: "Total route table resolution outcomes",
 		}, []string{"type", "result"}),
+		PathFallback: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "smscgw_path_fallback_total",
+			Help: "Messages a pool did not serve (e.g. the 5G module for a subscriber without 5G registration) that went to the next pool of their route",
+		}, []string{"from", "to", "reason"}),
 		PoolHealthGauge: prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Name: "smscgw_pool_healthy",
 			Help: "Whether a southbound pool is healthy (1) or not (0)",
@@ -180,6 +187,7 @@ func NewMetrics(instance string) *Metrics {
 		m.AlertTotal,
 		m.CallbackTotal,
 		m.RouteResolutions,
+		m.PathFallback,
 		m.PoolHealthGauge,
 		m.AdminLoginTotal,
 		m.BindRefused,

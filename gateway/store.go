@@ -55,6 +55,9 @@ type PendingSubmit struct {
 	Sent      bool          `json:"sent,omitempty"`        // the SMSC may have the message
 	SmscMsgID string        `json:"smsc_msg_id,omitempty"` // it was delivered
 	Final     *finalReceipt `json:"final,omitempty"`       // it was given up
+	// tried are the pools that said, in the current attempt, that they do not
+	// serve the destination (notServedError); not stored.
+	tried map[string]bool
 }
 
 // PendingDeliver represents a DLR/MO that couldn't be delivered to an engine

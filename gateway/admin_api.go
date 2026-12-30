@@ -28,6 +28,7 @@ type AdminAPI struct {
 	logger          *zap.Logger
 	deviceStore     *DeviceStore
 	deviceGW        *DeviceGateway
+	fiveG           *FiveG
 
 	auth    *Authenticator
 	audit   *AuditLog
@@ -147,6 +148,7 @@ func (a *AdminAPI) RegisterRoutes(mux *http.ServeMux) {
 	a.handle(mux, "GET /admin/api/me", v, a.handleMe, bill)
 	a.handle(mux, "GET /admin/api/stats", v, a.handleStats)
 	a.handle(mux, "GET /admin/api/live", v, a.live.serve)
+	a.handle(mux, "GET /admin/api/5g", v, a.handleFiveG)
 	a.handle(mux, "GET /admin/api/audit", v, a.handleAudit)
 
 	// Sessions
@@ -288,6 +290,7 @@ func (a *AdminAPI) handleMe(w http.ResponseWriter, r *http.Request) {
 		"instance":    a.auth.Instance,
 		"version":     Version,
 		"mode":        a.mode(),
+		"fiveg":       a.fiveG != nil,
 	})
 }
 

@@ -16,3 +16,29 @@ type Submitter interface {
 	// Close shuts down the submitter.
 	Close() error
 }
+
+// pathed is a submitter whose messages all take one delivery path (stage.go).
+type pathed interface {
+	Path() string
+}
+
+// pathSubmitter is a submitter that chooses the delivery path per message and
+// reports it with the response.
+type pathSubmitter interface {
+	SubmitPath(body []byte) (*smpp.SubmitResponse, string, error)
+}
+
+// notServedError is a response of a submitter that does not serve the
+// destination at all, e.g. the 5G module for a subscriber the UDM does not
+// know: the router tries the route's next pool in the same attempt. Without
+// one it ends the attempt with the wrapped response.
+type notServedError struct {
+	*smpp.StatusError
+	Reason string
+}
+
+func (e *notServedError) Unwrap() error { return e.StatusError }
+
+func (e *notServedError) Error() string {
+	return e.StatusError.Error() + " (not served on this path: " + e.Reason + ")"
+}
