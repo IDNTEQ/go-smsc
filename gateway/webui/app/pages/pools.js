@@ -1,5 +1,6 @@
 // Next-hop pools: the SMPP binds go-smsc opens to the next network element (an SMSC, the SS7
-// gateway, an IP-SM-GW). pools/<name> shows one pool with its live window and its routes.
+// gateway, the Diameter gateway), and the built-in next hops (device gateway, 5G core).
+// pools/<name> shows one pool with its live window and its routes.
 import { k, h, seg, section, act, live, or, perSec, rate } from "../lib.js";
 
 const sections = (edit) => [
@@ -14,6 +15,7 @@ const sections = (edit) => [
       { name: "password_env", label: "Password from environment variable", help: "Keeps the password out of the store" },
       { name: "bind_mode", label: "Bind mode", type: "select", options: ["transceiver", "transmitter", "receiver"] },
       { name: "interface_version", label: "SMPP version", type: "select", options: ["3.4", "5.0"] },
+      { name: "path", label: "Delivery path", type: "select", options: ["smpp", "map", "diameter"], help: "smpp: an SMSC; map: ss7-gateway; diameter: diameter-gateway. map and diameter answer after the delivery" },
       { name: "connections", label: "Connections", type: "number", min: 1, help: "Default 2" },
       { name: "window_size", label: "Window per connection", type: "number", min: 1, help: "Messages in flight per connection; default 100" },
       { name: "tls_enabled", label: "TLS", type: "checkbox" },
@@ -57,7 +59,7 @@ export function editPool(pool, done) {
   return k.formDialog({
     title: edit ? `Edit ${pool.name}` : "New next-hop pool",
     sections: sections(edit),
-    values: { bind_mode: "transceiver", interface_version: "3.4", connections: 2, window_size: 100, ...pool },
+    values: { bind_mode: "transceiver", interface_version: "3.4", path: "smpp", connections: 2, window_size: 100, ...pool },
     submit: edit ? "Save and reconnect" : "Create and connect",
     intro: edit ? "Saving connects the pool with the new settings first; if that fails, the running pool stays as it is." : "The pool connects when it is created; it is only saved if a connection works.",
     wide: true,
@@ -76,7 +78,8 @@ async function deletePool(name, done) {
   if (ok) await act(() => k.del(`api/pools/${seg(name)}`), `${name} deleted`, done);
 }
 
-const state = (p) => (!p.host && !p.connections ? k.dim("no device connected") : p.healthy ? (p.active_connections < p.connections ? k.chip("partial", `${p.active_connections} of ${p.connections} up`) : k.chip("up")) : k.chip("down"));
+const builtIn = { device: "devices", "5g": "5g" };
+const state = (p) => (p.name === "5g" ? (p.healthy ? k.chip("up", `${p.active_connections} peers answering`) : k.chip("down")) : !p.host && !p.connections ? k.dim("no device connected") : p.healthy ? (p.active_connections < p.connections ? k.chip("partial", `${p.active_connections} of ${p.connections} up`) : k.chip("up")) : k.chip("down"));
 
 function list(ctx) {
   const slot = h("div");
@@ -84,7 +87,7 @@ function list(ctx) {
     k.pageHead({
       kicker: "go-smsc · Next-hop pools",
       title: "Next-hop pools",
-      lede: "The SMPP binds to the next network element: an SMSC, the SS7 gateway or an IP-SM-GW. Routes send each destination to one or more pools.",
+      lede: "The SMPP binds to the next network element (an SMSC, the SS7 gateway, the Diameter gateway) and the built-in 5G core. Routes send each destination to one or more pools; with failover a pool that does not serve a subscriber hands the message to the next one.",
       actions: ctx.can("admin") ? k.button("New pool", () => editPool(null, reload), { tone: "primary" }) : null,
     }),
     k.panel({ title: "Pools" }, slot),
@@ -95,13 +98,14 @@ function list(ctx) {
     label: "Pools",
     rows,
     sortBy: "name",
-    // the device gateway is not an SMPP pool: its page is Devices
-    href: (p) => k.href(p.host ? `pools/${seg(p.name)}` : "devices"),
+    // the device gateway and the 5G core are not SMPP pools: they have pages of their own
+    href: (p) => k.href(p.host ? `pools/${seg(p.name)}` : builtIn[p.name] ?? "devices"),
     empty: "No pools yet. Without a pool no message leaves go-smsc.",
     columns: [
       { key: "name", label: "Name", sort: true },
       { key: "state", label: "State", render: state },
       { key: "host", label: "Address", mono: true, render: (p) => (p.host ? `${p.host}:${p.port}` : k.dim("built in")) },
+      { key: "path", label: "Path", render: (p) => (p.name === "5g" ? "5G SBI" : p.name === "device" ? "device" : p.path || "smpp") },
       { key: "system_id", label: "System ID", wide: true },
       { key: "window", label: "Window", align: "right", render: (p) => { const e = win.get(p.name); return e && e.window_size ? `${k.num(e.window_used)} of ${k.num(e.window_size)}` : k.dim("–"); } },
       { key: "tps", label: "Out", align: "right", render: (p) => perSec(win.get(p.name)?.tps) },
@@ -130,6 +134,7 @@ function detail(ctx, name) {
     }),
     k.panel({ title: "Settings" }, k.kv([
       ["Bind", `${p.bind_mode || "transceiver"} · SMPP ${p.interface_version || "3.4"}`],
+      ["Delivery path", p.path || "smpp"],
       ["Connections", `${p.connections} × window ${p.window_size}`],
       ["Password", p.password_env ? `from ${p.password_env}` : p.password_set ? "set" : "none"],
       ["TLS", p.tls_enabled ? (p.tls_insecure_skip_verify ? "on, any certificate" : "on") : "off"],

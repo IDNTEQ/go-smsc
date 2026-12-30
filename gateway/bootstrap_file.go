@@ -47,13 +47,13 @@ func LoadBootstrapFile(path string, known []string) (*BootstrapFile, error) {
 	if err := json.Unmarshal(raw, &bf); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
-	names := append(slices.Clone(known), DevicePoolName)
+	names := append(slices.Clone(known), DevicePoolName, FiveGPoolName)
 	for _, p := range bf.Pools {
 		if p.Name == "" || p.Host == "" || p.Port == 0 {
 			return nil, fmt.Errorf("%s: a pool needs name, host and port", path)
 		}
-		if p.Name == DevicePoolName {
-			return nil, fmt.Errorf("%s: pool name %q is reserved for the device gateway", path, p.Name)
+		if reservedPool(p.Name) {
+			return nil, fmt.Errorf("%s: pool name %q is reserved for a built-in next hop", path, p.Name)
 		}
 		if p.Connections == 0 {
 			p.Connections = 1

@@ -508,6 +508,7 @@ func (r *Router) forwardSubmitRaw(p *PendingSubmit) {
 	gwMsgID, connID, destAddr, sourceAddr, rawBody := p.GwMsgID, p.ConnID, p.MSISDN, p.SourceAddr, p.RawBody
 
 	// Try route table first, fall back to single pool.
+	p.tried = nil
 	sub, pol := r.resolveSouth(p)
 	switch sub {
 	case nil:
@@ -531,10 +532,16 @@ func (r *Router) forwardSubmitRaw(p *PendingSubmit) {
 		r.enqueueSubmitRetryOrFail(gwMsgID, connID, destAddr, sourceAddr, rawBody, 0, false)
 		return
 	}
+	r.forwardPlain(sub, p)
+}
 
-	resp, release, err := r.submitSouth(sub, destAddr, rawBody)
+// forwardPlain sends a submit to a pool without a delivery policy: its SMSC
+// accepts it and reports the delivery in a receipt.
+func (r *Router) forwardPlain(sub Submitter, p *PendingSubmit) {
+	gwMsgID, connID, destAddr, sourceAddr, rawBody := p.GwMsgID, p.ConnID, p.MSISDN, p.SourceAddr, p.RawBody
+	resp, path, release, err := r.submitSouth(sub, destAddr, rawBody)
 	defer release()
-	bp := r.metrics.Stage.attempt(resp, err, false)
+	bp := r.metrics.Stage.attempt(resp, err, false, path)
 	if err != nil {
 		r.logger.Warn("southbound submit failed",
 			zap.String("conn_id", connID),
@@ -769,9 +776,20 @@ func (r *Router) logReceipt(smscID, status string, corr *correlation, outcome st
 	)
 }
 
+// RouteMO routes an MO deliver_sm from a built-in next hop (the 5G module)
+// as one from a pool, and reports whether a client took it at once (it is
+// stored and sent later otherwise).
+func (r *Router) RouteMO(d *smpp.Deliver) (delivered bool, err error) {
+	if r.server == nil {
+		return false, errNoServer
+	}
+	return r.handleMO(d, time.Now()), nil
+}
+
 // handleMO routes an MO deliver_sm to the engine based on MO route table
-// or MSISDN affinity fallback. The PDU body goes north unchanged.
-func (r *Router) handleMO(d *smpp.Deliver, start time.Time) {
+// or MSISDN affinity fallback. The PDU body goes north unchanged. It reports
+// whether a client (or the HTTP target) took it at once.
+func (r *Router) handleMO(d *smpp.Deliver, start time.Time) bool {
 	r.totalMO.Add(1)
 	sourceAddr, destAddr, esmClass, body := d.SourceAddr, d.DestAddr, d.ESMClass, d.Body
 
@@ -784,7 +802,7 @@ func (r *Router) handleMO(d *smpp.Deliver, start time.Time) {
 				r.deliverMOCallback(target.CallbackURL, sourceAddr, destAddr, d.Payload)
 				r.metrics.MOTotal.WithLabelValues("http_route").Inc()
 				r.metrics.DeliverLatency.Observe(time.Since(start).Seconds())
-				return
+				return true
 			}
 			if target.Type == "smpp" && target.ConnID != "" {
 				// Route to specific SMPP connection.
@@ -795,7 +813,7 @@ func (r *Router) handleMO(d *smpp.Deliver, start time.Time) {
 				} else {
 					r.metrics.MOTotal.WithLabelValues("buffered").Inc()
 				}
-				return
+				return delivered
 			}
 		}
 	}
@@ -821,7 +839,7 @@ func (r *Router) handleMO(d *smpp.Deliver, start time.Time) {
 				})
 			}
 			r.metrics.MOTotal.WithLabelValues("buffered").Inc()
-			return
+			return false
 		}
 	}
 
@@ -833,6 +851,7 @@ func (r *Router) handleMO(d *smpp.Deliver, start time.Time) {
 	} else {
 		r.metrics.MOTotal.WithLabelValues("buffered").Inc()
 	}
+	return delivered
 }
 
 // deliverWithGrace attempts to deliver a PDU to a specific engine connection.
@@ -1245,6 +1264,7 @@ func (r *Router) retrySubmit(p *PendingSubmit) {
 	r.metrics.SubmitRetryTotal.Inc()
 
 	// Try route table first, fall back to single pool.
+	p.tried = nil
 	sub, pol := r.resolveSouth(p)
 	if pol == nil && !p.Deadline.IsZero() {
 		// The message was held by a delivery policy and its route has changed
@@ -1261,9 +1281,9 @@ func (r *Router) retrySubmit(p *PendingSubmit) {
 		return
 	}
 
-	resp, release, err := r.submitSouth(sub, p.MSISDN, p.RawBody)
+	resp, path, release, err := r.submitSouth(sub, p.MSISDN, p.RawBody)
 	defer release()
-	bp := r.metrics.Stage.attempt(resp, err, false)
+	bp := r.metrics.Stage.attempt(resp, err, false, path)
 	if err == nil && resp.Error != nil {
 		if se, ok := resp.Error.(*smpp.StatusError); ok && !se.Transient() {
 			r.awaitRejectReceipt(p.GwMsgID, p.ConnID, p.MSISDN, p.SourceAddr, se.Status)

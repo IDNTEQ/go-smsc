@@ -211,7 +211,7 @@ func TestCDR_ConsoleProductRole(t *testing.T) {
 }
 
 func TestManifest_NewPages(t *testing.T) {
-	m := Manifest("smsc1", true)
+	m := Manifest("smsc1", true, true)
 	pages := map[string]idnteq.Page{}
 	for _, p := range m.Pages {
 		pages[p.Path] = p

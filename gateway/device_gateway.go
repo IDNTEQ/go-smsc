@@ -547,5 +547,8 @@ func (s deviceSubmitter) ActiveConnections() int { return s.g.ConnectedCount() }
 // IsHealthy is always true: MTs for an offline device wait the hold time.
 func (s deviceSubmitter) IsHealthy() bool { return true }
 
+// Path is the delivery path of the device route.
+func (s deviceSubmitter) Path() string { return PathDevice }
+
 // Close is a no-op; the gateway is stopped with DeviceGateway.Stop.
 func (s deviceSubmitter) Close() error { return nil }

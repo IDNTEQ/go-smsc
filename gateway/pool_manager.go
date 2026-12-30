@@ -41,7 +41,31 @@ type SouthboundPoolConfig struct {
 	RetryScheduleSec      []int `json:"retry_schedule_sec,omitempty"`   // default 60, 120, 300, 600, 1800, 3600; the last repeats
 	RetryMaxAgeMin        int   `json:"retry_max_age_min,omitempty"`    // default 1440
 	AlertFallbackMin      int   `json:"alert_fallback_min,omitempty"`   // default 60
+
+	// Path is the delivery path behind the pool, for the stage metrics and
+	// the dashboard: "smpp" (an SMSC; the default), "map" (ss7-gateway) or
+	// "diameter" (diameter-gateway). A network gateway answers after the
+	// delivery, so map and diameter need response_after_delivery.
+	Path string `json:"path,omitempty"`
 }
+
+// validatePath checks the pool's delivery path.
+func (cfg *SouthboundPoolConfig) validatePath() error {
+	switch cfg.Path {
+	case "", PathSMPP:
+	case PathMAP, PathDiameter:
+		if !cfg.ResponseAfterDelivery {
+			return fmt.Errorf("pool %q: path %s is a network gateway and needs response_after_delivery", cfg.Name, cfg.Path)
+		}
+	default:
+		return fmt.Errorf("pool %q: path must be smpp, map or diameter", cfg.Name)
+	}
+	return nil
+}
+
+// reservedPool reports whether name belongs to a built-in next hop: the
+// device gateway or the 5G module.
+func reservedPool(name string) bool { return name == DevicePoolName || name == FiveGPoolName }
 
 // source returns the pool's source_addr with its TON and NPI: derived from
 // the address (see smpp.SourceAddress) unless set in the configuration.
@@ -78,6 +102,9 @@ type PoolManager struct {
 
 	onAlert func(*smpp.Alert)
 	onPool  func(slots int, pol *DeliveryPolicy) // a pool was added that can have slots messages in progress
+
+	// policies of built-in next hops that are not SMPP pools (the 5G module).
+	policies map[string]*DeliveryPolicy
 }
 
 // Policy returns the delivery policy of the named pool, nil if it has none.
@@ -87,7 +114,7 @@ func (pm *PoolManager) Policy(name string) *DeliveryPolicy {
 	if cfg := pm.configs[name]; cfg != nil {
 		return cfg.policy()
 	}
-	return nil
+	return pm.policies[name]
 }
 
 // NewPoolManager creates a new PoolManager. The handler is shared across all
@@ -97,6 +124,7 @@ func NewPoolManager(handler smpp.DeliverHandler, logger *zap.Logger) *PoolManage
 		pools:      make(map[string]*smpp.Pool),
 		submitters: make(map[string]Submitter),
 		configs:    make(map[string]*SouthboundPoolConfig),
+		policies:   make(map[string]*DeliveryPolicy),
 		handler:    handler,
 		logger:     logger,
 	}
@@ -108,8 +136,8 @@ func (pm *PoolManager) Add(ctx context.Context, cfg *SouthboundPoolConfig) error
 	pm.mu.Lock()
 	defer pm.mu.Unlock()
 
-	if cfg.Name == DevicePoolName {
-		return fmt.Errorf("pool name %q is reserved for the device gateway", cfg.Name)
+	if reservedPool(cfg.Name) {
+		return fmt.Errorf("pool name %q is reserved for a built-in next hop", cfg.Name)
 	}
 	if _, exists := pm.submitters[cfg.Name]; exists {
 		return fmt.Errorf("pool %q already exists", cfg.Name)
@@ -180,6 +208,9 @@ func (pm *PoolManager) connect(ctx context.Context, cfg *SouthboundPoolConfig) (
 		return nil, fmt.Errorf("pool %q: interface_version must be 3.4 or 5.0", cfg.Name)
 	}
 	if err := cfg.validateDelivery(); err != nil {
+		return nil, err
+	}
+	if err := cfg.validatePath(); err != nil {
 		return nil, err
 	}
 	pol := cfg.policy()
@@ -262,6 +293,7 @@ func (pm *PoolManager) connect(ctx context.Context, cfg *SouthboundPoolConfig) (
 func (pm *PoolManager) register(cfg *SouthboundPoolConfig, pool *smpp.Pool) {
 	pol := cfg.policy()
 	sub := NewSMPPSubmitter(pool)
+	sub.path = cfg.Path
 	pm.pools[cfg.Name] = pool
 	pm.submitters[cfg.Name] = sub
 	pm.configs[cfg.Name] = cfg
@@ -290,6 +322,27 @@ func (pm *PoolManager) AddSubmitter(name string, sub Submitter) error {
 	}
 	pm.submitters[name] = sub
 	pm.logger.Info("submitter added", zap.String("name", name))
+	return nil
+}
+
+// AddPolicySubmitter registers a built-in next hop that answers after the
+// delivery (the 5G module): its results are handled by pol like those of a
+// pool with response_after_delivery, with up to slots messages in progress.
+func (pm *PoolManager) AddPolicySubmitter(name string, sub Submitter, pol *DeliveryPolicy, slots int) error {
+	if pol == nil {
+		return fmt.Errorf("pool %q: a delivery policy is required", name)
+	}
+	pm.mu.Lock()
+	defer pm.mu.Unlock()
+	if _, exists := pm.submitters[name]; exists {
+		return fmt.Errorf("pool %q already exists", name)
+	}
+	pm.submitters[name] = sub
+	pm.policies[name] = pol
+	if pm.onPool != nil {
+		pm.onPool(slots, pol)
+	}
+	pm.logger.Info("submitter added", zap.String("name", name), zap.Int("slots", slots))
 	return nil
 }
 
@@ -326,8 +379,8 @@ func (pm *PoolManager) Remove(name string) error {
 	pm.mu.Lock()
 	defer pm.mu.Unlock()
 
-	if name == DevicePoolName {
-		return fmt.Errorf("pool %q is reserved for the device gateway", name)
+	if reservedPool(name) {
+		return fmt.Errorf("pool %q is a built-in next hop and cannot be removed", name)
 	}
 	sub, ok := pm.submitters[name]
 	if !ok {
@@ -407,6 +460,7 @@ type PoolListEntry struct {
 	WindowSize        int    `json:"window_size"`
 	BindMode          string `json:"bind_mode"`
 	InterfaceVersion  string `json:"interface_version"`
+	Path              string `json:"path,omitempty"`
 	ActiveConnections int    `json:"active_connections"`
 	Healthy           bool   `json:"healthy"`
 }
@@ -437,6 +491,7 @@ func (pm *PoolManager) ListWithHealth() []PoolListEntry {
 			entry.WindowSize = cfg.WindowSize
 			entry.BindMode = cfg.BindMode
 			entry.InterfaceVersion = cfg.InterfaceVersion
+			entry.Path = cfg.Path
 		}
 		result = append(result, entry)
 	}
@@ -461,6 +516,7 @@ func (pm *PoolManager) ListWithHealth() []PoolListEntry {
 			entry.WindowSize = cfg.WindowSize
 			entry.BindMode = cfg.BindMode
 			entry.InterfaceVersion = cfg.InterfaceVersion
+			entry.Path = cfg.Path
 		}
 		result = append(result, entry)
 	}

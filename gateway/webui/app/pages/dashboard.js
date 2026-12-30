@@ -9,6 +9,7 @@ export default function dashboard(ctx) {
   const tiles = h("div");
   const picked = h("div", { class: "kit-stack" });
   const orbit = w("idnteq-smsc-orbit");
+  const core = h("div"); // the 5G core panel, when the module runs
   k.mount(ctx.main,
     k.pageHead({
       kicker: "go-smsc · Dashboard",
@@ -22,7 +23,10 @@ export default function dashboard(ctx) {
         picked,
         k.panel({ title: "Queue", actions: h("a", { href: k.href("queues") }, "Queues ›") }, w("idnteq-smsc-queue-tower")),
         k.panel({ title: "Session events", actions: h("a", { href: k.href("sessions") }, "Sessions ›") }, w("idnteq-smsc-events")))),
-    k.panel({ title: "Throttling", actions: h("a", { href: k.href("accounts") }, "ESME accounts ›") }, w("idnteq-smsc-throttle")),
+    h("div", { class: "kit-cols" },
+      k.panel({ title: "Delivery paths", actions: h("a", { href: k.href("pools") }, "Pools ›") }, w("idnteq-smsc-paths")),
+      k.panel({ title: "Throttling", actions: h("a", { href: k.href("accounts") }, "ESME accounts ›") }, w("idnteq-smsc-throttle"))),
+    core,
   );
 
   let snap = null;
@@ -50,18 +54,20 @@ export default function dashboard(ctx) {
         h("h2", { class: "smsc-pick" }, p.name),
         k.kv([
           ["State", idleDevice(p) ? "no device connected" : p.healthy && p.active ? (p.active < p.connections ? "partial" : "up") : "down"],
-          ["Address", p.kind === "device" ? "device gateway" : p.host],
-          ["Connections up", `${p.active} of ${p.connections}`],
+          ["Address", p.kind === "device" ? "device gateway" : p.kind === "5g" ? "5G core: SMSF, IP-SM-GW" : p.host],
+          ["Path", p.kind],
+          [p.kind === "5g" ? "Peers answering" : "Connections up", `${p.active} of ${p.connections}`],
           ["Window in use", p.window_size ? `${k.num(p.window_used)} of ${k.num(p.window_size)}` : "–"],
           ["Sent", perSec(p.tps)],
         ]),
-        p.kind === "device" ? h("a", { href: k.href("devices") }, "Devices ›") : h("a", { href: k.href(`pools/${seg(p.name)}`) }, "Open pool ›")));
+        p.kind === "device" ? h("a", { href: k.href("devices") }, "Devices ›") : p.kind === "5g" ? h("a", { href: k.href("5g") }, "5G core ›") : h("a", { href: k.href(`pools/${seg(p.name)}`) }, "Open pool ›")));
     }
   };
   ctx.main.addEventListener("idnteq-select", (e) => { sel = e.detail.id == null ? null : e.detail; showPick(); });
 
   live(ctx, (d) => {
     snap = d;
+    if (d.core && !core.firstChild) core.replaceChildren(k.panel({ title: "5G core", actions: h("a", { href: k.href("5g") }, "5G core ›") }, h("idnteq-smsc-core", { base, instance: d.instance ?? "" })));
     for (const el of ctx.main.querySelectorAll("[instance='']")) el.setAttribute("instance", d.instance ?? "");
     const q = d.queue ?? {};
     const els = d.elements ?? [];

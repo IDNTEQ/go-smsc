@@ -130,6 +130,11 @@ type Config struct {
 	// Device gateway (GW_DEVICE_*): handset apps on a WebSocket as the
 	// "device" route; off while Device.Addrs is empty.
 	Device DeviceConfig
+
+	// 5G service based SMS (GW_5G_*): the "5g" route; off while
+	// FiveG.SBIAddr is empty. fiveGErr holds values that did not parse.
+	FiveG    FiveGConfig
+	fiveGErr error
 }
 
 // InstanceName is the instance label of the stage metrics: GW_INSTANCE, else
@@ -164,7 +169,10 @@ func (c Config) Validate() error {
 	if _, err := NewCallbackPolicy(c.CallbackAllow); err != nil {
 		return err
 	}
-	return nil
+	if c.fiveGErr != nil {
+		return c.fiveGErr
+	}
+	return c.FiveG.Validate()
 }
 
 // removedEnv are variables an earlier version read, with what replaced them.
@@ -203,8 +211,12 @@ func (c Config) IdentitySecret() ([]byte, error) {
 // LoadConfig reads configuration from environment variables.
 func LoadConfig() Config {
 	allowed := splitList(getEnv("GW_ALLOWED_ENGINES", ""))
+	fiveG, fiveGErr := loadFiveGConfig()
 
 	return Config{
+		FiveG:    fiveG,
+		fiveGErr: fiveGErr,
+
 		Instance:       getEnv("GW_INSTANCE", ""),
 		ListenAddr:     getEnv("GW_LISTEN_ADDR", ":2776"),
 		AllowedEngines: allowed,

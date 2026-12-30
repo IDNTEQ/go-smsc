@@ -2,6 +2,24 @@
 
 ## Unreleased (0.6.0)
 
+### 5G service based SMS
+
+- go-smsc can be the SMS-GMSC and SMS-IWMSC of a 5G core (TS 23.540, Release 18): the built-in
+  pool `5g` with Nudm_UECM_SendRoutingInfoForSM, Nipsmgw/Nsmsf/Nrouter MtForwardSm, the served
+  Niwmsc MoForwardSm, UDM event subscriptions for alerts, NRF registration, heartbeat, discovery
+  and OAuth2 tokens, over HTTP/2 with TLS or h2c. Configured with `GW_5G_*` ([docs/5g.md](docs/5g.md)).
+- Results map to ss7-gateway's SMPP 5.0 codes, with the UE's SMS-DELIVER-REPORT (the OTA proof of
+  receipt) in `0x1400`, the failure details in `0x1401` and the node in `0x1403`.
+- A pool that does not serve a subscriber (the 5G module for one the UDM does not know, or one
+  without SBI support) hands the message to the route's next pool in the same attempt
+  (`smscgw_path_fallback_total`).
+- Pools have a `path` (`smpp`, `map`, `diameter`): what is behind them. `map` and `diameter` need
+  `response_after_delivery`; the gateway refuses others.
+- `pipeline_stage_messages_total` has a `path` label (smpp, map, diameter, smsf, ipsmgw, smsrouter,
+  5g, device, none). Sum over it for the previous series.
+- Admin UI: page **5G core**, dashboard widgets `idnteq-smsc-paths` and `idnteq-smsc-core`, pool
+  path in the pool form; the manifest lists them.
+
 ### Admin UI
 
 - New admin UI on the IDNTEQ admin kit, embedded in the binary: no CDN and no JavaScript build.

@@ -58,6 +58,12 @@ func (t *MTRouteTable) Resolve(msisdn string, pm *PoolManager) (Submitter, strin
 // strategy (failover, round_robin, or least_cost) to select a healthy
 // submitter.
 func (t *MTRouteTable) ResolveVia(msisdn string, pm *PoolManager) (Submitter, routeVia, error) {
+	return t.resolveVia(msisdn, pm, nil)
+}
+
+// resolveVia is ResolveVia without the pools in exclude: those that already
+// said, in this attempt, that they do not serve the destination.
+func (t *MTRouteTable) resolveVia(msisdn string, pm *PoolManager, exclude map[string]bool) (Submitter, routeVia, error) {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 	msisdn = strings.TrimPrefix(msisdn, "+")
@@ -67,7 +73,7 @@ func (t *MTRouteTable) ResolveVia(msisdn string, pm *PoolManager) (Submitter, ro
 			continue
 		}
 		// This route matches.
-		sub, name, err := t.applyStrategy(route, pm)
+		sub, name, err := t.applyStrategy(route, pm, exclude)
 		if err != nil {
 			return nil, routeVia{}, fmt.Errorf("route %q matched but %w", route.Prefix, err)
 		}
@@ -109,22 +115,25 @@ func (t *MTRouteTable) Match(msisdn string) *MTRoute {
 }
 
 // applyStrategy selects a healthy submitter from the route according to its strategy.
-func (t *MTRouteTable) applyStrategy(route *MTRoute, pm *PoolManager) (Submitter, string, error) {
+func (t *MTRouteTable) applyStrategy(route *MTRoute, pm *PoolManager, exclude map[string]bool) (Submitter, string, error) {
 	switch route.Strategy {
 	case "failover":
-		return t.resolveFailover(route, pm)
+		return t.resolveFailover(route, pm, exclude)
 	case "round_robin":
-		return t.resolveRoundRobin(route, pm)
+		return t.resolveRoundRobin(route, pm, exclude)
 	case "least_cost":
-		return t.resolveLeastCost(route, pm)
+		return t.resolveLeastCost(route, pm, exclude)
 	default:
 		return nil, "", fmt.Errorf("unknown strategy %q", route.Strategy)
 	}
 }
 
 // resolveFailover iterates pools in order and returns the first healthy one.
-func (t *MTRouteTable) resolveFailover(route *MTRoute, pm *PoolManager) (Submitter, string, error) {
+func (t *MTRouteTable) resolveFailover(route *MTRoute, pm *PoolManager, exclude map[string]bool) (Submitter, string, error) {
 	for _, rp := range route.Pools {
+		if exclude[rp.Name] {
+			continue
+		}
 		h := pm.Health(rp.Name)
 		if h.Healthy {
 			sub, ok := pm.GetSubmitter(rp.Name)
@@ -137,7 +146,7 @@ func (t *MTRouteTable) resolveFailover(route *MTRoute, pm *PoolManager) (Submitt
 }
 
 // resolveRoundRobin uses an atomic counter to distribute across healthy pools.
-func (t *MTRouteTable) resolveRoundRobin(route *MTRoute, pm *PoolManager) (Submitter, string, error) {
+func (t *MTRouteTable) resolveRoundRobin(route *MTRoute, pm *PoolManager, exclude map[string]bool) (Submitter, string, error) {
 	n := len(route.Pools)
 	if n == 0 {
 		return nil, "", fmt.Errorf("no pools configured for round_robin route")
@@ -146,6 +155,9 @@ func (t *MTRouteTable) resolveRoundRobin(route *MTRoute, pm *PoolManager) (Submi
 	idx := route.rrIndex.Add(1) - 1 // get current, then increment
 	for i := 0; i < n; i++ {
 		candidate := route.Pools[(int(idx)+i)%n]
+		if exclude[candidate.Name] {
+			continue
+		}
 		h := pm.Health(candidate.Name)
 		if h.Healthy {
 			sub, ok := pm.GetSubmitter(candidate.Name)
@@ -158,7 +170,7 @@ func (t *MTRouteTable) resolveRoundRobin(route *MTRoute, pm *PoolManager) (Submi
 }
 
 // resolveLeastCost sorts pools by cost ascending and returns the cheapest healthy one.
-func (t *MTRouteTable) resolveLeastCost(route *MTRoute, pm *PoolManager) (Submitter, string, error) {
+func (t *MTRouteTable) resolveLeastCost(route *MTRoute, pm *PoolManager, exclude map[string]bool) (Submitter, string, error) {
 	// Copy to avoid mutating the route's pool order.
 	sorted := make([]RoutePool, len(route.Pools))
 	copy(sorted, route.Pools)
@@ -167,6 +179,9 @@ func (t *MTRouteTable) resolveLeastCost(route *MTRoute, pm *PoolManager) (Submit
 	})
 
 	for _, rp := range sorted {
+		if exclude[rp.Name] {
+			continue
+		}
 		h := pm.Health(rp.Name)
 		if h.Healthy {
 			sub, ok := pm.GetSubmitter(rp.Name)

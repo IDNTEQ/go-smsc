@@ -73,7 +73,8 @@ func newEarlyReceipts() *earlyReceipts {
 // address counts as in flight; once the SMSC accepted the submit, its SMSC id
 // counts as recording until correlate. Either way a receipt that overtakes
 // the response is not taken for a refused submit to the same handset.
-func (r *Router) submitSouth(sub Submitter, dest string, body []byte) (*smpp.SubmitResponse, func(), error) {
+// It also returns the delivery path the submit took (stage metrics).
+func (r *Router) submitSouth(sub Submitter, dest string, body []byte) (*smpp.SubmitResponse, string, func(), error) {
 	r.early.mu.Lock()
 	r.early.inflight[dest]++
 	r.early.mu.Unlock()
@@ -86,13 +87,24 @@ func (r *Router) submitSouth(sub Submitter, dest string, body []byte) (*smpp.Sub
 		}
 		r.early.mu.Unlock()
 	}
-	resp, err := sub.SubmitRaw(body)
+	var resp *smpp.SubmitResponse
+	var err error
+	path := PathSMPP
+	switch s := sub.(type) {
+	case pathSubmitter:
+		resp, path, err = s.SubmitPath(body)
+	case pathed:
+		path = s.Path()
+		resp, err = sub.SubmitRaw(body)
+	default:
+		resp, err = sub.SubmitRaw(body)
+	}
 	if err == nil && resp.Error == nil {
 		r.early.mu.Lock()
 		r.early.recording[resp.MessageID] = struct{}{}
 		r.early.mu.Unlock()
 	}
-	return resp, release, err
+	return resp, path, release, err
 }
 
 // unknownReceipt is called for a receipt whose SMSC id has no in-memory

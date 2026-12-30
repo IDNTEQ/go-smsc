@@ -32,6 +32,25 @@ const (
 var stageOutcomes = []string{stageForwarded, stageDelivered, stageThrottled, stageUnknownSubscriber,
 	stageAbsentSubscriber, stageRejected, stageFailed}
 
+// Delivery paths, the path label of pipeline_stage_messages_total: the kind of
+// next hop an attempt went to. An SMPP pool is "smpp", "map" or "diameter" by
+// its path setting (the network gateway behind it); the 5G module reports the
+// NF it delivered through; "none" is an attempt that ended before a next hop
+// was chosen (refused here, no route).
+const (
+	PathSMPP      = "smpp"
+	PathMAP       = "map"
+	PathDiameter  = "diameter"
+	PathSMSF      = "smsf"
+	PathIPSMGW    = "ipsmgw"
+	PathSMSRouter = "smsrouter"
+	PathFiveG     = "5g" // the 5G core, before a node was chosen (UDM lookup)
+	PathDevice    = "device"
+	PathNone      = "none"
+)
+
+var stagePaths = []string{PathSMPP, PathMAP, PathDiameter, PathSMSF, PathIPSMGW, PathSMSRouter, PathFiveG, PathDevice, PathNone}
+
 // Queues of the stage metric queue_depth.
 const (
 	queueReady    = iota // accepted, waiting for a forward worker
@@ -53,6 +72,7 @@ type stageFill struct {
 // StageMetrics are the stage metrics of the gateway.
 type StageMetrics struct {
 	messages     *prometheus.CounterVec
+	byPath       map[string]*atomic.Uint64 // "path|outcome", fixed at the start (the dashboard reads it)
 	backpressure prometheus.Counter
 	fill         atomic.Pointer[func() stageFill]
 
@@ -64,9 +84,9 @@ func newStageMetrics(instance string) *StageMetrics {
 	s := &StageMetrics{
 		messages: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name:        "pipeline_stage_messages_total",
-			Help:        "Message attempts by how they left the stage: forwarded, delivered, throttled, unknown_subscriber, absent_subscriber, rejected, failed",
+			Help:        "Message attempts by how they left the stage (forwarded, delivered, throttled, unknown_subscriber, absent_subscriber, rejected, failed) and the delivery path they took (smpp, map, diameter, smsf, ipsmgw, smsrouter, 5g, device, none)",
 			ConstLabels: labels,
-		}, []string{"outcome"}),
+		}, []string{"outcome", "path"}),
 		backpressure: prometheus.NewCounter(prometheus.CounterOpts{
 			Name:        "pipeline_stage_backpressure_received_total",
 			Help:        "Submits the next SMSC refused with ESME_RTHROTTLED or ESME_RMSGQFUL; they are sent again",
@@ -82,8 +102,12 @@ func newStageMetrics(instance string) *StageMetrics {
 			"Messages waiting: ready (for a forward worker), retry (for the next attempt), coverage (for the handset to come back)",
 			[]string{"queue"}, labels),
 	}
+	s.byPath = map[string]*atomic.Uint64{}
 	for _, o := range stageOutcomes {
-		s.messages.WithLabelValues(o)
+		for _, p := range stagePaths {
+			s.messages.WithLabelValues(o, p)
+			s.byPath[p+"|"+o] = new(atomic.Uint64)
+		}
 	}
 	return s
 }
@@ -117,20 +141,40 @@ func (s *StageMetrics) Collect(ch chan<- prometheus.Metric) {
 	}
 }
 
-// count counts a message attempt with its outcome.
-func (s *StageMetrics) count(outcome string) { s.messages.WithLabelValues(outcome).Inc() }
+// count counts a message attempt that ended before a next hop was chosen.
+func (s *StageMetrics) count(outcome string) { s.countPath(outcome, PathNone) }
 
-// attempt counts the result of one submit to the next SMSC. afterDelivery: the
-// pool answers when the delivery has ended. It returns true for back-pressure,
-// which is no outcome: if the message is not sent again after all, the caller
-// counts it as failed.
-func (s *StageMetrics) attempt(resp *smpp.SubmitResponse, err error, afterDelivery bool) (backpressure bool) {
+// countPath counts a message attempt with its outcome and delivery path.
+func (s *StageMetrics) countPath(outcome, path string) {
+	if path == "" {
+		path = PathNone
+	}
+	s.messages.WithLabelValues(outcome, path).Inc()
+	if c := s.byPath[path+"|"+outcome]; c != nil {
+		c.Add(1)
+	}
+}
+
+// pathCounts returns the attempts so far by "path|outcome".
+func (s *StageMetrics) pathCounts() map[string]uint64 {
+	out := make(map[string]uint64, len(s.byPath))
+	for k, c := range s.byPath {
+		out[k] = c.Load()
+	}
+	return out
+}
+
+// attempt counts the result of one submit to the next hop on path.
+// afterDelivery: the pool answers when the delivery has ended. It returns true
+// for back-pressure, which is no outcome: if the message is not sent again
+// after all, the caller counts it as failed.
+func (s *StageMetrics) attempt(resp *smpp.SubmitResponse, err error, afterDelivery bool, path string) (backpressure bool) {
 	outcome, backpressure := attemptOutcome(resp, err, afterDelivery)
 	if backpressure {
 		s.backpressure.Inc()
 		return true
 	}
-	s.count(outcome)
+	s.countPath(outcome, path)
 	return false
 }
 

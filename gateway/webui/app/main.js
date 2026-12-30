@@ -16,6 +16,7 @@ import filters from "./pages/filters.js";
 import config from "./pages/config.js";
 import cdrs from "./pages/cdrs.js";
 import password from "./pages/password.js";
+import fiveg from "./pages/fiveg.js";
 
 const nav = [
   { path: "", label: "Dashboard" },
@@ -30,10 +31,11 @@ const nav = [
   { path: "audit", label: "Audit log" },
   { path: "keys", label: "API keys", role: "admin" },
   { path: "devices", label: "Devices" },
+  { path: "5g", label: "5G core" },
   { path: "users", label: "Users", role: "admin" },
   { path: "config", label: "Configuration", role: "admin" },
 ];
-const pages = { "": dashboard, accounts, sessions, pools, routes, queues, messages, cdrs, filters, audit, keys, devices, users, config, password };
+const pages = { "": dashboard, accounts, sessions, pools, routes, queues, messages, cdrs, filters, audit, keys, devices, "5g": fiveg, users, config, password };
 // The billing role (go-smsc's own, given by the console or to a local user) sees the CDRs only.
 const billingNav = [{ path: "cdrs", label: "CDRs" }];
 const billingPages = { "": cdrs, cdrs, password };
@@ -89,7 +91,7 @@ async function boot() {
     mode: modeOf(me),
     user: { name: me.user, role: me.role },
     onSignOut: me.via === "local" ? async () => { await k.post("api/logout").catch(() => undefined); location.reload(); } : undefined,
-    nav: [...(me.role === "billing" ? billingNav : nav), ...(me.via === "local" ? [ownPassword] : [])],
+    nav: [...(me.role === "billing" ? billingNav : nav.filter((n) => n.path !== "5g" || me.fiveg)), ...(me.via === "local" ? [ownPassword] : [])],
     pages: me.role === "billing" ? billingPages : pages,
   });
 }

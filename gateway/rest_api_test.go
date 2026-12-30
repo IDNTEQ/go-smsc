@@ -87,6 +87,9 @@ func newTestMetrics() *Metrics {
 		RouteResolutions: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "test_smscgw_route_resolutions_total",
 		}, []string{"type", "result"}),
+		PathFallback: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "test_smscgw_path_fallback_total",
+		}, []string{"from", "to", "reason"}),
 		PoolHealthGauge: prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Name: "test_smscgw_pool_healthy",
 		}, []string{"pool_name"}),

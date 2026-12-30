@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"go.uber.org/zap"
 
@@ -142,6 +143,22 @@ func run(ctx context.Context, cfg gateway.Config, logger *zap.Logger) error {
 		}
 	}
 
+	// The 5G module as the reserved "5g" pool when GW_5G_SBI_ADDR is set. It
+	// is stopped after the deliveries in progress ended, before the store
+	// closes.
+	var fiveG *gateway.FiveG
+	if cfg.FiveG.Enabled() {
+		fiveG, err = gateway.NewFiveG(cfg.FiveG, store, router.HandleDeliver, router.RouteMO, prometheus.DefaultRegisterer, logger.Named("5g"))
+		if err != nil {
+			return err
+		}
+		fiveG.SetAlertHandler(router.HandleAlert)
+		if err := poolManager.AddPolicySubmitter(gateway.FiveGPoolName, fiveG.Submitter(), fiveG.Policy(), fiveG.Slots()); err != nil {
+			return err
+		}
+		defer fiveG.Stop()
+	}
+
 	// Bootstrap convenience: if no pools persisted in Pebble and GW_SMSC_HOST
 	// is configured, create a "default" pool via PoolManager so it gets
 	// persisted and can be managed via the admin UI afterwards.
@@ -235,6 +252,13 @@ func run(ctx context.Context, cfg gateway.Config, logger *zap.Logger) error {
 		defer deviceGW.Stop()
 	}
 
+	// 5G SBI server and NRF registration (MO goes through the router).
+	if fiveG != nil {
+		if err := fiveG.Start(); err != nil {
+			return err
+		}
+	}
+
 	// 8. Forward worker pool (bounded goroutines for southbound submits)
 	router.StartForwardWorkers(cfg.ForwardWorkers)
 
@@ -277,13 +301,14 @@ func run(ctx context.Context, cfg gateway.Config, logger *zap.Logger) error {
 	// Admin API endpoints (/admin/api/*)
 	adminAPI := gateway.NewAdminAPI(router, poolManager, routeConfig, keyStore, userStore, connConfigStore, metrics, server, logger.Named("admin"))
 	adminAPI.SetDevices(deviceStore, deviceGW)
+	adminAPI.SetFiveG(fiveG)
 	adminAPI.SetIdentity(cfg.InstanceName(), identitySecret)
 	adminAPI.SetMode(cfg.Mode)
 	adminAPI.RegisterRoutes(httpMux)
 	adminAPI.Start(ctx, time.Duration(cfg.AuditRetentionDays)*24*time.Hour)
 
 	// Admin pages, the UI files and widgets, and the manifest for the IDNTEQ console.
-	gateway.RegisterUIRoutes(httpMux, gateway.Manifest(cfg.InstanceName(), identitySecret != nil))
+	gateway.RegisterUIRoutes(httpMux, gateway.Manifest(cfg.InstanceName(), identitySecret != nil, fiveG != nil))
 
 	// Callback retry loop
 	go router.RunCallbackRetryLoop(ctx, 10*time.Second)

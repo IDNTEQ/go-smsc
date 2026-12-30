@@ -184,9 +184,22 @@ func (r *Router) deliverSouth(sub Submitter, pol *DeliveryPolicy, p *PendingSubm
 	sent := *p
 	sent.Sent = true
 	_ = r.recordDelivery(&sent)
-	resp, release, err := r.submitSouth(sub, p.MSISDN, p.RawBody)
+	resp, path, release, err := r.submitSouth(sub, p.MSISDN, p.RawBody)
+	var ns *notServedError
+	if err == nil && resp.Error != nil && errors.As(resp.Error, &ns) {
+		if next, npol, ok := r.nextSouth(p, ns.Reason); ok {
+			release()
+			r.endAttempt(p.MSISDN, start)
+			if npol != nil {
+				r.deliverSouth(next, npol, p)
+			} else {
+				r.forwardPlain(next, p)
+			}
+			return
+		}
+	}
 	defer release()
-	_ = r.metrics.Stage.attempt(resp, err, true) // back-pressure is outcomeThrottled below
+	_ = r.metrics.Stage.attempt(resp, err, true, path) // back-pressure is outcomeThrottled below
 	result, se := deliveryOutcome(resp, err)
 
 	if result == outcomeDelivered {
@@ -421,6 +434,29 @@ func (r *Router) endAttempt(msisdn string, start time.Time) bool {
 	return !h.alertAt.Before(start)
 }
 
+// nextSouth finds the next pool of the route for a message whose pool does
+// not serve its destination (reason says why), in the same attempt.
+func (r *Router) nextSouth(p *PendingSubmit, reason string) (Submitter, *DeliveryPolicy, bool) {
+	if r.poolManager == nil || r.mtRoutes == nil {
+		return nil, nil, false
+	}
+	from := p.Pool
+	if p.tried == nil {
+		p.tried = map[string]bool{}
+	}
+	p.tried[from] = true
+	sub, via, err := r.mtRoutes.resolveVia(p.MSISDN, r.poolManager, p.tried)
+	if err != nil || sub == nil {
+		return nil, nil, false
+	}
+	p.Route, p.Pool = via.Route, via.Pool
+	r.metrics.PathFallback.WithLabelValues(from, via.Pool, reason).Inc()
+	r.logger.Info("pool does not serve the destination, next pool of the route",
+		zap.String("gw_msg_id", p.GwMsgID), zap.String("dest", p.MSISDN),
+		zap.String("from", from), zap.String("to", via.Pool), zap.String("reason", reason))
+	return sub, r.poolManager.Policy(via.Pool), true
+}
+
 // resolveSouth finds the way south for a destination and records it in p
 // (route and pool, for the message log and the CDRs). If the pool that should
 // take the message is down, sub is nil and pol the policy of that pool.
@@ -429,7 +465,7 @@ func (r *Router) resolveSouth(p *PendingSubmit) (sub Submitter, pol *DeliveryPol
 	if r.poolManager == nil || r.mtRoutes == nil {
 		return r.southbound, nil
 	}
-	if s, via, err := r.mtRoutes.ResolveVia(dest, r.poolManager); err == nil && s != nil {
+	if s, via, err := r.mtRoutes.resolveVia(dest, r.poolManager, p.tried); err == nil && s != nil {
 		p.Route, p.Pool = via.Route, via.Pool
 		return s, r.poolManager.Policy(via.Pool)
 	}

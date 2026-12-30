@@ -432,8 +432,8 @@ func (a *AdminAPI) planPools(p *ConfigPlan, pools []ConfigPool) {
 		case name == "" || strings.ContainsAny(name, "/: "):
 			p.errf("pools: entry %d needs a name without spaces, slashes or colons", i+1)
 			continue
-		case name == DevicePoolName:
-			p.errf("pools: the name %q is the device gateway's", name)
+		case reservedPool(name):
+			p.errf("pools: the name %q is a built-in next hop's", name)
 			continue
 		case seen[name]:
 			p.errf("pools: %s is listed twice", name)
@@ -469,6 +469,10 @@ func (a *AdminAPI) planPools(p *ConfigPlan, pools []ConfigPool) {
 			continue
 		}
 		if err := next.validateDelivery(); err != nil {
+			p.errf("pools: %v", err)
+			continue
+		}
+		if err := next.validatePath(); err != nil {
 			p.errf("pools: %v", err)
 			continue
 		}
@@ -516,8 +520,10 @@ func (a *AdminAPI) planMTRoutes(p *ConfigPlan, cur *ConfigFile, cf *ConfigFile) 
 			pools[cp.Name] = true
 		}
 	}
-	if slices.Contains(a.poolManager.Names(), DevicePoolName) {
-		pools[DevicePoolName] = true
+	for _, name := range []string{DevicePoolName, FiveGPoolName} {
+		if slices.Contains(a.poolManager.Names(), name) {
+			pools[name] = true
+		}
 	}
 	old := map[string]*MTRoute{}
 	for _, r := range cur.MTRoutes {

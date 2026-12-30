@@ -102,13 +102,15 @@ func StaticUIHandler() http.Handler {
 
 // Manifest is what this instance offers the IDNTEQ console (integration
 // contract section 1).
-func Manifest(instance string, identity bool) idnteq.Manifest {
+//
+// fiveG adds the 5G core page and widget (the 5G module runs).
+func Manifest(instance string, identity, fiveG bool) idnteq.Manifest {
 	caps := []string{idnteq.CapMetrics, idnteq.CapWidgets, idnteq.CapEmbed}
 	if identity {
 		caps = append(caps, idnteq.CapIdentity)
 	}
 	attrs := []string{"instance"}
-	return idnteq.Manifest{
+	m := idnteq.Manifest{
 		Product:      "go-smsc",
 		Name:         "go-smsc",
 		Version:      Version,
@@ -137,8 +139,14 @@ func Manifest(instance string, identity bool) idnteq.Manifest {
 			{Tag: "idnteq-smsc-queue-tower", Name: "Queue", Size: "medium", Attributes: attrs},
 			{Tag: "idnteq-smsc-throttle", Name: "Throttling", Size: "medium", Attributes: attrs},
 			{Tag: "idnteq-smsc-events", Name: "Session events", Size: "medium", Attributes: attrs},
+			{Tag: "idnteq-smsc-paths", Name: "Delivery paths", Size: "medium", Attributes: attrs},
 		},
 	}
+	if fiveG {
+		m.Pages = append(m.Pages, idnteq.Page{Function: "core", Label: "5G core", Path: "/admin/5g"})
+		m.Widgets = append(m.Widgets, idnteq.Widget{Tag: "idnteq-smsc-core", Name: "5G core", Size: "medium", Attributes: attrs})
+	}
+	return m
 }
 
 // buildCommit is Commit, or the VCS revision Go recorded in the binary.
