@@ -45,6 +45,7 @@ there is no limit, for example for an SMSC of your own.
 | `max_tps` (client account) | no limit | what one client may send per second, over all its sessions. More gets `ESME_RTHROTTLED` | the client needs more | one client crowds out the others | |
 | `max_binds` (client account) | no limit | sessions of one client | | a client opens too many | |
 | `GW_RATE_LIMIT_TPS` | no limit | the same for clients without their own `max_tps` | | | |
+| `GW_DRAIN_TIMEOUT_SEC` | 60 | how long a planned stop waits for the messages in flight | answers take longer than that | a restart must be quick | too short: unknown outcomes at every restart |
 | `GW_MAX_SUBMIT_RETRIES`, `GW_SUBMIT_RETRY_INTERVAL_SEC` | 3, 10 s | attempts after an error of an SMSC that accepts first | the SMSC has short outages | | more attempts keep a dead message longer |
 | `retry_schedule_sec`, `retry_max_age_min` | 1 min to 1 h, 24 h | attempts to an absent handset ([delivery-retry.md](delivery-retry.md)) | | the network must be spared | each attempt is one more lookup in the network |
 
@@ -130,6 +131,8 @@ Measured with `kill -9`, a pool with `response_after_delivery` and answers after
 | 1,000 | 1,000 | 0.6 s |
 | 5,000 | 5,000 | 1.0 s |
 | 10,000 | 10,000 | 1.6 s |
+
+A planned stop is not a crash: go-smsc then waits for the messages in flight ([stopping](../README.md#stopping)).
 
 Messages that wait for room in the window are not among them. In front of an SMSC that accepts first, a window of
 1,000 left 1,000 messages at the SMSC twice.
