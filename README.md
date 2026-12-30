@@ -310,7 +310,7 @@ receipt (`0x1400`) work the same. A subscriber the 5G core does not serve goes t
 pool, e.g. MAP:
 
 ```bash
-GW_DATA_DIR=./data GW_5G_SBI_ADDR=127.0.10.20:7777 GW_5G_SC_ADDRESS=99990000001 \
+GW_DATA_DIR=./data GW_5G_SBI_ADDR=127.0.10.20:7777 GW_5G_SC_ADDRESS=99990000001 GW_5G_SBI_OPEN=true \
 GW_5G_NRF_URI=http://127.0.10.10:7777 GW_5G_PEER_SCHEME=http ./smsc-gateway
 # MT route: {"prefix":"*","strategy":"failover","pools":[{"name":"5g"},{"name":"ss7"}]}
 ```

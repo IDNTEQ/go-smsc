@@ -42,6 +42,7 @@ type FiveG struct {
 	gmsc   sbi.Consumer
 	iwmsc  sbi.Consumer
 	client *sbi.Client
+	tokens *sbi.TokenVerifier // of requests to the SBI server; nil without OAuth2
 	nrf    *sbi.NRF
 	pol    *DeliveryPolicy
 	logger *zap.Logger
@@ -89,6 +90,10 @@ func NewFiveG(cfg FiveGConfig, store *MessageStore, receipts smpp.DeliverHandler
 	if err := cfg.instanceIDs(store); err != nil {
 		return nil, err
 	}
+	verifier, err := cfg.tokenVerifier()
+	if err != nil {
+		return nil, err
+	}
 	clientTLS, err := cfg.clientTLS()
 	if err != nil {
 		return nil, err
@@ -103,6 +108,7 @@ func NewFiveG(cfg FiveGConfig, store *MessageStore, receipts smpp.DeliverHandler
 		gmsc:     sbi.Consumer{NFType: sbi.NFTypeSMSGMSC, NFInstanceID: cfg.GMSCInstanceID},
 		iwmsc:    sbi.Consumer{NFType: sbi.NFTypeSMSIWMSC, NFInstanceID: cfg.IWMSCInstanceID},
 		client:   sbi.NewClient(sbi.ClientOptions{TLS: clientTLS, Timeout: cfg.Timeout}),
+		tokens:   verifier,
 		pol:      cfg.poolConfig().policy(),
 		logger:   logger,
 		m:        newFiveGMetrics(reg),
@@ -230,8 +236,11 @@ func (g *FiveG) Start() error {
 		}
 	}()
 	g.running.Store(true)
-	g.logger.Info("5G SBI server listening", zap.String("addr", ln.Addr().String()), zap.Bool("tls", tlsCfg != nil),
+	g.logger.Info("5G SBI server listening", zap.String("addr", ln.Addr().String()), zap.Bool("tls", tlsCfg != nil), zap.Strings("auth", g.cfg.auth()),
 		zap.String("api_root", g.cfg.sbiRoot()), zap.String("gmsc_instance", g.cfg.GMSCInstanceID), zap.String("iwmsc_instance", g.cfg.IWMSCInstanceID))
+	if g.cfg.SBIOpen {
+		g.logger.Warn("GW_5G_SBI_OPEN: the 5G SBI server takes requests from anyone who reaches it; only the 5G core may reach it")
+	}
 	if g.nrf != nil {
 		g.startNRF()
 	}

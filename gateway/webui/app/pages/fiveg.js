@@ -79,6 +79,7 @@ export default function fiveg(ctx) {
       k.table({ label: "MO", rows: [...counterRows(c, "mo"), ...counterRows(c, "notify").map((r) => ({ ...r, what: `UDM notification · ${r.what}` }))], empty: "No MO yet.", columns: [{ key: "what", label: "MO and notifications" }, { key: "n", label: "Count", align: "right", render: (r) => k.num(r.n) }] })));
     return k.panel({ title: "Configuration" }, k.kv([
       ["apiRoot", `${st.api_root}${st.tls ? " · TLS" : " · h2c"}`],
+      ["Requests to go-smsc", (st.auth ?? []).includes("open") ? k.chip("degraded", "open: no access token, no client certificate") : (st.auth ?? []).map((a) => ({ oauth2: "access token", mtls: "client certificate" })[a] ?? a).join(" and ")],
       ["Service centre", st.sc_address],
       ["PLMN", or(st.plmn)],
       ["NRF", st.nrf ? `${st.nrf}${st.oauth2 ? " · OAuth2" : ""}` : k.dim("none, static peers")],

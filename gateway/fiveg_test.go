@@ -65,6 +65,7 @@ type fakeCore struct {
 	mts         []fakeMT
 	callbacks   map[string]string // gpsi -> callbackReference
 	subscribed  int
+	token       string // answer of the NRF to a token request; "" refuses
 }
 
 type fakeMT struct {
@@ -144,6 +145,15 @@ func newFakeCore(t *testing.T) *fakeCore {
 					IPEndPoints: []sbi.IPEndPoint{{IPv4Address: host, Port: p}}}}})
 		}
 		writeJSONStatus(w, 200, res)
+	})
+	nrf.HandleFunc("POST /oauth2/token", func(w http.ResponseWriter, r *http.Request) {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.token == "" {
+			writeJSONStatus(w, 400, map[string]string{"error": "invalid_client"})
+			return
+		}
+		writeJSONStatus(w, 200, sbi.AccessTokenRsp{AccessToken: c.token, TokenType: "Bearer", ExpiresIn: 60})
 	})
 	c.nrf = h2cServer(t, nrf)
 
@@ -302,7 +312,7 @@ func startFiveG(t *testing.T, edit func(*FiveGConfig)) *fiveGHarness {
 		NRFURI: core.nrf.URL, PeerScheme: "http", DomainOrder: []string{DomainIMS, DomainNAS},
 		AccessOrder: []string{"3gpp", "non3gpp"}, FallbackOn: fallbackConditions, MTPayload: "rp",
 		Timeout: 2 * time.Second, MTTimeout: time.Second, Window: 16, ReportStatus: "never",
-		AlertTTL: time.Hour, MOReport: true, RequestAlert: true, RetryScheduleSec: []int{1},
+		AlertTTL: time.Hour, MOReport: true, RequestAlert: true, RetryScheduleSec: []int{1}, SBIOpen: true,
 	}
 	if edit != nil {
 		edit(&cfg)
@@ -677,14 +687,19 @@ func TestFiveG_NRF(t *testing.T) {
 func TestFiveG_ConfigValidation(t *testing.T) {
 	ok := FiveGConfig{SBIAddr: "127.0.0.1:7777", SCAddress: testSC, UDMURI: "http://127.0.0.1:1", PeerScheme: "https",
 		DomainOrder: []string{"ims", "nas"}, AccessOrder: []string{"3gpp"}, FallbackOn: []string{"no_udm"}, MTPayload: "rp",
-		Timeout: time.Second, MTTimeout: time.Second, AlertTTL: time.Hour, Window: 1, ReportStatus: "never"}
+		Timeout: time.Second, MTTimeout: time.Second, AlertTTL: time.Hour, Window: 1, ReportStatus: "never", SBIOpen: true}
 	if err := ok.Validate(); err != nil {
 		t.Fatal(err)
 	}
 	for name, edit := range map[string]func(*FiveGConfig){
 		"no SC":             func(c *FiveGConfig) { c.SCAddress = "" },
 		"no UDM":            func(c *FiveGConfig) { c.UDMURI = "" },
-		"oauth without NRF": func(c *FiveGConfig) { c.OAuth2 = true },
+		"oauth without NRF": func(c *FiveGConfig) { c.OAuth2, c.NRFKeys, c.SBIOpen = true, "nrf.pem", false },
+		"oauth without key": func(c *FiveGConfig) { c.OAuth2, c.NRFURI, c.SBIOpen = true, "http://127.0.0.1:1", false },
+		"oauth and open":    func(c *FiveGConfig) { c.OAuth2, c.NRFURI, c.NRFKeys = true, "http://127.0.0.1:1", "nrf.pem" },
+		"mTLS and open":     func(c *FiveGConfig) { c.TLSCertFile, c.TLSKeyFile, c.ClientCAFile = "a", "b", "c" },
+		"key without oauth": func(c *FiveGConfig) { c.NRFKeys = "nrf.pem" },
+		"not protected":     func(c *FiveGConfig) { c.SBIOpen = false },
 		"wildcard no URI":   func(c *FiveGConfig) { c.SBIAddr = ":7777" },
 		"bad domain":        func(c *FiveGConfig) { c.DomainOrder = []string{"ims", "cs"} },
 		"twice":             func(c *FiveGConfig) { c.DomainOrder = []string{"nas", "nas"} },
@@ -704,6 +719,17 @@ func TestFiveG_ConfigValidation(t *testing.T) {
 		edit(&c)
 		if err := c.Validate(); err == nil {
 			t.Errorf("%s: accepted", name)
+		}
+	}
+	for name, edit := range map[string]func(*FiveGConfig){
+		"OAuth2":     func(c *FiveGConfig) { c.OAuth2, c.NRFURI, c.NRFKeys = true, "http://127.0.0.1:1", "nrf.pem" },
+		"mutual TLS": func(c *FiveGConfig) { c.TLSCertFile, c.TLSKeyFile, c.ClientCAFile = "a", "b", "c" },
+	} {
+		c := ok
+		c.SBIOpen = false
+		edit(&c)
+		if err := c.Validate(); err != nil {
+			t.Errorf("%s: %v", name, err)
 		}
 	}
 	if _, err := parseStaticPeer("SMSF/" + smsfID + "=http://127.0.0.1:7777"); err != nil {

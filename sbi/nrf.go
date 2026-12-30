@@ -97,6 +97,9 @@ type NFService struct {
 	Priority          *int         `json:"priority,omitempty"`
 	Capacity          *int         `json:"capacity,omitempty"`
 	SupportedFeatures string       `json:"supportedFeatures,omitempty"`
+	// Oauth2Required says whether the service wants access tokens; nil: no
+	// indication.
+	Oauth2Required *bool `json:"oauth2Required,omitempty"`
 }
 
 // NFServiceV is an API version of a service (TS 29.510 6.1.6.2.4).

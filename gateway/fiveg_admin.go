@@ -19,6 +19,7 @@ type FiveGStatus struct {
 	PLMN         string            `json:"plmn,omitempty"`
 	NRF          string            `json:"nrf,omitempty"`
 	OAuth2       bool              `json:"oauth2"`
+	Auth         []string          `json:"auth"` // how the SBI server knows its peers: oauth2, mtls, or open
 	UDM          string            `json:"udm,omitempty"`
 	DomainOrder  []string          `json:"domain_order,omitempty"`
 	AccessOrder  []string          `json:"access_order,omitempty"`
@@ -36,7 +37,7 @@ type FiveGStatus struct {
 func (a *AdminAPI) handleFiveG(w http.ResponseWriter, r *http.Request) {
 	g := a.fiveG
 	if g == nil {
-		writeJSON(w, http.StatusOK, FiveGStatus{NFs: []nfState{}, StaticPeers: []StaticPeer{}, Peers: []peerStat{}, Counters: map[string]uint64{}})
+		writeJSON(w, http.StatusOK, FiveGStatus{Auth: []string{}, NFs: []nfState{}, StaticPeers: []StaticPeer{}, Peers: []peerStat{}, Counters: map[string]uint64{}})
 		return
 	}
 	writeJSON(w, http.StatusOK, g.status())
@@ -46,7 +47,7 @@ func (g *FiveG) status() FiveGStatus {
 	c := g.cfg
 	st := FiveGStatus{
 		Enabled: true, APIRoot: c.sbiRoot(), TLS: c.TLSCertFile != "", SCAddress: c.SCAddress, PLMN: c.PLMN,
-		NRF: c.NRFURI, OAuth2: c.OAuth2, UDM: c.UDMURI, DomainOrder: c.DomainOrder, AccessOrder: c.AccessOrder,
+		NRF: c.NRFURI, OAuth2: c.OAuth2, Auth: c.auth(), UDM: c.UDMURI, DomainOrder: c.DomainOrder, AccessOrder: c.AccessOrder,
 		FallbackOn: c.FallbackOn, MTPayload: c.MTPayload, Window: c.Window, InFlight: g.inFlight(),
 		NFs: g.nfStates(), StaticPeers: c.Peers, Peers: g.peers.list(), Subscription: g.subs.count(),
 		Counters: g.m.snapshot(),
