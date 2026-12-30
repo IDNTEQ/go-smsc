@@ -144,6 +144,10 @@
 
 ### Routing
 
+- `fallback_on` of a pool with path `map` or `diameter` lists the results of the HLR or HSS lookup on
+  which a message goes to the route's next pool in the same attempt: `not_diameter` (the HSS names only
+  an MSC), `unknown_user`, `absent`, `no_lookup`. Empty (the default): never. A message that may have
+  reached the handset is never handed over ([docs/delivery-retry.md](docs/delivery-retry.md#next-pool-of-the-route)).
 - A message goes south only by an MT route. One that no route matches, or whose pools are down, ends
   with a failure receipt after its retries, with the reason in the message log.
   `smscgw_route_resolutions_total{type="mt"}` has the results `routed`, `no_route` and `pool_down`

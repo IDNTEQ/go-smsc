@@ -49,9 +49,14 @@ type SouthboundPoolConfig struct {
 	// "diameter" (diameter-gateway). A network gateway answers after the
 	// delivery, so map and diameter need response_after_delivery.
 	Path string `json:"path,omitempty"`
+
+	// FallbackOn lists the results of the HLR or HSS lookup of a map or
+	// diameter pool on which a message goes to the route's next pool in the same
+	// attempt (fallback.go). Empty: never.
+	FallbackOn []string `json:"fallback_on,omitempty"`
 }
 
-// validatePath checks the pool's delivery path.
+// validatePath checks the pool's delivery path and fallback_on.
 func (cfg *SouthboundPoolConfig) validatePath() error {
 	switch cfg.Path {
 	case "", PathSMPP:
@@ -62,7 +67,7 @@ func (cfg *SouthboundPoolConfig) validatePath() error {
 	default:
 		return fmt.Errorf("pool %q: path must be smpp, map or diameter", cfg.Name)
 	}
-	return nil
+	return cfg.validateFallback()
 }
 
 // reservedPool reports whether name belongs to a built-in next hop: the
@@ -442,7 +447,7 @@ func (pm *PoolManager) register(cfg *SouthboundPoolConfig, pool *smpp.Pool) {
 	pm.stopWaiting(cfg.Name)
 	pol := cfg.policy()
 	sub := NewSMPPSubmitter(pool)
-	sub.path = cfg.Path
+	sub.path, sub.fallbackOn = cfg.Path, cfg.FallbackOn
 	pm.submitters[cfg.Name] = sub
 	pm.configs[cfg.Name] = cfg
 	if pm.onPool != nil {
