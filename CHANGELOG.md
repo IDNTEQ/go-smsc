@@ -46,6 +46,15 @@
 - Dashboard with the session orbit, queue tower, session events and throttling, served as custom
   elements at `/ui/widgets.js`.
 
+### Several sessions of one client
+
+- A client can hold several sessions under one `system_id`: more connections, or a transmitter and
+  a receiver. Each new bind closed the earlier session, so that a client with two or more
+  connections lost one about every second. Receipts and MO go to the sessions that can receive,
+  in turn, never to a transmitter.
+- A bind past `max_binds` of the account gets `ESME_RBINDFAIL`; it was accepted and then cut off.
+- `max_tps` of an account, and `GW_RATE_LIMIT_TPS`, count all sessions of a client together.
+
 ### Access
 
 - Roles viewer, operator and admin, enforced by the admin API. Users can be managed in the UI.

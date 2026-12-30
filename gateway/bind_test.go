@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -66,4 +67,104 @@ func TestServer_VersionPerBind(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = c.Close() })
+}
+
+// Several sessions of one client stay up side by side (the second does not
+// close the first), a receipt goes to one that can receive, and max_binds
+// refuses the bind itself.
+func TestServer_SeveralSessionsOfOneClient(t *testing.T) {
+	logger := zaptest.NewLogger(t)
+	store := openTestStore(t)
+	port := freePort(t)
+	cfg := Config{ListenAddr: fmt.Sprintf("127.0.0.1:%d", port)}
+	accounts := testAccounts(t, store, "engine:secret")
+	acct, err := accounts.Get("engine")
+	if err != nil {
+		t.Fatal(err)
+	}
+	acct.MaxBinds = 4
+	if err := accounts.Put(acct); err != nil {
+		t.Fatal(err)
+	}
+	srv := NewServer(cfg, accounts, newTestMetrics(), logger)
+	srv.SetRouter(NewRouter(store, newTestMetrics(), cfg, logger))
+	srv.router.SetServer(srv)
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(srv.Stop)
+
+	var got [4]atomic.Int32
+	var clients []*smpp.Client
+	for i, mode := range []smpp.BindMode{smpp.BindTransmitter, smpp.BindTransceiver, smpp.BindReceiver, smpp.BindTransceiver} {
+		c := smpp.NewClient(smpp.Config{Host: "127.0.0.1", Port: port, SystemID: "engine", Password: "secret", BindMode: mode},
+			func(*smpp.Deliver) error { got[i].Add(1); return nil }, logger)
+		if err := c.Connect(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = c.Close() })
+		clients = append(clients, c)
+	}
+	fifth := smpp.NewClient(smpp.Config{Host: "127.0.0.1", Port: port, SystemID: "engine", Password: "secret"}, nil, logger)
+	if err := fifth.Connect(context.Background()); err == nil {
+		_ = fifth.Close()
+		t.Error("a bind past max_binds was accepted")
+	}
+	waitUntil(t, "4 sessions", func() bool { return srv.ConnectionCount() == 4 })
+	time.Sleep(50 * time.Millisecond)
+	for i, c := range clients {
+		if !c.IsBound() {
+			t.Errorf("session %d was closed", i)
+		}
+	}
+	if ids := srv.BoundConnectionIDs(); len(ids) != 1 || ids[0] != "engine" {
+		t.Errorf("clients %v", ids)
+	}
+
+	// The answer to a submit goes to the session that sent it.
+	for _, i := range []int{0, 1, 3} {
+		if resp, err := clients[i].Submit(&smpp.SubmitRequest{MSISDN: "4917", Payload: []byte("x")}); err != nil || resp.Error != nil {
+			t.Fatalf("submit on session %d: %+v %v", i, resp, err)
+		}
+	}
+	if d := srv.GetConnectionDetail("engine"); d == nil || d.TotalSubmits != 3 {
+		t.Errorf("detail %+v, want 3 submits over the sessions", d)
+	}
+
+	// deliver_sm goes to the sessions that can receive, in turn.
+	body := BuildDeliverSMBody("1", "2", 0, []byte("x"))
+	for range 9 {
+		if _, err := srv.DeliverToConn("engine", body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if a, b, c, d := got[0].Load(), got[1].Load(), got[2].Load(), got[3].Load(); a != 0 || b == 0 || c == 0 || d == 0 || b+c+d != 9 {
+		t.Errorf("deliver_sm per session %d %d %d %d", a, b, c, d)
+	}
+
+	// The client counts as gone when its last session has ended.
+	for i, c := range clients {
+		if _, gone := srv.DisconnectedAt("engine"); gone {
+			t.Errorf("gone with %d sessions left", len(clients)-i)
+		}
+		_ = c.Close()
+		waitUntil(t, "the session to leave", func() bool { return srv.ConnectionCount() == len(clients)-1-i })
+	}
+	if _, gone := srv.DisconnectedAt("engine"); !gone {
+		t.Error("still there without a session")
+	}
+}
+
+// max_tps of an account is for all its sessions together.
+func TestServer_ClientTPSOverSessions(t *testing.T) {
+	srv := NewServer(Config{}, nil, newTestMetrics(), zaptest.NewLogger(t))
+	a, b := NewConnection("engine", nil, srv.logger), NewConnection("engine", nil, srv.logger)
+	srv.conns["engine"] = []*Connection{a, b}
+	waitUntil(t, "the start of a second", func() bool { return time.Now().Nanosecond() < 5e8 })
+	a.RecordSubmit()
+	a.RecordSubmit()
+	b.RecordSubmit()
+	if n := srv.clientTPS("engine"); n != 3 {
+		t.Errorf("%d submits this second, want 3", n)
+	}
 }

@@ -447,8 +447,9 @@ func TestAdminSessions_Kick(t *testing.T) {
 	near, far := net.Pipe()
 	defer func() { _ = far.Close() }()
 	c := NewConnection("esme1", near, logger)
-	c.SystemID, c.bound = "esme1", true
-	srv.conns["esme1"] = c
+	c.SystemID = "esme1"
+	c.bound.Store(true)
+	srv.conns["esme1"] = []*Connection{c}
 
 	if rr := do(mux, "DELETE", "/admin/api/connections/esme1", "", bearer(tok)); rr.Code != 200 {
 		t.Fatalf("kick: %d %s", rr.Code, rr.Body.String())

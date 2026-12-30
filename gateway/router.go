@@ -314,12 +314,15 @@ func (r *Router) nextMsgID() string {
 // and never rebuilds the PDU body — all fields (TON/NPI, ESM class, protocol ID,
 // data coding, TLVs, short_message vs message_payload) are preserved unchanged.
 func (r *Router) HandleSubmit(connID string, seqNum uint32, body []byte) {
+	r.handleSubmit(r.server.GetConnection(connID), connID, seqNum, body)
+}
+
+// handleSubmit is HandleSubmit for the session c, which gets the answer.
+func (r *Router) handleSubmit(c *Connection, connID string, seqNum uint32, body []byte) {
 	start := time.Now()
 
 	// Lightweight parse: only extract addresses for routing/affinity.
 	sourceAddr, destAddr := ParseSubmitSMAddresses(body)
-
-	c := r.server.GetConnection(connID)
 
 	// Source address enforcement based on client config.
 	if c != nil && c.ConnConfig() != nil {
@@ -397,17 +400,17 @@ func (r *Router) HandleSubmit(connID string, seqNum uint32, body []byte) {
 		}
 	}
 
-	// Check per-connection rate limit. Use per-connection MaxTPS if set,
+	// Check the client's rate limit, over all its sessions: MaxTPS if set,
 	// otherwise fall back to global rateLimitTPS.
 	effectiveTPS := r.rateLimitTPS
 	if c != nil && c.ConnConfig() != nil && c.ConnConfig().MaxTPS > 0 {
 		effectiveTPS = c.ConnConfig().MaxTPS
 	}
 	if c != nil && effectiveTPS > 0 {
-		if c.CurrentTPS() >= uint64(effectiveTPS) {
+		if tps := r.server.clientTPS(connID); tps >= uint64(effectiveTPS) {
 			r.logger.Debug("submit throttled",
 				zap.String("conn_id", connID),
-				zap.Uint64("current_tps", c.CurrentTPS()),
+				zap.Uint64("current_tps", tps),
 				zap.Int("limit", effectiveTPS),
 			)
 			r.metrics.ThrottledTotal.Inc()
