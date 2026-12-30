@@ -75,7 +75,7 @@ the other side.
 | [OpenMarket](https://www.openmarket.com/docs/Content/apis/v4smpp/things-to-know.htm) | every 20 seconds recommended; the connection is dropped after 30 seconds without a PDU |
 | [Infobip](https://www.infobip.com/docs/essentials/smpp-specification) | at least every 30 seconds; dropped after 75 |
 | [Sinch](https://developers.sinch.com/docs/sms/smpp/connectivity), [OVHcloud](https://docs.ovhcloud.com/en/guides/web-cloud/messaging/sms/smpp-specification.md) | every 30 seconds |
-| [Twilio](https://twilio.com/docs/smpp/key-concepts), [LINK Mobility](https://a.storyblok.com/f/151608/x/bb282a50a7/link-mobility-implementation-guide-smpp.pdf) | every 60 seconds |
+| [Twilio](https://twilio.com/docs/smpp/key-concepts), [LINK Mobility](https://a.storyblok.com/f/151608/x/4cea9c0c2e/smsc-smpp-user-guide-1-4.pdf) | every 60 seconds |
 
 We found nobody who refuses an `enquire_link` that comes more often. If an operator counts it towards the rate, one in 15
 seconds per connection makes no difference.
@@ -181,7 +181,7 @@ contract decides.
 | [Swisscom](https://documents.swisscom.com/product/filestore/lib/fc6991f7-4bfa-4102-a23f-e2167aaa3d11/sms_la_smpp_manual_v2.0.pdf) | 1, up to 10 | up to 5 | 10, receipts and queries included | operator |
 | [Telia Estonia](https://telia.ee/images/documents/juhendid/eng/MultiSMS_manual_eng.pdf) | 300 | 4 | 10 | operator |
 | [Sinch](https://developers.sinch.com/docs/sms/smpp/connectivity) | 10 | 2 | 10 per connection | aggregator |
-| [LINK Mobility](https://a.storyblok.com/f/151608/x/bb282a50a7/link-mobility-implementation-guide-smpp.pdf) | 20 | | 10 per account | aggregator |
+| [LINK Mobility](https://a.storyblok.com/f/151608/x/4cea9c0c2e/smsc-smpp-user-guide-1-4.pdf) | 20 | | 10 per account | aggregator |
 | [OVHcloud](https://docs.ovhcloud.com/en/guides/web-cloud/messaging/sms/smpp-specification.md) | 10 | 1 | 20 per connection | aggregator |
 | [BulkSMS](https://bulksms.com/developer/smpp/) | 20 | 10 | 40 | aggregator |
 | [8x8](https://developer.8x8.com/connect/docs/smpp-connection) | | 4 | 50 per connection | aggregator |
