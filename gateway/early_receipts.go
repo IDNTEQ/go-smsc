@@ -178,7 +178,7 @@ func (r *Router) correlate(smscID string, corr *correlation) {
 // maxReleasing bounds the released receipts that are on their way north at the
 // same time; one more waits up to releaseWait for its turn.
 const (
-	maxReleasing = 64
+	maxReleasing = 1000
 	releaseWait  = time.Second
 )
 
@@ -202,6 +202,7 @@ func (r *Router) releaseReceipt(e *earlyReceipt, smscID string, corr *correlatio
 			_ = r.routeReceipt(e.d, e.start, smscID, e.status, corr, false)
 		case <-turn.C:
 			_ = r.routeReceipt(e.d, e.start, smscID, e.status, corr, true)
+			r.redelivery.poke() // its client may well be there
 		}
 	}()
 }
