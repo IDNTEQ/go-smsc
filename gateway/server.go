@@ -9,6 +9,7 @@ import (
 	"net"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.uber.org/zap"
@@ -43,6 +44,7 @@ type Server struct {
 	metrics  *Metrics
 	logger   *zap.Logger
 	done     chan struct{}
+	stopping atomic.Bool // StopAccepting
 
 	// bindLimiter refuses binds from an address with too many failed ones
 	// (GW_BIND_FAIL_LIMIT); nil when off.
@@ -112,37 +114,21 @@ func (s *Server) Start() error {
 	return nil
 }
 
-// Stop gracefully shuts down the server. It waits up to DrainTimeoutSec
-// for in-flight operations to complete before closing connections.
-func (s *Server) Stop() {
-	close(s.done)
+// StopAccepting takes no more connections and refuses every new submit_sm with
+// a temporary error. Bound clients stay: receipts still reach them.
+func (s *Server) StopAccepting() {
+	if s.stopping.Swap(true) {
+		return
+	}
 	if s.listener != nil {
 		_ = s.listener.Close()
 	}
+}
 
-	// Graceful drain: wait for in-flight operations to complete.
-	drainTimeout := time.Duration(s.cfg.DrainTimeoutSec) * time.Second
-	if drainTimeout > 0 {
-		deadline := time.After(drainTimeout)
-		s.logger.Info("draining in-flight operations", zap.Duration("timeout", drainTimeout))
-	drainLoop:
-		for {
-			total := s.totalInFlight()
-			if total == 0 {
-				s.logger.Info("drain complete, no in-flight operations")
-				break
-			}
-			select {
-			case <-deadline:
-				s.logger.Warn("drain timeout reached, closing with in-flight operations",
-					zap.Int32("in_flight", total),
-				)
-				break drainLoop
-			case <-time.After(100 * time.Millisecond):
-			}
-		}
-	}
-
+// Stop closes the listener and every connection. Router.Drain comes first.
+func (s *Server) Stop() {
+	s.StopAccepting()
+	close(s.done)
 	s.connMu.Lock()
 	for c := range s.sessions() {
 		_ = c.Close()
@@ -152,26 +138,13 @@ func (s *Server) Stop() {
 	s.logger.Info("SMSC Gateway northbound stopped")
 }
 
-// totalInFlight returns the sum of in-flight operations across all connections.
-func (s *Server) totalInFlight() int32 {
-	s.connMu.RLock()
-	defer s.connMu.RUnlock()
-	var total int32
-	for c := range s.sessions() {
-		total += c.InFlightCount()
-	}
-	return total
-}
-
 func (s *Server) acceptLoop() {
 	seq := 0
 	for {
 		conn, err := s.listener.Accept()
 		if err != nil {
-			select {
-			case <-s.done:
+			if s.stopping.Load() {
 				return
-			default:
 			}
 			s.logger.Error("accept error", zap.Error(err))
 			continue
@@ -320,6 +293,10 @@ func (s *Server) Kick(systemID string) int {
 func (s *Server) onSubmit(c *Connection, seqNum uint32, body []byte) {
 	if s.router == nil {
 		s.logger.Error("no router configured")
+		return
+	}
+	if s.stopping.Load() {
+		_ = c.SendSubmitSMResp(seqNum, smpp.StatusSysErr, "")
 		return
 	}
 	s.router.handleSubmit(c, c.ID, seqNum, body)

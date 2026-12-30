@@ -120,12 +120,12 @@ func (r *Router) heldBack(pool string) (waiting int, limit string) {
 	if r.store != nil {
 		waiting += r.store.LaneWaiting(pool)
 	}
-	if limit = l.limit(); limit == limitRate {
-		// These have a place in the window and wait for their turn.
-		if s, ok := l.sub.(interface{ Stats() smpp.PoolStats }); ok {
-			waiting += s.Stats().WaitingRate
-		}
+	if s, ok := l.sub.(interface{ Stats() smpp.PoolStats }); ok {
+		// These left the queue and wait for a place in the window or their turn.
+		st := s.Stats()
+		waiting += st.WaitingWindow + st.WaitingRate
 	}
+	limit = l.limit()
 	if waiting == 0 {
 		limit = ""
 	}
