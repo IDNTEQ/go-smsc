@@ -189,6 +189,43 @@ func TestAdminAuth_PasswordScope(t *testing.T) {
 	}
 }
 
+// An admin asks for a new password while the user is signed in: the user's
+// session can do nothing else from then on.
+func TestAdminAuth_MustChangeAppliesToSessions(t *testing.T) {
+	ts := setupTestStack(t)
+	h := bearer(tokenFor(t, ts, "olga", RoleOperator))
+	if rr := do(ts.mux, "GET", "/admin/api/stats", "", h); rr.Code != 200 {
+		t.Fatalf("stats: %d", rr.Code)
+	}
+	if rr := do(ts.mux, "PUT", "/admin/api/users/olga", `{"must_change":true}`, bearer(tokenFor(t, ts, "ada", RoleAdmin))); rr.Code != 200 {
+		t.Fatalf("must_change: %d %s", rr.Code, rr.Body.String())
+	}
+	if rr := do(ts.mux, "GET", "/admin/api/stats", "", h); rr.Code != 403 {
+		t.Errorf("stats with a password to change: %d", rr.Code)
+	}
+	if rr := do(ts.mux, "GET", "/admin/api/me", "", h); rr.Code != 200 || !strings.Contains(rr.Body.String(), `"must_change":true`) {
+		t.Errorf("me: %d %s", rr.Code, rr.Body.String())
+	}
+}
+
+// The device gateway has as many connections as handsets, in the pool list and
+// the live snapshot: the admin UI shows it as idle only without any.
+func TestDeviceGatewayConnections(t *testing.T) {
+	ts := setupTestStack(t)
+	if err := ts.poolManager.AddSubmitter(DevicePoolName, &countingSubmitter{}); err != nil { // one active connection
+		t.Fatal(err)
+	}
+	h := bearer(tokenFor(t, ts, "ada", RoleAdmin))
+	var pools []PoolListEntry
+	_ = json.Unmarshal(do(ts.mux, "GET", "/admin/api/pools", "", h).Body.Bytes(), &pools)
+	if len(pools) != 1 || pools[0].Connections != 1 || pools[0].ActiveConnections != 1 {
+		t.Errorf("pools: %+v", pools)
+	}
+	if s := ts.adminAPI.live.build(); len(s.Elements) != 1 || s.Elements[0].Kind != "device" || s.Elements[0].Connections != 1 {
+		t.Errorf("live: %+v", s.Elements)
+	}
+}
+
 func TestAdminAuth_TokenOlderThanPasswordChange(t *testing.T) {
 	ts := setupTestStack(t)
 	if err := ts.userStore.Create("old", "a-long-password", RoleAdmin); err != nil {

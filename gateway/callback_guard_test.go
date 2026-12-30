@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -162,5 +163,59 @@ func TestCallbackPolicy_RefusedAtConfiguration(t *testing.T) {
 	}
 	if rr := do(ts.mux, "POST", "/api/v1/sms", `{"to":"27831234567","body":"x","callback_url":"http://127.0.0.1:9/dlr"}`, kh); rr.Code != http.StatusAccepted {
 		t.Errorf("allowed submit: %d %s", rr.Code, rr.Body.String())
+	}
+}
+
+// A batch with many callback hosts and a DNS that does not answer: the request
+// ends within the limit, says that the check took too long, and nothing was
+// accepted.
+func TestBatchCallbackLookupIsLimited(t *testing.T) {
+	r, store := newTestRouter(t)
+	r.callbacks.limit = 300 * time.Millisecond
+	r.callbacks.lookup = func(ctx context.Context, _, _ string) ([]netip.Addr, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	var msgs []string
+	for i := range 40 {
+		msgs = append(msgs, fmt.Sprintf(`{"to":"4917%d","body":"x","callback_url":"http://hook%d.example.com/dlr"}`, i, i))
+	}
+	rr := httptest.NewRecorder()
+	start := time.Now()
+	r.HandleHTTPBatchSubmit(rr, httptest.NewRequest("POST", "/api/v1/sms/batch", strings.NewReader(`{"messages":[`+strings.Join(msgs, ",")+`]}`)))
+	if took := time.Since(start); rr.Code != http.StatusServiceUnavailable || took > 5*time.Second {
+		t.Errorf("%d after %s: %s", rr.Code, took, rr.Body.String())
+	}
+	if n := store.MessageLogCount(); n != 0 {
+		t.Errorf("%d messages accepted", n)
+	}
+}
+
+// Every URL of a batch is checked, each host once.
+func TestCallbackPolicy_CheckURLs(t *testing.T) {
+	p, err := NewCallbackPolicy([]string{"127.0.0.1", "hooks.internal"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ok := []string{"http://hooks.internal/a", "http://127.0.0.1/b", "http://8.8.8.8/"}
+	if err := p.CheckURLs(context.Background(), ok); err != nil {
+		t.Error(err)
+	}
+	if err := p.CheckURLs(context.Background(), nil); err != nil {
+		t.Error(err)
+	}
+	for _, bad := range []string{"http://10.0.0.1/", "ftp://8.8.8.8/", "http://localhost/"} {
+		if err := p.CheckURLs(context.Background(), append(ok, bad)); err == nil {
+			t.Errorf("%s accepted", bad)
+		}
+	}
+	var lookups atomic.Int32
+	p.lookup = func(context.Context, string, string) ([]netip.Addr, error) {
+		lookups.Add(1)
+		return []netip.Addr{netip.MustParseAddr("8.8.8.8")}, nil
+	}
+	err = p.CheckURLs(context.Background(), []string{"http://a.example.com/1", "http://a.example.com/2", "http://A.example.com:8080/3"})
+	if n := lookups.Load(); err != nil || n != 1 {
+		t.Errorf("%d lookups for three URLs of one host, %v", n, err)
 	}
 }

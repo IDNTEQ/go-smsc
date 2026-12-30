@@ -274,6 +274,7 @@ curl -X POST http://localhost:8080/api/v1/sms/batch \
   -H "Authorization: Bearer sk_live_..." \
   -H "Content-Type: application/json" \
   -d '{"messages": [{"to": "+27821234567", "body": "Hello!"}]}'
+# 503: the callback hosts could not be looked up within 10 seconds; no message was accepted
 ```
 
 ### Device route

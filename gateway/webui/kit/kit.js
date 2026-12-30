@@ -1,4 +1,4 @@
-/* IDNTEQ admin kit 1.1.0. Apache License 2.0 (LICENSE). Built from the kit of the IDNTEQ console. */
+/* IDNTEQ admin kit 1.1.1. Apache License 2.0 (LICENSE). Built from the kit of the IDNTEQ console. */
 import { _ as plural, a as ago, c as dur, f as hhmm, g as pct, i as registry, l as esc, v as rate } from "./base.js";
 // src/dom.ts
 function isProps(v) {
@@ -517,11 +517,11 @@ function embedded() {
 }
 /** The base path of the product's pages (from <base>), with a trailing slash. */
 var basePath = () => new URL(document.baseURI).pathname.replace(/[^/]*$/, "");
-/** The current path under the base, without a leading slash. */
+/** The current path under the base, without a leading slash, as it is in the address (percent-encoded). */
 function currentPath() {
 	const base = basePath();
 	const p = location.pathname;
-	return p.startsWith(base) ? decodeURI(p.slice(base.length)) : "";
+	return p.startsWith(base) ? p.slice(base.length) : "";
 }
 /** Goes to a path under the base ("accounts/ota1"), keeping ?embed=1 when it is in the address. */
 function navigate(path, replace = false) {
@@ -534,6 +534,14 @@ function navigate(path, replace = false) {
 /** Path of the page for a link (adds ?embed=1 when the page is embedded through the URL). */
 function href(path) {
 	return new URLSearchParams(location.search).get("embed") === "1" ? path + (path.includes("?") ? "&" : "?") + "embed=1" : path;
+}
+/** The segments of a path, each decoded once; null when one is not valid percent-encoding. */
+function decodeSegments(path) {
+	try {
+		return path ? path.split("/").map(decodeURIComponent) : [];
+	} catch {
+		return null;
+	}
 }
 function startShell(o) {
 	const emb = embedded();
@@ -578,12 +586,13 @@ function startShell(o) {
 		const c = new AbortController();
 		ctl = c;
 		const path = currentPath().replace(/\/+$/, "");
-		const parts = path ? path.split("/").map((s) => decodeURIComponent(s)) : [];
+		const segments = decodeSegments(path);
+		const parts = segments ?? [];
 		const key = parts[0] ?? "";
 		for (const [p, a] of links) if (p === key) a.setAttribute("aria-current", "page");
 		else a.removeAttribute("aria-current");
-		const navItem = o.nav.find((n) => n.path === key);
-		const page = navItem && navItem.role && !can(o.user.role, navItem.role) ? null : o.pages[key] ?? null;
+		const navItem = segments ? o.nav.find((n) => n.path === key) : void 0;
+		const page = !segments || navItem && navItem.role && !can(o.user.role, navItem.role) ? null : o.pages[key] ?? null;
 		mount(main);
 		const ctx = {
 			main,
@@ -594,6 +603,7 @@ function startShell(o) {
 			can: (need) => can(o.user.role, need),
 			signal: c.signal,
 			every(ms, fn) {
+				if (c.signal.aborted) return;
 				const t = setInterval(() => !document.hidden && fn(), ms);
 				c.signal.addEventListener("abort", () => clearInterval(t));
 			},
@@ -603,7 +613,7 @@ function startShell(o) {
 		};
 		ctx.title(navItem?.label ?? o.product);
 		const run = page ?? o.notFound ?? notFound;
-		Promise.resolve(run(ctx)).catch((e) => {
+		new Promise((done) => done(run(ctx))).catch((e) => {
 			if (!c.signal.aborted) mount(main, h("p", {
 				class: "kit-alert is-crit",
 				role: "alert"
@@ -678,5 +688,5 @@ function time(iso) {
 	return datetime(iso).slice(11);
 }
 // src/kit.ts
-var KIT_VERSION = "1.1.0";
+var KIT_VERSION = "1.1.1";
 export { ApiError, KIT_VERSION, ROLES, STATUS, ago, alertBox, api, append, badge, basePath, button, can, chip, confirm, currentPath, datetime, del, dialog, dim, dur, embedded, empty, esc, form, formDialog, gate, get, h, hhmm, href, inputRow, kv, loading, mono, mount, navigate, num, onAuthError, pageHead, panel, pct, plural, post, put, rate, readForm, registry, signIn, startShell, stats, table, tabs, time, toast, toolbar, uid, url };

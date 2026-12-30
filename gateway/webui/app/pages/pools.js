@@ -81,7 +81,7 @@ async function deletePool(name, done) {
 }
 
 const builtIn = { device: "devices", "5g": "5g" };
-const state = (p) => (p.name === "5g" ? (p.healthy ? k.chip("up", `${p.active_connections} peers answering`) : k.chip("down")) : !p.host && !p.connections ? k.dim("no device connected") : p.healthy ? (p.active_connections < p.connections ? k.chip("partial", `${p.active_connections} of ${p.connections} up`) : k.chip("up")) : k.chip("down"));
+const state = (p) => (p.name === "5g" ? (p.healthy ? k.chip("up", `${p.active_connections} peers answering`) : k.chip("down")) : !p.host && !p.connections ? k.dim("no device connected") : p.name === "device" ? k.chip("up", k.plural(p.active_connections, "device")) : p.healthy ? (p.active_connections < p.connections ? k.chip("partial", `${p.active_connections} of ${p.connections} up`) : k.chip("up")) : k.chip("down"));
 
 function list(ctx) {
   const slot = h("div");
