@@ -77,7 +77,8 @@ pool shows the same. In Prometheus:
 | `smscgw_pool_waiting{pool}` | messages waiting for this next hop. 0: it is not the bottleneck |
 | `smscgw_pool_in_flight` / `smscgw_pool_window` | near 1 while messages wait: the window |
 | `smscgw_pool_held_back_total{pool,limit}` | messages that came while `window` or `rate` was at its limit |
-| `rate(smscgw_submit_total{status="forwarded"}[1m])` | at `smscgw_pool_max_tps`: the rate limit |
+| `rate(smscgw_pool_held_back_total{limit="rate"}[1m])` | above 0: this pool is at its `max_tps` (`smscgw_pool_max_tps`) |
+| `rate(smscgw_submit_total{status="forwarded"}[1m])` | messages per second of all pools together |
 | `pipeline_stage_backpressure_received_total` | the next hop refuses messages as too many |
 | `smscgw_throttled_total` | go-smsc refuses a client's messages |
 
@@ -134,7 +135,9 @@ Measured with `kill -9`, a pool with `response_after_delivery` and answers after
 
 A planned stop is not a crash: go-smsc then waits for the messages in flight ([stopping](../README.md#stopping)).
 
-Messages that wait for room in the window are not among them. In front of an SMSC that accepts first, a window of
+Messages that wait for room in the window are not among them. Whatever the window, a crash can also lose the messages
+accepted in the last 10 ms or so, without a receipt: they were not on the disk yet
+([delivery-retry.md](delivery-retry.md)). In front of an SMSC that accepts first, a window of
 1,000 left 1,000 messages at the SMSC twice.
 
 ### The network answers slowly
