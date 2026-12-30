@@ -129,3 +129,38 @@ func TestPacerAfterAStall(t *testing.T) {
 		t.Error("a slow rate caught up after a pause")
 	}
 }
+
+// A connection lost while a submit waits for its turn does not fail the submit
+// when another one is bound.
+func TestPoolConnectionLostDuringRateWait(t *testing.T) {
+	p := testPool(t, PoolConfig{Connections: 2, WindowSize: 5, MaxTPS: 2, ReconnectDelay: time.Minute}, 0)
+	submitAll(t, p, 1)
+	type result struct {
+		s   *Slot
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		s, err := p.Reserve()
+		done <- result{s, err}
+	}()
+	waitFor(t, "the submit to wait for its turn", func() bool { return p.Stats().WaitingRate == 1 })
+	lost := p.conns[0]
+	if len(lost.window) == 0 {
+		lost = p.conns[1]
+	}
+	_ = lost.client.Close()
+	r := <-done
+	if r.err != nil {
+		t.Fatal(r.err)
+	}
+	if r.s.conn == lost {
+		t.Error("the place is on the lost connection")
+	}
+	if resp, err := r.s.SubmitRaw([]byte("x")); err != nil || resp.Error != nil {
+		t.Errorf("submit: %v %+v", err, resp)
+	}
+	if len(lost.window) != 0 {
+		t.Error("the place on the lost connection was not given back")
+	}
+}
