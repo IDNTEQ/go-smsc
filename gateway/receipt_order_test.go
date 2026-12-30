@@ -259,7 +259,7 @@ func TestEarlyFailureNotTakenByRefusedSubmit(t *testing.T) {
 		routeAllTo(t, r, sub)
 	})
 	const dst = "99910000077"
-	g.router.awaitRejectReceipt("GW-R", "engine", dst, "99900060", 0x45)
+	g.router.awaitRejectReceipt(refusedMessage("GW-R", "engine", dst, "99900060"), 0x45)
 	id := g.submit(t, dst)
 	got := g.collect(2, 5*time.Second)
 	d := got[id]
@@ -282,8 +282,8 @@ func TestRefusalsMatchHeldReceiptsInOrder(t *testing.T) {
 		Config{ForwardQueueSize: 10, RejectReceiptWaitMs: 60000, EarlyReceiptWaitMs: 60000}, zaptest.NewLogger(t))
 	r.SetServer(NewServer(Config{}, nil, newTestMetrics(), zap.NewNop()))
 	const dst = "99910000088"
-	r.awaitRejectReceipt("GW-A", "engine", dst, "99900060", 0x45)
-	r.awaitRejectReceipt("GW-B", "engine", dst, "99900060", 0x45)
+	r.awaitRejectReceipt(refusedMessage("GW-A", "engine", dst, "99900060"), 0x45)
+	r.awaitRejectReceipt(refusedMessage("GW-B", "engine", dst, "99900060"), 0x45)
 	for _, id := range []string{"SMSC-1", "SMSC-2"} {
 		d, err := smpp.ParseDeliver(receipt(dst, "99900060", id, "UNDELIV", nil))
 		if err != nil {
@@ -321,8 +321,8 @@ func TestHeldReceiptsMatchRefusalsInOrder(t *testing.T) {
 	})
 	r := g.router
 	const dst = "99910000089"
-	r.awaitRejectReceipt("GW-A", "engine", dst, "99900060", 0x45)
-	r.awaitRejectReceipt("GW-B", "engine", dst, "99900060", 0x45)
+	r.awaitRejectReceipt(refusedMessage("GW-A", "engine", dst, "99900060"), 0x45)
+	r.awaitRejectReceipt(refusedMessage("GW-B", "engine", dst, "99900060"), 0x45)
 	// Different senders: refusals are matched by the handset address only.
 	for i, id := range []string{"SMSC-1", "SMSC-2"} {
 		d, err := smpp.ParseDeliver(receipt(dst, fmt.Sprintf("9990006%d", i), id, "UNDELIV", []byte{byte(i + 1)}))
@@ -394,7 +394,7 @@ func TestRefusalDoesNotTakeInflightReceipt(t *testing.T) {
 		}
 		routeAllTo(t, r, sub)
 	})
-	g.router.awaitRejectReceipt("GW-R", "engine", dst, "99900060", 0x45)
+	g.router.awaitRejectReceipt(refusedMessage("GW-R", "engine", dst, "99900060"), 0x45)
 	id := g.submit(t, dst)
 	got := g.collect(1, 5*time.Second)
 	if got[id] == nil {
@@ -425,7 +425,7 @@ func TestExpiryDoesNotTakeInflightReceipt(t *testing.T) {
 		}
 		routeAllTo(t, r, sub)
 	})
-	g.router.awaitRejectReceipt("GW-R", "engine", dst, "99900060", 0x45)
+	g.router.awaitRejectReceipt(refusedMessage("GW-R", "engine", dst, "99900060"), 0x45)
 	t.Cleanup(func() { g.router.takeRejected(dst, "") }) // stops its timer
 	id := g.submit(t, dst)
 	got := g.collect(1, 5*time.Second)
@@ -508,8 +508,8 @@ func TestRefusalsOfTwoSenders(t *testing.T) {
 		r := NewRouter(openTestStore(t), newTestMetrics(),
 			Config{ForwardQueueSize: 10, RejectReceiptWaitMs: 60000, EarlyReceiptWaitMs: 60000}, zaptest.NewLogger(t))
 		r.SetServer(NewServer(Config{}, nil, newTestMetrics(), zap.NewNop()))
-		r.awaitRejectReceipt("GW-A", "shop", dst, "1111", 0x45)
-		r.awaitRejectReceipt("GW-B", "bank", dst, "2222", 0x45)
+		r.awaitRejectReceipt(refusedMessage("GW-A", "shop", dst, "1111"), 0x45)
+		r.awaitRejectReceipt(refusedMessage("GW-B", "bank", dst, "2222"), 0x45)
 		return r, r.rejected.byDest[dst][0]
 	}
 	for name, addrs := range map[string][2]string{"swapped": {dst, "2222"}, "not swapped": {"2222", dst}} {

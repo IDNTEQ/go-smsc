@@ -300,7 +300,7 @@ func (r *Router) giveUp(p *PendingSubmit, stat string, se *smpp.StatusError, rea
 	ended := *p
 	ended.Final = &f
 	_ = r.recordDelivery(&ended)
-	r.sendFinalReceipt(p.ConnID, p.GwMsgID, p.MSISDN, p.SourceAddr, f)
+	r.sendFinalReceipt(p, f)
 }
 
 // recordDelivery stores how far a delivery has come, for RecoverDeliveries.
@@ -664,7 +664,7 @@ const recoverParallel = 256
 func (r *Router) recoverDelivery(p *PendingSubmit) error {
 	switch {
 	case p.Final != nil:
-		r.sendFinalReceipt(p.ConnID, p.GwMsgID, p.MSISDN, p.SourceAddr, *p.Final)
+		r.sendFinalReceipt(p, *p.Final)
 	case p.SmscMsgID != "":
 		r.delivered(p)
 	case p.Sent:

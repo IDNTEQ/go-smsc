@@ -540,6 +540,35 @@ func RewriteSubmitSMSource(body []byte, newAddr string, newTON, newNPI byte) []b
 	return buf
 }
 
+// receiptBody builds the deliver_sm of a receipt for a message. Its source is
+// the message's destination and its destination the message's source, each with
+// its TON and NPI (SMPP 3.4, 2.11; 5.0, 4.3.5.1).
+func receiptBody(p *PendingSubmit, text []byte) []byte {
+	body := BuildDeliverSMBody(p.MSISDN, p.SourceAddr, 0x04, text)
+	// Both bodies start with service_type, then ton, npi and address, twice.
+	if types := addressTypes(p.RawBody); types != nil {
+		src := addressTypes(body)
+		src[0][0], src[0][1], src[1][0], src[1][1] = types[1][0], types[1][1], types[0][0], types[0][1]
+	}
+	return body
+}
+
+// addressTypes returns the TON and NPI of the source and the destination of a
+// submit_sm or deliver_sm body, as slices of the body; nil if it is malformed.
+func addressTypes(body []byte) [][]byte {
+	var out [][]byte
+	offset := 0
+	for range 2 {
+		_, offset = readCString(body, offset) // service_type, then source_addr
+		if offset+2 > len(body) {
+			return nil
+		}
+		out = append(out, body[offset:offset+2])
+		offset += 2
+	}
+	return out
+}
+
 // BuildDeliverSMBody constructs a deliver_sm body for forwarding.
 // TODO: refactor to use smpp.TLVSet for the message_payload TLV instead of raw byte
 // manipulation. This would require changing the return type or approach since

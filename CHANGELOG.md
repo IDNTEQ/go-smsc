@@ -9,6 +9,12 @@
   out after the restart. A second signal exits at once. Set Docker's stop timeout to 75 s.
 - Library: `Router.Drain`, `Router.InProgress` and `Server.StopAccepting`; `Server.Stop` no longer waits.
 
+### Receipts
+
+- The receipts go-smsc makes itself (`UNKNOWN`, `EXPIRED`, `DELETED`, a refused submit) had the addresses of the message the
+  wrong way round. Now the source is the subscriber and the destination the sender, each with its TON and NPI, as SMPP
+  asks and as in the receipts of an SMSC.
+
 ### 5G service based SMS
 
 - go-smsc can be the SMS-GMSC and SMS-IWMSC of a 5G core (TS 23.540, Release 18): the built-in

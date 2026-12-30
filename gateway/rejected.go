@@ -21,6 +21,7 @@ import (
 // (pickRefused).
 
 type rejectedSubmit struct {
+	msg        *PendingSubmit
 	gwMsgID    string
 	connID     string
 	destAddr   string
@@ -33,6 +34,11 @@ type rejectedSubmit struct {
 // errCode is the err field of a receipt for it.
 func (rs *rejectedSubmit) errCode() string { return fmt.Sprintf("%03X", rs.status&0xFFF) }
 
+// receipt is what the client gets when the SMSC sends none.
+func (rs *rejectedSubmit) receipt() finalReceipt {
+	return finalReceipt{Stat: "UNDELIV", Err: rs.errCode()}
+}
+
 type rejectedSubmits struct {
 	mu     sync.Mutex
 	byDest map[string][]*rejectedSubmit // oldest first
@@ -43,15 +49,16 @@ func newRejectedSubmits() *rejectedSubmits {
 }
 
 // awaitRejectReceipt records a refused submit and arms the fallback.
-func (r *Router) awaitRejectReceipt(gwMsgID, connID, destAddr, sourceAddr string, status uint32) {
-	rs := &rejectedSubmit{gwMsgID: gwMsgID, connID: connID, destAddr: destAddr, sourceAddr: sourceAddr, status: status, at: time.Now()}
+func (r *Router) awaitRejectReceipt(p *PendingSubmit, status uint32) {
+	rs := &rejectedSubmit{msg: p, gwMsgID: p.GwMsgID, connID: p.ConnID, destAddr: p.MSISDN, sourceAddr: p.SourceAddr, status: status, at: time.Now()}
 	if r.rejectReceiptWait <= 0 {
-		r.sendSyntheticDLRWithErr(connID, gwMsgID, destAddr, sourceAddr, rs.errCode())
+		r.sendFinalReceipt(p, rs.receipt())
 		return
 	}
 	// If the gateway stops during the wait, the receipt is sent after the next start.
-	_ = r.recordDelivery(&PendingSubmit{GwMsgID: gwMsgID, ConnID: connID, MSISDN: destAddr, SourceAddr: sourceAddr,
-		Sent: true, Final: &finalReceipt{Stat: "UNDELIV", Err: rs.errCode()}})
+	final := rs.receipt()
+	_ = r.recordDelivery(&PendingSubmit{GwMsgID: p.GwMsgID, ConnID: p.ConnID, MSISDN: p.MSISDN, SourceAddr: p.SourceAddr, RawBody: p.RawBody,
+		Sent: true, Final: &final})
 	// The timer is set under the lock, before a receipt can take the entry.
 	r.rejected.mu.Lock()
 	defer r.rejected.mu.Unlock()
@@ -66,16 +73,15 @@ func (r *Router) awaitRejectReceipt(gwMsgID, connID, destAddr, sourceAddr string
 				r.routeRefusedReceipt(m.held, m.id, m.rs)
 				continue
 			}
-			code := m.rs.errCode()
 			r.logger.Info("no receipt for a refused submit, sending a synthetic one",
 				zap.String("gw_msg_id", m.rs.gwMsgID),
 				zap.String("dest", m.rs.destAddr),
-				zap.String("err", code),
+				zap.String("err", m.rs.errCode()),
 			)
-			r.sendSyntheticDLRWithErr(m.rs.connID, m.rs.gwMsgID, m.rs.destAddr, m.rs.sourceAddr, code)
+			r.sendFinalReceipt(m.rs.msg, m.rs.receipt())
 		}
 	})
-	r.rejected.byDest[destAddr] = append(r.rejected.byDest[destAddr], rs)
+	r.rejected.byDest[p.MSISDN] = append(r.rejected.byDest[p.MSISDN], rs)
 }
 
 // pickRefused returns the index of the refused submit in list (all to one

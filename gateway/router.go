@@ -539,7 +539,7 @@ func (r *Router) send(sub Submitter, pol *DeliveryPolicy, p *PendingSubmit) {
 // forwardPlain sends a submit to a pool without a delivery policy: its SMSC
 // accepts it and reports the delivery in a receipt.
 func (r *Router) forwardPlain(sub Submitter, p *PendingSubmit) {
-	gwMsgID, connID, destAddr, sourceAddr, rawBody := p.GwMsgID, p.ConnID, p.MSISDN, p.SourceAddr, p.RawBody
+	gwMsgID, connID, destAddr, rawBody := p.GwMsgID, p.ConnID, p.MSISDN, p.RawBody
 	defer r.handing(p)()
 	resp, path, release, err := r.submitSouth(sub, destAddr, rawBody, nil)
 	defer release()
@@ -565,7 +565,7 @@ func (r *Router) forwardPlain(sub Submitter, p *PendingSubmit) {
 		)
 		r.metrics.SubmitTotal.WithLabelValues("forward_rejected").Inc()
 		if se, ok := resp.Error.(*smpp.StatusError); ok && !se.Transient() {
-			r.awaitRejectReceipt(gwMsgID, connID, destAddr, sourceAddr, se.Status)
+			r.awaitRejectReceipt(p, se.Status)
 			return
 		}
 		if bp {
@@ -1128,18 +1128,14 @@ func (r *Router) waitThrottled(p *PendingSubmit, reason string) {
 
 // sendUndelivered ends a message with an UNDELIV receipt.
 func (r *Router) sendUndelivered(p *PendingSubmit, reason string) {
-	r.sendFinalReceipt(p.ConnID, p.GwMsgID, p.MSISDN, p.SourceAddr, finalReceipt{Stat: "UNDELIV", Err: "001", Reason: reason})
-}
-
-// sendSyntheticDLRWithErr sends the receipt of a submit the SMSC refused. It
-// uses the gateway message id the engine received in submit_sm_resp.
-func (r *Router) sendSyntheticDLRWithErr(connID, gwMsgID, destAddr, sourceAddr, errCode string) {
-	r.sendFinalReceipt(connID, gwMsgID, destAddr, sourceAddr, finalReceipt{Stat: "UNDELIV", Err: errCode})
+	r.sendFinalReceipt(p, finalReceipt{Stat: "UNDELIV", Err: "001", Reason: reason})
 }
 
 // sendFinalReceipt ends a message that was not delivered: log, REST status and
-// callback, or a receipt to the engine.
-func (r *Router) sendFinalReceipt(connID, gwMsgID, destAddr, sourceAddr string, f finalReceipt) {
+// callback, or a receipt to the engine, under the gateway message id it
+// received in submit_sm_resp.
+func (r *Router) sendFinalReceipt(p *PendingSubmit, f finalReceipt) {
+	connID, gwMsgID, destAddr, sourceAddr := p.ConnID, p.GwMsgID, p.MSISDN, p.SourceAddr
 	defer r.endDelivery(gwMsgID)
 	receipt := fmt.Sprintf("id:%s sub:001 dlvrd:000 submit date:0000000000 done date:0000000000 stat:%s err:%s text:", gwMsgID, f.Stat, f.Err)
 
@@ -1172,10 +1168,9 @@ func (r *Router) sendFinalReceipt(connID, gwMsgID, destAddr, sourceAddr string, 
 		return
 	}
 
-	body := BuildDeliverSMBody(sourceAddr, destAddr, 0x04, []byte(receipt)) // 0x04 = DLR esm_class
-	body = append(body, f.TLVs.Encode()...)
+	body := append(receiptBody(p, []byte(receipt)), f.TLVs.Encode()...)
 
-	delivered, _ := r.deliverWithGrace(connID, body, destAddr, 0x04, sourceAddr, destAddr, fmt.Sprintf("synth-%s", gwMsgID), true)
+	delivered, _ := r.deliverWithGrace(connID, body, destAddr, 0x04, destAddr, sourceAddr, fmt.Sprintf("synth-%s", gwMsgID), true)
 
 	if delivered {
 		r.logger.Info("synthetic failure DLR sent",
@@ -1267,7 +1262,7 @@ func (r *Router) retryPlain(sub Submitter, p *PendingSubmit) {
 	bp := r.metrics.Stage.attempt(resp, err, false, path)
 	if err == nil && resp.Error != nil {
 		if se, ok := resp.Error.(*smpp.StatusError); ok && !se.Transient() {
-			r.awaitRejectReceipt(p.GwMsgID, p.ConnID, p.MSISDN, p.SourceAddr, se.Status)
+			r.awaitRejectReceipt(p, se.Status)
 			return
 		}
 	}

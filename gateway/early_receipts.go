@@ -346,7 +346,7 @@ func (r *Router) routeRefusedReceipt(e *earlyReceipt, smscID string, rs *rejecte
 	)
 	err := r.routeReceipt(e.d, e.start, smscID, e.status, &correlation{GwMsgID: rs.gwMsgID, NorthConnID: rs.connID, MSISDN: rs.destAddr}, false)
 	if err != nil { // e.g. too long with the gateway's id
-		r.sendSyntheticDLRWithErr(rs.connID, rs.gwMsgID, rs.destAddr, rs.sourceAddr, rs.errCode())
+		r.sendFinalReceipt(rs.msg, rs.receipt())
 		return
 	}
 	r.endDelivery(rs.gwMsgID)
