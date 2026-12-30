@@ -540,7 +540,9 @@ func TestCallbackDelivery_MO(t *testing.T) {
 	}))
 	defer callbackServer.Close()
 
-	r.deliverMOCallback(callbackServer.URL, "+254700000001", "12345", []byte("Hello from mobile"))
+	if taken, err := r.deliverMOCallback(callbackServer.URL, "+254700000001", "12345", []byte("Hello from mobile")); !taken || err != nil {
+		t.Errorf("taken %v, %v", taken, err)
+	}
 
 	mu.Lock()
 	defer mu.Unlock()
