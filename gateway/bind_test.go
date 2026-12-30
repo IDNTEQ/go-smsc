@@ -270,3 +270,46 @@ func TestServer_BindTwiceOnOneConnection(t *testing.T) {
 	_ = conn.Close()
 	waitUntil(t, "the client gone", func() bool { _, gone := srv.DisconnectedAt("engine"); return gone && srv.ConnectionCount() == 0 })
 }
+
+// A stored MO waits for its client during the reconnect grace; then another
+// client gets it.
+func TestStoredMOWaitsForTheGrace(t *testing.T) {
+	logger := zaptest.NewLogger(t)
+	store := openTestStore(t)
+	cfg := Config{ListenAddr: fmt.Sprintf("127.0.0.1:%d", freePort(t)), ReconnectGraceSec: 60, RetryDrainLimit: 10}
+	srv := NewServer(cfg, testAccounts(t, store, "other:secret"), newTestMetrics(), logger)
+	r := NewRouter(store, newTestMetrics(), cfg, logger)
+	srv.SetRouter(r)
+	r.SetServer(srv)
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(srv.Stop)
+	var got atomic.Int32
+	port := srv.listener.Addr().(*net.TCPAddr).Port
+	c := smpp.NewClient(smpp.Config{Host: "127.0.0.1", Port: port, SystemID: "other", Password: "secret"},
+		func(*smpp.Deliver) error { got.Add(1); return nil }, logger)
+	if err := c.Connect(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	if err := store.EnqueueRetry("mo", &PendingDeliver{TargetConnID: "gone", PDUBody: BuildDeliverSMBody("1", "2", 0, []byte("x")), EnqueuedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	away := func(since time.Duration) {
+		srv.connMu.Lock()
+		defer srv.connMu.Unlock()
+		srv.disconnects["gone"] = time.Now().Add(-since)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(r.StopDeliveries)
+	t.Cleanup(cancel)
+	away(0)
+	go r.RunRetryLoop(ctx, 20*time.Millisecond, time.Hour)
+	time.Sleep(200 * time.Millisecond)
+	if got.Load() != 0 {
+		t.Error("another client got the MO within the grace")
+	}
+	away(time.Hour)
+	waitUntil(t, "the MO at another client", func() bool { return got.Load() == 1 })
+}
