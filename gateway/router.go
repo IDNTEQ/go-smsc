@@ -86,10 +86,13 @@ type Router struct {
 
 	// Accepted messages on their way to the lane of their next hop (lanes.go).
 	forwardCh chan forwardTask
-	laneMu    sync.RWMutex
-	lanes     map[string]*lane // by pool name
-	laneSize  int              // messages that wait in memory in each lane
-	refill    chan struct{}    // a lane has room for messages from the store
+
+	workersEnd chan struct{} // closed by StopDeliveries
+	endWorkers sync.Once
+	laneMu     sync.RWMutex
+	lanes      map[string]*lane // by pool name
+	laneSize   int              // messages that wait in memory in each lane
+	refill     chan struct{}    // a lane has room for messages from the store
 
 	// Rate limiting: max submits per second per connection (0 = unlimited).
 	rateLimitTPS int
@@ -148,6 +151,7 @@ func NewRouter(store *MessageStore, metrics *Metrics, cfg Config, logger *zap.Lo
 		rateLimitTPS:      cfg.RateLimitTPS,
 		maxSubmitRetries:  cfg.MaxSubmitRetries,
 		forwardCh:         make(chan forwardTask, queueSize),
+		workersEnd:        make(chan struct{}),
 		lanes:             map[string]*lane{},
 		laneSize:          queueSize,
 		refill:            make(chan struct{}, 1),
@@ -268,8 +272,13 @@ func (r *Router) StartForwardWorkers(n int) {
 }
 
 func (r *Router) forwardWorker() {
-	for task := range r.forwardCh {
-		r.run(task, r.route)
+	for {
+		select {
+		case task := <-r.forwardCh:
+			r.run(task, r.route)
+		case <-r.workersEnd:
+			return
+		}
 	}
 }
 

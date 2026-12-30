@@ -66,6 +66,7 @@ type fakeCore struct {
 	udmPlans    map[string][]udmAnswer  // gpsi
 	mtPlans     map[string][]smsfAnswer // "smsf|supi" or "ipsmgw|gpsi"
 	mts         []fakeMT
+	now, peak   int               // MT requests in progress, and the most at a time
 	callbacks   map[string]string // gpsi -> callbackReference
 	subscribed  int
 	eeSubs      map[string]sbi.EeSubscription // open subscriptions by id
@@ -239,7 +240,14 @@ func newFakeCore(t *testing.T) *fakeCore {
 			}
 			c.mu.Lock()
 			c.mts = append(c.mts, fakeMT{node: node, id: id, rp: rp})
+			c.now++
+			c.peak = max(c.peak, c.now)
 			c.mu.Unlock()
+			defer func() {
+				c.mu.Lock()
+				defer c.mu.Unlock()
+				c.now--
+			}()
 			a := c.nextMT(node + "|" + id)
 			time.Sleep(a.delay)
 			switch {
