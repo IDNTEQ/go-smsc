@@ -66,6 +66,7 @@ type fakeCore struct {
 	callbacks   map[string]string // gpsi -> callbackReference
 	subscribed  int
 	eeSubs      map[string]sbi.EeSubscription // open subscriptions by id
+	eeHold      chan struct{}                 // the next one is answered when this closes
 	token       string                        // answer of the NRF to a token request; "" refuses
 }
 
@@ -179,7 +180,12 @@ func newFakeCore(t *testing.T) *fakeCore {
 		c.subscribed++
 		id := fmt.Sprintf("sub-%d", c.subscribed)
 		c.eeSubs[id] = s
+		hold := c.eeHold
+		c.eeHold = nil
 		c.mu.Unlock()
+		if hold != nil {
+			<-hold
+		}
 		w.Header().Set("Location", c.udm.URL+"/nudm-ee/v1/"+r.PathValue("gpsi")+"/ee-subscriptions/"+id)
 		writeJSONStatus(w, 201, sbi.CreatedEeSubscription{EeSubscription: s})
 	})

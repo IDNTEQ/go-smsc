@@ -201,8 +201,9 @@ type eeSub struct {
 	expires               time.Time
 	overIP                bool     // it covers reachability over IP too
 	refs                  []string // its monitoring configurations
-	left                  int      // of these, not reported when the notification came
-	notified              bool
+	// retired: no longer wanted while the UDM still has it. Set before its id
+	// was known, the request that creates it removes it.
+	retired bool
 }
 
 func (s *eeSubscriptions) has(gpsi string) bool {
@@ -314,12 +315,15 @@ func (g *FiveG) subscribe(ctx context.Context, gpsi string, overIP bool) bool {
 	g.subs.mu.Lock()
 	e.id, e.root = id, root
 	var ended []eeSub
-	if e.notified && e.left > 0 {
-		ended = append(ended, *e) // the notification overtook the answer
+	if e.retired {
+		ended = append(ended, *e) // reported or replaced before the answer came
 	}
 	if old != nil && g.subs.byToken[old.token] == old {
 		g.subs.remove(old)
-		ended = append(ended, *old)
+		old.retired = true
+		if old.id != "" {
+			ended = append(ended, *old)
+		}
 	}
 	n := len(g.subs.byGPSI)
 	g.subs.mu.Unlock()
@@ -353,13 +357,10 @@ func (g *FiveG) handleEENotify(w http.ResponseWriter, r *http.Request) {
 		// counts per event (TS 29.503 5.5.2.2.2), so the UDM keeps the
 		// subscription while others are open, and we remove it.
 		g.subs.remove(e)
-		e.notified = true
-		for _, ref := range e.refs {
-			if !slices.ContainsFunc(reports, func(r sbi.MonitoringReport) bool { return strconv.Itoa(r.ReferenceID) == ref }) {
-				e.left++
-			}
-		}
-		if e.left > 0 && e.id != "" {
+		e.retired = slices.ContainsFunc(e.refs, func(ref string) bool {
+			return !slices.ContainsFunc(reports, func(r sbi.MonitoringReport) bool { return strconv.Itoa(r.ReferenceID) == ref })
+		})
+		if e.retired && e.id != "" {
 			c := *e
 			ended = &c
 		}

@@ -130,3 +130,52 @@ func TestFiveG_SubscriptionIsReplacedForIP(t *testing.T) {
 		t.Error("still open after its report")
 	}
 }
+
+// A subscription that is replaced, or reported, before the UDM answered the
+// request that made it is removed once its id is known.
+func TestFiveG_SubscriptionRetiredBeforeItsAnswer(t *testing.T) {
+	h := startFiveG(t, nil)
+	hold := func() (release func()) {
+		ch := make(chan struct{})
+		h.core.mu.Lock()
+		h.core.eeHold = ch
+		h.core.mu.Unlock()
+		return func() { close(ch) }
+	}
+	slow := func(gpsi string, total int) (done chan bool) {
+		done = make(chan bool, 1)
+		go func() { done <- h.g.subscribe(context.Background(), gpsi, false) }()
+		waitUntil(t, "the request is at the UDM", func() bool {
+			h.core.mu.Lock()
+			defer h.core.mu.Unlock()
+			return h.core.subscribed == total
+		})
+		return done
+	}
+
+	release := hold()
+	done := slow("msisdn-99910000253", 1)
+	if !h.g.subscribe(context.Background(), "msisdn-99910000253", true) {
+		t.Fatal("no replacement")
+	}
+	release()
+	<-done
+	if reach, _ := h.core.openSubs(); len(reach) != 1 || !slices.Equal(reach[0], []string{"ip", "nas"}) {
+		t.Errorf("replaced early: open at the UDM %v, want the replacement only", reach)
+	}
+	_, cb := h.core.openSubs()
+	notify(t, cb[0], 1, 2, 3)
+	h.core.mu.Lock()
+	clear(h.core.eeSubs) // all events reported: the UDM drops it
+	h.core.mu.Unlock()
+
+	release = hold()
+	done = slow("msisdn-99910000254", 3)
+	_, cb = h.core.openSubs()
+	notify(t, cb[0], 1)
+	release()
+	<-done
+	if reach, _ := h.core.openSubs(); len(reach) != 0 || h.g.subs.count() != 0 {
+		t.Errorf("reported early: open at the UDM %v, %d here", reach, h.g.subs.count())
+	}
+}
