@@ -9,7 +9,6 @@ import (
 	"net"
 	"slices"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"go.uber.org/zap"
@@ -31,8 +30,8 @@ type Server struct {
 	listener net.Listener
 
 	connMu sync.RWMutex
-	conns  map[string][]*Connection  // connID (=system_id) → its sessions
-	next   map[string]*atomic.Uint64 // connID → session for its next deliver_sm
+	conns  map[string][]*Connection // connID (=system_id) → its sessions
+	next   map[string]uint64        // connID → session for its next deliver_sm
 
 	rateMu sync.Mutex
 	rates  map[string]clientRate // by connID, of clients with a limit
@@ -60,7 +59,7 @@ func NewServer(cfg Config, accounts *ConnectionConfigStore, metrics *Metrics, lo
 		cfg:         cfg,
 		accounts:    accounts,
 		conns:       make(map[string][]*Connection),
-		next:        make(map[string]*atomic.Uint64),
+		next:        make(map[string]uint64),
 		rates:       make(map[string]clientRate),
 		disconnects: make(map[string]time.Time),
 		metrics:     metrics,
@@ -255,9 +254,6 @@ func (s *Server) admit(c *Connection) bool {
 	}
 	c.ID = c.SystemID
 	s.conns[c.ID] = append(slices.Clone(list), c)
-	if s.next[c.ID] == nil {
-		s.next[c.ID] = new(atomic.Uint64)
-	}
 	if c.BindMode != smpp.BindTransmitter {
 		delete(s.disconnects, c.ID)
 	}
@@ -355,20 +351,16 @@ func (s *Server) canReceive(connID string) bool {
 
 // receiver returns the next session of a client that can receive, in turn.
 func (s *Server) receiver(connID string) *Connection {
-	s.connMu.RLock()
-	defer s.connMu.RUnlock()
+	s.connMu.Lock() // choosing takes the turn
+	defer s.connMu.Unlock()
 	list := s.conns[connID]
 	if len(list) == 0 {
 		return nil
 	}
-	cursor := s.next[connID]
-	if cursor == nil {
-		return nil
-	}
-	n := cursor.Load()
+	n := s.next[connID]
 	for i := range uint64(len(list)) {
 		if c := list[(n+i)%uint64(len(list))]; c.receives() {
-			cursor.Store(n + i + 1)
+			s.next[connID] = n + i + 1
 			return c
 		}
 	}
