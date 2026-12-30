@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -486,7 +487,9 @@ func (pm *PoolManager) connect(ctx context.Context, cfg *SouthboundPoolConfig) (
 		MaxTPS:           cfg.maxTPS(),
 		DeliverWorkers:   receiptWindow,
 		DeliverQueueSize: 25000,
-		SubmitTimeout:    60 * time.Second,
+		// A place in the window is free again when its answer times out (30 s
+		// unless set).
+		SubmitTimeout: cmp.Or(timeout, 30*time.Second) + time.Minute,
 	}
 
 	pool := smpp.NewPool(smppCfg, poolCfg, pm.handler, pm.logger.Named(cfg.Name))

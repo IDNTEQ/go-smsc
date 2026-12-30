@@ -28,6 +28,12 @@ const builtInSlots = 256
 // keeps one busy until its response comes.
 const maxLaneWorkers = 20000
 
+// spareWorkers are the workers of an SMPP pool besides one per place in its
+// window. A worker stores the result after the answer, which can take a disk
+// sync, while its place is free again: a spare one uses it meanwhile. Those that
+// wait for a place have not sent anything.
+const spareWorkers = 64
+
 type lane struct {
 	name  string
 	sub   Submitter
@@ -185,7 +191,11 @@ func (r *Router) openLane(name string, sub Submitter, slots int, pol *DeliveryPo
 	if old != nil {
 		old.close()
 	}
-	for range min(slots, maxLaneWorkers) {
+	workers := min(slots, maxLaneWorkers)
+	if _, ok := sub.(reserver); ok {
+		workers += spareWorkers
+	}
+	for range workers {
 		go r.laneWorker(l)
 	}
 	if pol != nil {
