@@ -53,8 +53,11 @@ func TestFiveGMoreMessagesThanStreams(t *testing.T) {
 	d := time.Since(start)
 	t.Logf("%d messages, window %d, SMSF answers after %s with %d streams per connection: %.0f msg/s, %d connections, %d failed",
 		messages, window, delay, smsfStreams, float64(messages)/d.Seconds(), h.core.smsfConns.Load(), failed.Load())
-	if d > time.Duration((messages+window-1)/window)*delay*5 && !load {
-		t.Errorf("%d messages took %s: they waited for each other", messages, d)
+	h.core.mu.Lock()
+	peak := h.core.peak
+	h.core.mu.Unlock()
+	if peak <= smsfStreams && !load {
+		t.Errorf("at most %d messages at a time: they waited for the streams of one connection", peak)
 	}
 	if failed.Load() > 0 {
 		t.Errorf("%d messages failed", failed.Load())

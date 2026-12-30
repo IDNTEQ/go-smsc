@@ -629,6 +629,14 @@ func (r *Router) StopDeliveries() {
 	r.stopped = true
 	r.stateMu.Unlock()
 	r.deliveries.Wait()
+	r.endWorkers.Do(func() {
+		close(r.workersEnd)
+		r.laneMu.RLock()
+		defer r.laneMu.RUnlock()
+		for _, l := range r.lanes {
+			l.close()
+		}
+	})
 }
 
 // RecoverDeliveries ends what was in progress when the gateway stopped without

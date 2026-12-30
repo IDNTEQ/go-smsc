@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"fmt"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -328,4 +329,18 @@ func TestHeldBackCountsWaitingWorkers(t *testing.T) {
 	if n, limit := r.heldBack("south"); n != 9 || limit != limitWindow {
 		t.Errorf("held back %d by %q, want 9 by %q", n, limit, limitWindow)
 	}
+}
+
+// The workers of a router end with it.
+func TestStopEndsTheWorkers(t *testing.T) {
+	before := runtime.NumGoroutine()
+	r := NewRouter(openTestStore(t), newTestMetrics(), Config{}, zaptest.NewLogger(t))
+	r.StartForwardWorkers(100)
+	r.openLane("south", &countingSubmitter{}, 1000, nil)
+	if n := runtime.NumGoroutine(); n < before+1100 {
+		t.Fatalf("%d goroutines, %d before the start", n, before)
+	}
+	r.StopDeliveries()
+	r.StopDeliveries() // a second one does nothing
+	waitUntil(t, "the workers to end", func() bool { return runtime.NumGoroutine() < before+100 })
 }
