@@ -75,6 +75,9 @@
 - Defaults of a pool to somebody else's SMSC: one connection and a window of 10 (were 2 and 100;
   the bootstrap file already had one connection). Pools with `response_after_delivery` keep 5,000,
   and have one connection too.
+- `enquire_link_sec` of a pool: the time between two `enquire_link`, 5 to 600 seconds. The default is 15, it was a fixed
+  30: too slow for operators that ask for 15 or drop a quiet connection after 30. The SMPP library has the same default.
+- An import checks all settings of a pool before it changes anything.
 - Each next hop has its own queue and workers. One that did not answer took all of them after a
   while, and the messages of the other next hops waited too.
 - A crash: only messages that were really sent count as unknown. Those that waited for room in the

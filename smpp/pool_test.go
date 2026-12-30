@@ -165,6 +165,45 @@ func TestPoolConnectionLostDuringRateWait(t *testing.T) {
 	}
 }
 
+// A connection whose SMSC no longer answers is closed and replaced within the
+// enquire_link interval, its timeout and the reconnect delay.
+func TestPoolReplacesADeadConnection(t *testing.T) {
+	var mu sync.Mutex
+	var binds int
+	var dead *fakeConn // the first connection: bound, then silent
+	f := startFakeSMSC(t, func(c *fakeConn, p *PDU) {
+		mu.Lock()
+		defer mu.Unlock()
+		if p.CommandID == CmdBindTransceiver {
+			if binds++; binds == 1 {
+				dead = c
+			}
+			c.answer(p, StatusOK, []byte("smsc\x00"))
+			return
+		}
+		if c != dead {
+			c.answer(p, StatusOK, []byte("1\x00"))
+		}
+	})
+	cfg := f.config()
+	cfg.EnquireLinkSec, cfg.EnquireLinkTimeout = 1, 200*time.Millisecond
+	p := NewPool(cfg, PoolConfig{Connections: 1, WindowSize: 5, ReconnectDelay: 100 * time.Millisecond}, nil, zap.NewNop())
+	start := time.Now()
+	if err := p.Connect(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = p.Close() })
+	waitFor(t, "a new connection", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return binds == 2 && p.ActiveConnections() == 1
+	})
+	if d := time.Since(start); d < time.Second || d > 5*time.Second {
+		t.Errorf("replaced after %s, want about 1.3 s", d)
+	}
+	submitAll(t, p, 1)
+}
+
 // StopSending ends the waits for room and for the rate at once; what was sent
 // still gets its answer.
 func TestPoolStopSending(t *testing.T) {

@@ -192,6 +192,8 @@ func TestConfig_ImportErrors(t *testing.T) {
 		{"5g pool", `{"format":"go-smsc-config","version":1,"pools":[{"name":"5g","host":"x","port":1}]}`, "built-in next hop"},
 		{"map pool without response after delivery", `{"format":"go-smsc-config","version":1,"pools":[{"name":"ss7","host":"x","port":1,"path":"map"}]}`, "needs response_after_delivery"},
 		{"unknown path", `{"format":"go-smsc-config","version":1,"pools":[{"name":"ss7","host":"x","port":1,"path":"sigtran"}]}`, "path must be smpp, map or diameter"},
+		{"keep-alive too long", `{"format":"go-smsc-config","version":1,"pools":[{"name":"op","host":"x","port":1,"max_tps":5,"enquire_link_sec":601}]}`, "enquire_link_sec must be 5 to 600"},
+		{"negative rate", `{"format":"go-smsc-config","version":1,"pools":[{"name":"op","host":"x","port":1,"max_tps":-1}]}`, "max_tps must be 0"},
 	}
 	for _, c := range cases {
 		rr := do(ts.mux, "POST", "/admin/api/config/preview", c.file, h)

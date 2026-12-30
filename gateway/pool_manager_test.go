@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"strings"
 	"sync/atomic"
@@ -628,4 +629,46 @@ func TestAddRetrying(t *testing.T) {
 	if err := pm.AddSubmitter("net", own); err == nil {
 		t.Error("a submitter took the name of a pool")
 	}
+}
+
+// enquire_link_sec goes from the admin API to the connections of the pool,
+// into the store and into an export; without it the pool gets the default.
+func TestPoolEnquireLink(t *testing.T) {
+	ts := setupTestStack(t)
+	h := bearer(tokenFor(t, ts, "ada", RoleAdmin))
+	f := startFakeSMSC(t)
+	pool := func(name, extra string) string {
+		return fmt.Sprintf(`{"name":%q,"host":"127.0.0.1","port":%d,"system_id":"a","password":"b","max_tps":0%s}`, name, f.port(), extra)
+	}
+	for _, sec := range []int{-1, 4, 601} {
+		rr := do(ts.mux, "POST", "/admin/api/pools", pool("bad", fmt.Sprintf(`,"enquire_link_sec":%d`, sec)), h)
+		if rr.Code != 400 || !strings.Contains(rr.Body.String(), "enquire_link_sec must be 5 to 600") {
+			t.Errorf("%d: %d %s", sec, rr.Code, rr.Body.String())
+		}
+	}
+	for name, c := range map[string]struct {
+		extra string
+		want  int
+	}{"plain": {"", 15}, "often": {`,"enquire_link_sec":5`, 5}} {
+		if rr := do(ts.mux, "POST", "/admin/api/pools", pool(name, c.extra), h); rr.Code != 201 {
+			t.Fatalf("%s: %d %s", name, rr.Code, rr.Body.String())
+		}
+		want := fmt.Sprintf(`"enquire_link_sec":%d`, c.want)
+		if rr := do(ts.mux, "GET", "/admin/api/pools/"+name, "", h); !strings.Contains(rr.Body.String(), want) {
+			t.Errorf("%s: %s, want %s", name, rr.Body.String(), want)
+		}
+		if raw := rawPoolRecord(t, ts.store, name); !strings.Contains(string(raw), want) {
+			t.Errorf("%s stored as %s, want %s", name, raw, want)
+		}
+	}
+	// Within 8 seconds only the pool with 5 has sent one.
+	for end := time.Now().Add(8 * time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+		f.mu.Lock()
+		n := f.enquires
+		f.mu.Unlock()
+		if n > 0 {
+			return
+		}
+	}
+	t.Error("no enquire_link after 5 seconds")
 }

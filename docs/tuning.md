@@ -39,6 +39,7 @@ there is no limit, for example for an SMSC of your own.
 | `window_size` (pool) | 10; 5,000 with `response_after_delivery` | messages in flight per connection. More wait | the pool is held back by its window and the other side allows more | the other side refuses with `ESME_RTHROTTLED`, or fewer unknown outcomes matter more than speed | every message in the window has an unknown outcome after a crash |
 | `connections` (pool) | 1 | SMPP sessions; the window counts per connection | the operator allows more, and one lost connection must not stop the traffic | binds are refused | a bind past the agreed number is refused, or cuts off another one |
 | `response_timeout_sec` (pool) | 30; 120 with `response_after_delivery` | how long a message waits for its answer | answers come later than that | a dead next hop must be noticed sooner | too short: a message that was delivered counts as failed or unknown, and other pools send it again |
+| `enquire_link_sec` (pool) | 15 | time between two `enquire_link` per connection; 5 to 600 | the operator asks for fewer | the operator or a firewall drops quiet connections sooner | too long: a dead connection is found late. See [Keep-alive](#keep-alive) |
 | `GW_FORWARD_QUEUE_SIZE` | 10,000 | messages in memory per next hop. More wait on the disk; none is lost | rarely | memory is short | memory: about 1 KB per message |
 | `GW_5G_WINDOW` | 5,000 | deliveries in progress in the 5G core | it holds messages back | the UDM or SMSF answers 429 or 503 | as `window_size` |
 | `GW_5G_MT_TIMEOUT` | 60 s | wait for the SMSF or IP-SM-GW | phones answer later | | too short: unknown outcomes |
@@ -57,6 +58,27 @@ workers. Up to 100 receipts per southbound connection wait for their client's an
 time; with 20 ms to the client that is 5,000 receipts per second. A client has 10 seconds to answer a
 receipt, then it is sent again later. Up to 25,000 receipts per connection queue in memory; after
 that go-smsc reads more slowly and the SMSC waits.
+
+## Keep-alive
+
+go-smsc sends an `enquire_link` on every connection of a pool every `enquire_link_sec`, also while messages flow. When no
+answer comes within 10 seconds it closes the connection and connects again 5 seconds later at the latest. So a dead
+connection is found within 25 seconds with the default. The messages in flight on it count as unknown or are sent again,
+as after a crash. While its own receipt queue is full go-smsc does not read, and does not hold a missing answer against
+the other side.
+
+15 seconds suit every provider that publishes a value:
+
+| | Published |
+|---|---|
+| [Vodafone Germany](https://www.vodafone.de/media/downloads/pdf/smpp.pdf) | sent by the client every 15 seconds |
+| [OpenMarket](https://www.openmarket.com/docs/Content/apis/v4smpp/things-to-know.htm) | every 20 seconds recommended; the connection is dropped after 30 seconds without a PDU |
+| [Infobip](https://www.infobip.com/docs/essentials/smpp-specification) | at least every 30 seconds; dropped after 75 |
+| [Sinch](https://developers.sinch.com/docs/sms/smpp/connectivity), [OVHcloud](https://docs.ovhcloud.com/en/guides/web-cloud/messaging/sms/smpp-specification.md) | every 30 seconds |
+| [Twilio](https://twilio.com/docs/smpp/key-concepts), [LINK Mobility](https://a.storyblok.com/f/151608/x/bb282a50a7/link-mobility-implementation-guide-smpp.pdf) | every 60 seconds |
+
+We found nobody who refuses an `enquire_link` that comes more often. If an operator counts it towards the rate, one in 15
+seconds per connection makes no difference.
 
 ## What happens at a limit
 
@@ -95,10 +117,10 @@ pool shows the same. In Prometheus:
 
 ```json
 {"name": "operator", "host": "smsc.example.com", "port": 2775, "system_id": "us", "password_env": "OPERATOR_PASSWORD",
- "connections": 1, "window_size": 10, "max_tps": 100}
+ "connections": 1, "window_size": 10, "max_tps": 100, "enquire_link_sec": 15}
 ```
 
-Ask whether the window and the rate count per connection or for the whole account. `max_tps` counts
+Ask how often the operator wants an `enquire_link`. Ask whether the window and the rate count per connection or for the whole account. `max_tps` counts
 all connections of the pool, `window_size` each one. With answers after more than 100 ms this pool
 stays below 100 per second; then ask for a larger window. Ask also whether receipts count towards
 the rate: with some operators they do.
