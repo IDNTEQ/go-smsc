@@ -112,3 +112,19 @@ func TestRun_AgainstMockSMSC(t *testing.T) {
 		t.Fatalf("%d numbers used, want 10", len(numbers))
 	}
 }
+
+func TestPacer(t *testing.T) {
+	t0 := time.Now()
+	p := pacer{next: t0, interval: time.Millisecond}
+	if d := p.wait(t0); d != time.Millisecond {
+		t.Fatalf("first submit after %v", d)
+	}
+	// a timer that is 5 ms late is caught up
+	if d := p.wait(t0.Add(7 * time.Millisecond)); d > 0 {
+		t.Fatalf("late timer: wait %v", d)
+	}
+	// a full window that took 500 ms is not
+	if d := p.wait(t0.Add(507 * time.Millisecond)); d != time.Millisecond {
+		t.Fatalf("after a stall: wait %v, want 1ms", d)
+	}
+}

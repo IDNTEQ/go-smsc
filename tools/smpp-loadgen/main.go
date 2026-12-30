@@ -256,6 +256,22 @@ func (lg *loadGenerator) run(ctx context.Context) error {
 	return lg.writeArtifacts(lg.buildSummary())
 }
 
+// pacer spaces the submits. Only what a late timer costs is caught up, not the
+// time a full window took: the rate is an upper limit.
+type pacer struct {
+	next     time.Time
+	interval time.Duration
+}
+
+// wait is how long to wait from now for the next submit.
+func (p *pacer) wait(now time.Time) time.Duration {
+	if p.next.Before(now.Add(-10 * time.Millisecond)) {
+		p.next = now
+	}
+	p.next = p.next.Add(p.interval)
+	return p.next.Sub(now)
+}
+
 // runSubmits starts the messages at the configured rate, whatever the target
 // takes to answer, with at most Binds x Window of them waiting for a response.
 // A target that answers slowly fills the window; then the rate drops.
@@ -264,7 +280,10 @@ func (lg *loadGenerator) runSubmits(ctx context.Context) error {
 	slots := make(chan struct{}, lg.cfg.Binds*lg.cfg.Window)
 	var wg sync.WaitGroup
 	defer wg.Wait()
-	next := time.Now()
+	pace := pacer{next: time.Now()}
+	if lg.cfg.RateTPS > 0 {
+		pace.interval = time.Second / time.Duration(lg.cfg.RateTPS)
+	}
 	for i := 0; i < lg.cfg.Messages; i++ {
 		select {
 		case slots <- struct{}{}:
@@ -272,12 +291,7 @@ func (lg *loadGenerator) runSubmits(ctx context.Context) error {
 			return ctx.Err()
 		}
 		if lg.cfg.RateTPS > 0 {
-			// no catching up after a full window: the rate is an upper limit
-			if now := time.Now(); next.Before(now.Add(-time.Second)) {
-				next = now
-			}
-			next = next.Add(time.Second / time.Duration(lg.cfg.RateTPS))
-			if d := time.Until(next); d > 0 {
+			if d := pace.wait(time.Now()); d > 0 {
 				time.Sleep(d)
 			}
 		}
