@@ -17,6 +17,9 @@
   (`GW_5G_NRF_TOKEN_KEY`; signature, expiry, audience, scope and PLMN are checked). The gateway does
   not start with a 5G module that has neither OAuth2, nor mutual TLS (`GW_5G_TLS_CLIENT_CA`), nor
   `GW_5G_SBI_OPEN=true` for a closed network. Package `sbi`: `TokenVerifier`.
+- Alerts also for SMS over IP: the module subscribes to `REACHABILITY_FOR_SMS_OVER_IP` when an
+  IP-SM-GW serves the subscriber or no node does, so a handset registered only through IMS releases
+  its messages. The first report ends the subscription at the UDM.
 - Pools have a `path` (`smpp`, `map`, `diameter`): what is behind them. `map` and `diameter` need
   `response_after_delivery`; the gateway refuses others.
 - `pipeline_stage_messages_total` has a `path` label (smpp, map, diameter, smsf, ipsmgw, smsrouter,
