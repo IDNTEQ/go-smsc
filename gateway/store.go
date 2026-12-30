@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -96,6 +97,8 @@ type MessageStore struct {
 	// submitRetryMu: draining the submit retry queue and moving messages in it
 	// exclude each other.
 	submitRetryMu sync.Mutex
+
+	dropMu sync.Mutex // DropDeliver looks before it counts
 
 	// Queues per account (queue_accounts.go).
 	accounts accountQueues
@@ -263,8 +266,19 @@ func (s *MessageStore) StoredDelivers(maxAge time.Duration, take func(*PendingDe
 	return out, err
 }
 
-// DropDeliver removes an entry of StoredDelivers.
+// DropDeliver removes an entry of StoredDelivers. One that is gone already, for
+// example because it expired while its client was answering, is not counted
+// again.
 func (s *MessageStore) DropDeliver(d *storedDeliver) error {
+	s.dropMu.Lock()
+	defer s.dropMu.Unlock()
+	_, closer, err := s.db.Get([]byte(d.key))
+	if errors.Is(err, pebble.ErrNotFound) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	_ = closer.Close()
 	if err := s.db.Delete([]byte(d.key), pebble.NoSync); err != nil {
 		return err
 	}

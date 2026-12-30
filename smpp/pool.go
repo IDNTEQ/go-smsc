@@ -91,7 +91,7 @@ func NewPool(smppConfig Config, poolConfig PoolConfig, handler DeliverHandler, l
 		freed:      make(chan struct{}, poolConfig.Connections*poolConfig.WindowSize),
 	}
 	if poolConfig.MaxTPS > 0 {
-		p.pace.gap = time.Second / time.Duration(poolConfig.MaxTPS)
+		p.pace = pacer{gap: time.Second / time.Duration(poolConfig.MaxTPS), turn: make(chan struct{}, 1)}
 	}
 	p.ctx, p.cancel = context.WithCancel(context.Background())
 	return p
@@ -207,20 +207,9 @@ func (p *Pool) Reserve() (*Slot, error) {
 			return nil, fmt.Errorf("no bound connections with available window capacity")
 		}
 	}
-	if d := p.pace.next(time.Now()); d > 0 {
-		p.stats.rateWaits.Add(1)
-		p.stats.waitingRate.Add(1)
-		t := time.NewTimer(d)
-		select {
-		case <-t.C:
-		case <-p.ctx.Done():
-		}
-		t.Stop()
-		p.stats.waitingRate.Add(-1)
-		if p.ctx.Err() != nil {
-			s.Release()
-			return nil, fmt.Errorf("pool closed")
-		}
+	if !p.awaitTurn() {
+		s.Release()
+		return nil, fmt.Errorf("pool closed")
 	}
 	return s, nil
 }
@@ -290,23 +279,69 @@ func (s *Slot) Release() {
 	}
 }
 
-// pacer spaces submits evenly: gap apart, no bursts after a pause. An SMSC
-// that counts per second then never counts more than the agreed rate.
-type pacer struct {
-	mu   sync.Mutex
-	gap  time.Duration // 0: no limit
-	free time.Time     // when the next submit may go
+// awaitTurn waits until the next submit may go under MaxTPS; false when the
+// pool is closed.
+func (p *Pool) awaitTurn() bool {
+	if p.pace.gap == 0 {
+		return true
+	}
+	waited := false
+	wait := func() {
+		if !waited {
+			waited = true
+			p.stats.rateWaits.Add(1)
+			p.stats.waitingRate.Add(1)
+		}
+	}
+	defer func() {
+		if waited {
+			p.stats.waitingRate.Add(-1)
+		}
+	}()
+	select {
+	case p.pace.turn <- struct{}{}:
+	default:
+		wait()
+		select {
+		case p.pace.turn <- struct{}{}:
+		case <-p.ctx.Done():
+			return false
+		}
+	}
+	defer func() { <-p.pace.turn }()
+	if d := p.pace.next(time.Now()); d > 0 {
+		wait()
+		t := time.NewTimer(d)
+		defer t.Stop()
+		select {
+		case <-t.C:
+		case <-p.ctx.Done():
+		}
+	}
+	return p.ctx.Err() == nil
 }
+
+// pacer spaces submits evenly: gap apart, no bursts after a pause. An SMSC
+// that counts per second then never counts more than the agreed rate. Submits
+// take their turn one after the other, so that those that waited while the
+// process stood still do not all go when it runs again.
+type pacer struct {
+	gap  time.Duration // 0: no limit
+	turn chan struct{} // held by the submit whose turn is next
+	free time.Time     // when the next submit may go; under turn
+}
+
+// timerSlack is how far behind its schedule the pacer may catch up. Timers fire
+// a little late; without it the rate would stay below MaxTPS.
+const timerSlack = 5 * time.Millisecond
 
 // next takes the next turn and returns how long it is away.
 func (l *pacer) next(now time.Time) time.Duration {
-	if l.gap == 0 {
-		return 0
-	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.free.Before(now) {
-		l.free = now
+	if earliest := now.Add(-timerSlack); l.free.Before(earliest) {
+		l.free = earliest
+		if l.gap > timerSlack {
+			l.free = now
+		}
 	}
 	d := l.free.Sub(now)
 	l.free = l.free.Add(l.gap)
