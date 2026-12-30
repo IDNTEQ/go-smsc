@@ -778,7 +778,7 @@ func TestFiveG_OneSubscriptionPerSubscriber(t *testing.T) {
 // An MO that no client takes and that cannot be stored is not acknowledged.
 func TestRouteMO_NotKeptIsAnError(t *testing.T) {
 	r := NewRouter(nil, newTestMetrics(), Config{}, zaptest.NewLogger(t))
-	r.SetServer(NewServer(Config{}, newTestMetrics(), zaptest.NewLogger(t)))
+	r.SetServer(NewServer(Config{}, nil, newTestMetrics(), zaptest.NewLogger(t)))
 	d, err := smpp.ParseDeliver(buildMODeliverSM("99910000231", &smsSubmit{DestAddr: "1234", DestTON: 1, DestNPI: 1, UserData: []byte("hi")}))
 	if err != nil {
 		t.Fatal(err)

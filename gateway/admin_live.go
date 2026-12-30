@@ -34,6 +34,28 @@ type LiveSnapshot struct {
 	// metrics), Core the 5G core when the 5G module runs.
 	Paths []LivePath `json:"paths"`
 	Core  *LiveCore  `json:"core,omitempty"`
+	// Setup is what the gateway lacks to send any message on: no_pools,
+	// no_mt_routes. Empty on a configured gateway.
+	Setup []string `json:"setup"`
+}
+
+// What a gateway needs before it can send messages on (LiveSnapshot.Setup).
+const (
+	setupNoPools    = "no_pools"
+	setupNoMTRoutes = "no_mt_routes"
+)
+
+// MissingSetup says what the gateway lacks to send any message on: no next-hop
+// pool, no MT route. Empty when it has both.
+func (r *Router) MissingSetup() []string {
+	out := []string{}
+	if r.poolManager == nil || len(r.poolManager.Names()) == 0 {
+		out = append(out, setupNoPools)
+	}
+	if len(r.mtRoutes.ListRoutes()) == 0 {
+		out = append(out, setupNoMTRoutes)
+	}
+	return out
 }
 
 // LivePath is one delivery path: attempts per second now, by outcome, and in
@@ -253,7 +275,7 @@ func (f *liveFeed) build() LiveSnapshot {
 	}
 
 	s := LiveSnapshot{TS: now.UTC(), Instance: a.auth.Instance, Version: Version, Mode: a.mode(),
-		ESMEs: []LiveESME{}, Elements: []LiveElement{}, Events: a.events.List()}
+		ESMEs: []LiveESME{}, Elements: []LiveElement{}, Events: a.events.List(), Setup: a.router.MissingSetup()}
 	store := a.router.store
 
 	// Client accounts and their sessions.

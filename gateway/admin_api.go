@@ -309,7 +309,8 @@ func (a *AdminAPI) handleStats(w http.ResponseWriter, r *http.Request) {
 		"affinity_size":    a.router.AffinitySize(),
 		"correlation_size": a.router.CorrelationSize(),
 		"submit_retries":   a.router.SubmitRetryCount(),
-		"pool_names":       a.poolManager.PoolNames(),
+		"pool_names":       a.poolManager.Names(),
+		"setup":            a.router.MissingSetup(),
 	}
 	if a.router.store != nil {
 		stats["store_size"] = a.router.store.MessageCount()

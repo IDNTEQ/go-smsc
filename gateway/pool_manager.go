@@ -3,7 +3,9 @@ package gateway
 import (
 	"context"
 	"fmt"
+	"maps"
 	"os"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -91,9 +93,9 @@ type PoolHealth struct {
 // response_after_delivery.
 const defaultWindow = 100
 
-// PoolManager manages multiple named smpp.Pool instances and Submitters.
+// PoolManager manages the named next hops: SMPP pools (with a configuration)
+// and the built-in ones.
 type PoolManager struct {
-	pools      map[string]*smpp.Pool
 	submitters map[string]Submitter
 	configs    map[string]*SouthboundPoolConfig
 	handler    smpp.DeliverHandler
@@ -121,7 +123,6 @@ func (pm *PoolManager) Policy(name string) *DeliveryPolicy {
 // pools and receives DLR/MO deliver_sm PDUs from every southbound connection.
 func NewPoolManager(handler smpp.DeliverHandler, logger *zap.Logger) *PoolManager {
 	return &PoolManager{
-		pools:      make(map[string]*smpp.Pool),
 		submitters: make(map[string]Submitter),
 		configs:    make(map[string]*SouthboundPoolConfig),
 		policies:   make(map[string]*DeliveryPolicy),
@@ -142,16 +143,6 @@ func (pm *PoolManager) Add(ctx context.Context, cfg *SouthboundPoolConfig) error
 	if _, exists := pm.submitters[cfg.Name]; exists {
 		return fmt.Errorf("pool %q already exists", cfg.Name)
 	}
-	// Also check legacy pools map for backward compat.
-	if _, exists := pm.pools[cfg.Name]; exists {
-		return fmt.Errorf("pool %q already exists", cfg.Name)
-	}
-
-	return pm.addSMPP(ctx, cfg)
-}
-
-// addSMPP creates an SMPP pool and registers it.
-func (pm *PoolManager) addSMPP(ctx context.Context, cfg *SouthboundPoolConfig) error {
 	pool, err := pm.connect(ctx, cfg)
 	if err != nil {
 		return err
@@ -192,25 +183,31 @@ func (pm *PoolManager) Replace(ctx context.Context, cfg *SouthboundPoolConfig) e
 	return nil
 }
 
-// connect builds and connects the SMPP pool of a configuration.
-func (pm *PoolManager) connect(ctx context.Context, cfg *SouthboundPoolConfig) (*smpp.Pool, error) {
+// validate checks the settings and fills in the defaults that depend on
+// response_after_delivery.
+func (cfg *SouthboundPoolConfig) validate() error {
 	if cfg.Name == "" || cfg.Host == "" || cfg.Port <= 0 || cfg.Port > 65535 {
-		return nil, fmt.Errorf("pool needs a name, a host and a port")
+		return fmt.Errorf("pool needs a name, a host and a port")
 	}
 	switch cfg.BindMode {
 	case "", "transceiver", "transmitter", "receiver":
 	default:
-		return nil, fmt.Errorf("pool %q: bind_mode must be transceiver, transmitter or receiver", cfg.Name)
+		return fmt.Errorf("pool %q: bind_mode must be transceiver, transmitter or receiver", cfg.Name)
 	}
 	switch cfg.InterfaceVersion {
 	case "", "3.4", "5.0":
 	default:
-		return nil, fmt.Errorf("pool %q: interface_version must be 3.4 or 5.0", cfg.Name)
+		return fmt.Errorf("pool %q: interface_version must be 3.4 or 5.0", cfg.Name)
 	}
 	if err := cfg.validateDelivery(); err != nil {
-		return nil, err
+		return err
 	}
-	if err := cfg.validatePath(); err != nil {
+	return cfg.validatePath()
+}
+
+// connect builds and connects the SMPP pool of a configuration.
+func (pm *PoolManager) connect(ctx context.Context, cfg *SouthboundPoolConfig) (*smpp.Pool, error) {
+	if err := cfg.validate(); err != nil {
 		return nil, err
 	}
 	pol := cfg.policy()
@@ -294,7 +291,6 @@ func (pm *PoolManager) register(cfg *SouthboundPoolConfig, pool *smpp.Pool) {
 	pol := cfg.policy()
 	sub := NewSMPPSubmitter(pool)
 	sub.path = cfg.Path
-	pm.pools[cfg.Name] = pool
 	pm.submitters[cfg.Name] = sub
 	pm.configs[cfg.Name] = cfg
 	if pm.onPool != nil {
@@ -315,9 +311,6 @@ func (pm *PoolManager) AddSubmitter(name string, sub Submitter) error {
 	pm.mu.Lock()
 	defer pm.mu.Unlock()
 	if _, exists := pm.submitters[name]; exists {
-		return fmt.Errorf("pool %q already exists", name)
-	}
-	if _, exists := pm.pools[name]; exists {
 		return fmt.Errorf("pool %q already exists", name)
 	}
 	pm.submitters[name] = sub
@@ -344,15 +337,6 @@ func (pm *PoolManager) AddPolicySubmitter(name string, sub Submitter, pol *Deliv
 	}
 	pm.logger.Info("submitter added", zap.String("name", name), zap.Int("slots", slots))
 	return nil
-}
-
-// Get returns the SMPP pool with the given name and true, or nil and false if
-// not found. For backward compatibility only; prefer GetSubmitter for new code.
-func (pm *PoolManager) Get(name string) (*smpp.Pool, bool) {
-	pm.mu.RLock()
-	defer pm.mu.RUnlock()
-	p, ok := pm.pools[name]
-	return p, ok
 }
 
 // GetSubmitter returns the Submitter with the given name.
@@ -384,21 +368,11 @@ func (pm *PoolManager) Remove(name string) error {
 	}
 	sub, ok := pm.submitters[name]
 	if !ok {
-		// Fall back to legacy pools map.
-		p, pok := pm.pools[name]
-		if !pok {
-			return fmt.Errorf("pool %q not found", name)
-		}
-		_ = p.Close()
-		delete(pm.pools, name)
-		delete(pm.configs, name)
-		pm.logger.Info("southbound pool removed", zap.String("name", name))
-		return nil
+		return fmt.Errorf("pool %q not found", name)
 	}
 
 	_ = sub.Close()
 	delete(pm.submitters, name)
-	delete(pm.pools, name)
 	delete(pm.configs, name)
 	pm.logger.Info("southbound pool removed", zap.String("name", name))
 	return nil
@@ -409,19 +383,11 @@ func (pm *PoolManager) Remove(name string) error {
 func (pm *PoolManager) Health(name string) PoolHealth {
 	pm.mu.RLock()
 	defer pm.mu.RUnlock()
-
-	if sub, ok := pm.submitters[name]; ok {
-		active := sub.ActiveConnections()
-		return PoolHealth{Name: name, ActiveConnections: active, Healthy: sub.IsHealthy()}
-	}
-
-	// Fall back to legacy pools map.
-	p, ok := pm.pools[name]
+	sub, ok := pm.submitters[name]
 	if !ok {
-		return PoolHealth{Name: name, Healthy: false}
+		return PoolHealth{Name: name}
 	}
-	active := p.ActiveConnections()
-	return PoolHealth{Name: name, ActiveConnections: active, Healthy: active > 0}
+	return PoolHealth{Name: name, ActiveConnections: sub.ActiveConnections(), Healthy: sub.IsHealthy()}
 }
 
 // AllHealth returns the health status of every managed pool.
@@ -429,24 +395,10 @@ func (pm *PoolManager) AllHealth() []PoolHealth {
 	pm.mu.RLock()
 	defer pm.mu.RUnlock()
 
-	seen := make(map[string]bool, len(pm.submitters)+len(pm.pools))
-	result := make([]PoolHealth, 0, len(pm.submitters)+len(pm.pools))
-
+	result := make([]PoolHealth, 0, len(pm.submitters))
 	for name, sub := range pm.submitters {
-		seen[name] = true
-		active := sub.ActiveConnections()
-		result = append(result, PoolHealth{Name: name, ActiveConnections: active, Healthy: sub.IsHealthy()})
+		result = append(result, PoolHealth{Name: name, ActiveConnections: sub.ActiveConnections(), Healthy: sub.IsHealthy()})
 	}
-
-	// Include any legacy pools not in the submitters map.
-	for name, p := range pm.pools {
-		if seen[name] {
-			continue
-		}
-		active := p.ActiveConnections()
-		result = append(result, PoolHealth{Name: name, ActiveConnections: active, Healthy: active > 0})
-	}
-
 	return result
 }
 
@@ -471,42 +423,15 @@ func (pm *PoolManager) ListWithHealth() []PoolListEntry {
 	pm.mu.RLock()
 	defer pm.mu.RUnlock()
 
-	seen := make(map[string]bool, len(pm.submitters)+len(pm.pools))
-	result := make([]PoolListEntry, 0, len(pm.submitters)+len(pm.pools))
+	result := make([]PoolListEntry, 0, len(pm.submitters))
 
 	for name, sub := range pm.submitters {
-		seen[name] = true
 		cfg := pm.configs[name]
 		active := sub.ActiveConnections()
 		entry := PoolListEntry{
 			Name:              name,
 			ActiveConnections: active,
 			Healthy:           sub.IsHealthy(),
-		}
-		if cfg != nil {
-			entry.Host = cfg.Host
-			entry.Port = cfg.Port
-			entry.SystemID = cfg.SystemID
-			entry.Connections = cfg.Connections
-			entry.WindowSize = cfg.WindowSize
-			entry.BindMode = cfg.BindMode
-			entry.InterfaceVersion = cfg.InterfaceVersion
-			entry.Path = cfg.Path
-		}
-		result = append(result, entry)
-	}
-
-	// Include any legacy pools not in the submitters map.
-	for name, p := range pm.pools {
-		if seen[name] {
-			continue
-		}
-		cfg := pm.configs[name]
-		active := p.ActiveConnections()
-		entry := PoolListEntry{
-			Name:              name,
-			ActiveConnections: active,
-			Healthy:           active > 0,
 		}
 		if cfg != nil {
 			entry.Host = cfg.Host
@@ -549,29 +474,13 @@ func (pm *PoolManager) GetConfig(name string) *SouthboundPoolConfig {
 	return pm.configs[name]
 }
 
-// Names returns the names of all managed pools (unordered).
+// Names returns the names of all managed pools, sorted.
 func (pm *PoolManager) Names() []string {
 	pm.mu.RLock()
 	defer pm.mu.RUnlock()
-
-	seen := make(map[string]bool, len(pm.submitters)+len(pm.pools))
-	names := make([]string, 0, len(pm.submitters)+len(pm.pools))
-	for n := range pm.submitters {
-		seen[n] = true
-		names = append(names, n)
-	}
-	for n := range pm.pools {
-		if !seen[n] {
-			names = append(names, n)
-		}
-	}
-	return names
-}
-
-// PoolNames returns a sorted list of all managed pool names.
-func (pm *PoolManager) PoolNames() []string {
-	names := pm.Names()
-	sort.Strings(names)
+	names := make([]string, 0, len(pm.submitters))
+	names = slices.AppendSeq(names, maps.Keys(pm.submitters))
+	slices.Sort(names)
 	return names
 }
 
@@ -580,19 +489,11 @@ func (pm *PoolManager) Close() {
 	pm.mu.Lock()
 	defer pm.mu.Unlock()
 
-	closed := make(map[string]bool)
 	for name, sub := range pm.submitters {
 		_ = sub.Close()
-		closed[name] = true
 		pm.logger.Info("southbound pool closed", zap.String("name", name))
 	}
-	for name, p := range pm.pools {
-		if !closed[name] {
-			_ = p.Close()
-			pm.logger.Info("southbound pool closed", zap.String("name", name))
-		}
-	}
-	pm.pools = make(map[string]*smpp.Pool)
-	pm.submitters = make(map[string]Submitter)
-	pm.configs = make(map[string]*SouthboundPoolConfig)
+	clear(pm.submitters)
+	clear(pm.configs)
+	clear(pm.policies)
 }

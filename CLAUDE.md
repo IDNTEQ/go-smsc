@@ -7,7 +7,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ```bash
 go build ./...                                              # Build all packages
 CGO_ENABLED=0 go build -o smsc-gateway ./cmd/smsc-gateway   # Static binary
-go run ./cmd/smsc-gateway                                   # Run from source
+GW_DATA_DIR=./data go run ./cmd/smsc-gateway                # Run from source
 
 go test ./... -race -count=1 -timeout 300s                  # Full test suite (matches CI)
 go test ./smpp/... -v                                       # SMPP library tests only
@@ -39,7 +39,7 @@ This is an SMPP 3.4 / 5.0 gateway with three core packages and a binary entrypoi
 
 ### Configuration
 
-All runtime config via `GW_*` environment variables (see `gateway/config.go`). Key ports: 2776 (SMPP), 8080 (HTTP/REST/Admin), 9090 (Prometheus).
+All runtime config via `GW_*` environment variables (see `gateway/config.go`); malformed, missing and removed ones stop the start (`gateway/env.go`: add a removed variable to `removedEnv`). `GW_DATA_DIR` is required. Next-hop pools and MT routes come from `GW_BOOTSTRAP_FILE` or the admin API, never from single variables. Key ports: 2776 (SMPP), 8080 (HTTP/REST/Admin), 9090 (Prometheus).
 
 ## Conventions
 

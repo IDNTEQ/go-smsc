@@ -54,13 +54,8 @@ func TestServer_BindFailLimit(t *testing.T) {
 		BindFailLimit:  3,
 		BindFailWindow: time.Minute,
 	}
-	srv := NewServer(cfg, metrics, logger)
+	srv := NewServer(cfg, testAccounts(t, store, "esme:secret"), metrics, logger)
 	srv.SetRouter(NewRouter(store, metrics, cfg, logger))
-	ccs := NewConnectionConfigStore(store)
-	srv.SetConnConfigStore(ccs)
-	if _, err := BootstrapClients(ccs, []string{"esme:secret"}); err != nil {
-		t.Fatal(err)
-	}
 	if err := srv.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -106,7 +101,7 @@ func TestServer_BindFailLimit(t *testing.T) {
 }
 
 func TestServer_BindFailLimitOff(t *testing.T) {
-	if s := NewServer(Config{}, newTestMetrics(), zaptest.NewLogger(t)); s.bindLimiter != nil {
+	if s := NewServer(Config{}, nil, newTestMetrics(), zaptest.NewLogger(t)); s.bindLimiter != nil {
 		t.Error("limiter on without GW_BIND_FAIL_LIMIT")
 	}
 }

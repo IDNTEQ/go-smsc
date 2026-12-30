@@ -238,9 +238,6 @@ func (r *Router) stageFill() stageFill {
 		f.inflight += used
 		f.capacity += size
 	}
-	if r.southbound != nil {
-		add(r.southbound)
-	}
 	if r.poolManager != nil {
 		for _, s := range r.poolManager.Submitters() {
 			add(s)

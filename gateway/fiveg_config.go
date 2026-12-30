@@ -91,101 +91,59 @@ type StaticPeer struct {
 // Enabled reports whether the 5G module is on.
 func (c FiveGConfig) Enabled() bool { return c.SBIAddr != "" }
 
-// loadFiveGConfig reads GW_5G_*. Malformed values are kept as errors for
-// Validate, so the gateway refuses to start with them.
-func loadFiveGConfig() (FiveGConfig, error) {
-	var errs []error
-	intv := func(key string, def int) int {
-		v := strings.TrimSpace(os.Getenv(key))
-		if v == "" {
-			return def
-		}
-		n, err := strconv.Atoi(v)
-		if err != nil {
-			errs = append(errs, fmt.Errorf("%s: %q is not a number", key, v))
-		}
-		return n
-	}
-	boolv := func(key string, def bool) bool {
-		v := strings.TrimSpace(os.Getenv(key))
-		if v == "" {
-			return def
-		}
-		b, err := strconv.ParseBool(v)
-		if err != nil {
-			errs = append(errs, fmt.Errorf("%s: %q is not true or false", key, v))
-		}
-		return b
-	}
-	durv := func(key string, def time.Duration) time.Duration {
-		v := strings.TrimSpace(os.Getenv(key))
-		if v == "" {
-			return def
-		}
-		d, err := time.ParseDuration(v)
-		if err != nil {
-			errs = append(errs, fmt.Errorf("%s: %q is not a duration", key, v))
-		}
-		return d
-	}
-	listv := func(key, def string) []string {
-		v := os.Getenv(key)
-		if strings.TrimSpace(v) == "" {
-			v = def
-		}
-		return splitTrim(v)
-	}
+// loadFiveGConfig reads GW_5G_*.
+func loadFiveGConfig(e *envReader) FiveGConfig {
 	c := FiveGConfig{
-		SBIAddr:         strings.TrimSpace(os.Getenv("GW_5G_SBI_ADDR")),
-		SBIURI:          strings.TrimSpace(os.Getenv("GW_5G_SBI_URI")),
-		TLSCertFile:     os.Getenv("GW_5G_TLS_CERT"),
-		TLSKeyFile:      os.Getenv("GW_5G_TLS_KEY"),
-		TLSCAFile:       os.Getenv("GW_5G_TLS_CA"),
-		ClientCertFile:  os.Getenv("GW_5G_TLS_CLIENT_CERT"),
-		ClientKeyFile:   os.Getenv("GW_5G_TLS_CLIENT_KEY"),
-		ClientCAFile:    os.Getenv("GW_5G_TLS_CLIENT_CA"),
-		PlaintextCIDRs:  splitTrim(os.Getenv("GW_5G_PLAINTEXT_CIDRS")),
-		GMSCInstanceID:  strings.TrimSpace(os.Getenv("GW_5G_GMSC_INSTANCE_ID")),
-		IWMSCInstanceID: strings.TrimSpace(os.Getenv("GW_5G_IWMSC_INSTANCE_ID")),
-		PLMN:            strings.TrimSpace(os.Getenv("GW_5G_PLMN")),
-		SCAddress:       strings.TrimPrefix(strings.TrimSpace(os.Getenv("GW_5G_SC_ADDRESS")), "+"),
-		NRFURI:          strings.TrimSpace(os.Getenv("GW_5G_NRF_URI")),
-		OAuth2:          boolv("GW_5G_OAUTH2", false),
-		UDMURI:          strings.TrimSpace(os.Getenv("GW_5G_UDM_URI")),
-		PeerPort:        intv("GW_5G_PEER_PORT", 0),
-		PeerScheme:      strings.TrimSpace(getEnv("GW_5G_PEER_SCHEME", "https")),
-		DomainOrder:     listv("GW_5G_DOMAIN_ORDER", "ims,nas"),
-		AccessOrder:     listv("GW_5G_ACCESS_ORDER", "3gpp,non3gpp"),
-		FallbackOn:      listv("GW_5G_FALLBACK_ON", strings.Join(fallbackConditions, ",")),
-		MTPayload:       strings.TrimSpace(getEnv("GW_5G_MT_PAYLOAD", "rp")),
-		Timeout:         durv("GW_5G_TIMEOUT", 10*time.Second),
-		MTTimeout:       durv("GW_5G_MT_TIMEOUT", 60*time.Second),
-		Window:          intv("GW_5G_WINDOW", 1000),
-		ReportStatus:    strings.TrimSpace(getEnv("GW_5G_REPORT_DELIVERY_STATUS", "never")),
-		AlertTTL:        durv("GW_5G_ALERT_TTL", 24*time.Hour),
-		MOReport:        boolv("GW_5G_MO_STATUS_REPORT", true),
+		SBIAddr:         e.str("GW_5G_SBI_ADDR", ""),
+		SBIURI:          e.str("GW_5G_SBI_URI", ""),
+		TLSCertFile:     e.str("GW_5G_TLS_CERT", ""),
+		TLSKeyFile:      e.str("GW_5G_TLS_KEY", ""),
+		TLSCAFile:       e.str("GW_5G_TLS_CA", ""),
+		ClientCertFile:  e.str("GW_5G_TLS_CLIENT_CERT", ""),
+		ClientKeyFile:   e.str("GW_5G_TLS_CLIENT_KEY", ""),
+		ClientCAFile:    e.str("GW_5G_TLS_CLIENT_CA", ""),
+		PlaintextCIDRs:  e.list("GW_5G_PLAINTEXT_CIDRS", ""),
+		GMSCInstanceID:  e.str("GW_5G_GMSC_INSTANCE_ID", ""),
+		IWMSCInstanceID: e.str("GW_5G_IWMSC_INSTANCE_ID", ""),
+		PLMN:            e.str("GW_5G_PLMN", ""),
+		SCAddress:       strings.TrimPrefix(e.str("GW_5G_SC_ADDRESS", ""), "+"),
+		NRFURI:          e.str("GW_5G_NRF_URI", ""),
+		OAuth2:          e.boolean("GW_5G_OAUTH2", false),
+		UDMURI:          e.str("GW_5G_UDM_URI", ""),
+		PeerPort:        e.integer("GW_5G_PEER_PORT", 0, 0),
+		PeerScheme:      e.str("GW_5G_PEER_SCHEME", "https"),
+		DomainOrder:     e.list("GW_5G_DOMAIN_ORDER", "ims,nas"),
+		AccessOrder:     e.list("GW_5G_ACCESS_ORDER", "3gpp,non3gpp"),
+		FallbackOn:      e.list("GW_5G_FALLBACK_ON", strings.Join(fallbackConditions, ",")),
+		MTPayload:       e.str("GW_5G_MT_PAYLOAD", "rp"),
+		Timeout:         e.duration("GW_5G_TIMEOUT", 10*time.Second),
+		MTTimeout:       e.duration("GW_5G_MT_TIMEOUT", 60*time.Second),
+		Window:          e.integer("GW_5G_WINDOW", 1000, 1),
+		ReportStatus:    e.str("GW_5G_REPORT_DELIVERY_STATUS", "never"),
+		AlertTTL:        e.duration("GW_5G_ALERT_TTL", 24*time.Hour),
+		MOReport:        e.boolean("GW_5G_MO_STATUS_REPORT", true),
 
-		RequestAlert:     boolv("GW_5G_REQUEST_ALERT", false),
-		RetryMaxAgeMin:   intv("GW_5G_RETRY_MAX_AGE_MIN", 0),
-		AlertFallbackMin: intv("GW_5G_ALERT_FALLBACK_MIN", 0),
+		RequestAlert:     e.boolean("GW_5G_REQUEST_ALERT", false),
+		RetryMaxAgeMin:   e.integer("GW_5G_RETRY_MAX_AGE_MIN", 0, 0),
+		AlertFallbackMin: e.integer("GW_5G_ALERT_FALLBACK_MIN", 0, 0),
 	}
-	for _, s := range splitTrim(os.Getenv("GW_5G_RETRY_SCHEDULE_SEC")) {
+	for _, s := range e.list("GW_5G_RETRY_SCHEDULE_SEC", "") {
 		n, err := strconv.Atoi(s)
 		if err != nil {
-			errs = append(errs, fmt.Errorf("GW_5G_RETRY_SCHEDULE_SEC: %q is not a number", s))
-			continue
+			e.bad("GW_5G_RETRY_SCHEDULE_SEC: must be whole numbers, comma-separated")
+			break
 		}
 		c.RetryScheduleSec = append(c.RetryScheduleSec, n)
 	}
-	for _, p := range splitTrim(os.Getenv("GW_5G_PEERS")) {
+	for _, p := range e.list("GW_5G_PEERS", "") {
 		sp, err := parseStaticPeer(p)
 		if err != nil {
-			errs = append(errs, fmt.Errorf("GW_5G_PEERS: %w", err))
+			e.bad("GW_5G_PEERS: %w", err)
 			continue
 		}
 		c.Peers = append(c.Peers, sp)
 	}
-	return c, errors.Join(errs...)
+	return c
 }
 
 // peerTypes may be static peers; the UDM is GW_5G_UDM_URI.
@@ -194,23 +152,24 @@ var peerTypes = []string{sbi.NFTypeSMSF, sbi.NFTypeIPSMGW, sbi.NFTypeSMSRtr}
 func parseStaticPeer(s string) (StaticPeer, error) {
 	k, root, ok := strings.Cut(s, "=")
 	if !ok {
-		return StaticPeer{}, fmt.Errorf("%q: want TYPE=uri or TYPE/instanceId=uri", s)
+		return StaticPeer{}, errors.New("an entry without =: want TYPE=uri or TYPE/instanceId=uri")
 	}
 	t, id, _ := strings.Cut(strings.TrimSpace(k), "/")
 	if !slices.Contains(peerTypes, t) {
-		return StaticPeer{}, fmt.Errorf("%q: type must be one of %s", s, strings.Join(peerTypes, ", "))
+		return StaticPeer{}, fmt.Errorf("%q: type must be one of %s", k, strings.Join(peerTypes, ", "))
 	}
 	if err := checkRoot(strings.TrimSpace(root)); err != nil {
-		return StaticPeer{}, fmt.Errorf("%q: %w", s, err)
+		return StaticPeer{}, fmt.Errorf("%q: %w", k, err)
 	}
 	return StaticPeer{NFType: t, InstanceID: strings.TrimSpace(id), Root: strings.TrimSuffix(strings.TrimSpace(root), "/")}, nil
 }
 
-// checkRoot checks an apiRoot: http or https, a host, no query.
+// checkRoot checks an apiRoot: http or https, a host, no credentials, no
+// query. The error does not repeat the value, which could hold credentials.
 func checkRoot(root string) error {
 	u, err := url.Parse(root)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.RawQuery != "" || u.Fragment != "" {
-		return fmt.Errorf("%q is not an apiRoot (http:// or https://, a host, an optional path)", root)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return errors.New("not an apiRoot (http:// or https://, a host, an optional path)")
 	}
 	return nil
 }

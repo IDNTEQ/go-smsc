@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -70,11 +71,8 @@ func NewConnection(id string, conn net.Conn, logger *zap.Logger) *Connection {
 
 // BindConfig holds bind-time validation parameters passed from the server.
 type BindConfig struct {
-	Password        string                 // required password (empty = accept any)
-	AllowedEngines  []string               // system_id whitelist (empty = allow all)
-	ServerSystemID  string                 // system_id to present in bind_resp
-	SMPPVersion     string                 // "3.4" or "5.0" — when "5.0", include sc_interface_version TLV in bind_resp
-	ConnConfigStore *ConnectionConfigStore // per-connection config store (nil = disabled)
+	ServerSystemID string                 // system_id to present in bind_resp
+	Accounts       *ConnectionConfigStore // the clients that may bind
 	// OnRefused is told about every refused bind, with the reason.
 	OnRefused func(c *Connection, reason string)
 
@@ -207,7 +205,12 @@ func bindModeFromCommandID(cmdID uint32) smpp.BindMode {
 // Returns true if the bind succeeded.
 func (c *Connection) handleBind(pdu *smpp.PDU, cfg BindConfig) bool {
 	systemID, offset := readCString(pdu.Body, 0)
-	password, _ := readCString(pdu.Body, offset)
+	password, offset := readCString(pdu.Body, offset)
+	_, offset = readCString(pdu.Body, offset) // system_type
+	var version byte                          // interface_version
+	if offset < len(pdu.Body) {
+		version = pdu.Body[offset]
+	}
 
 	respCmdID := bindRespCommandID(pdu.CommandID)
 	ip := net.ParseIP(extractIP(c.conn.RemoteAddr().String()))
@@ -241,84 +244,25 @@ func (c *Connection) handleBind(pdu *smpp.PDU, cfg BindConfig) bool {
 	c.BindMode = bindModeFromCommandID(pdu.CommandID)
 	c.logger = c.logger.With(zap.String("system_id", systemID))
 
-	// Authenticate via per-connection config store (production path).
-	if cfg.ConnConfigStore != nil {
-		connCfg, err := cfg.ConnConfigStore.Authenticate(systemID, password)
-		if connCfg != nil {
-			// Found and authenticated — check additional restrictions.
-
-			// IP whitelist.
-			if len(connCfg.AllowedIPs) > 0 {
-				remoteIP := extractIP(c.conn.RemoteAddr().String())
-				allowed := false
-				for _, ip := range connCfg.AllowedIPs {
-					if ip == remoteIP {
-						allowed = true
-						break
-					}
-				}
-				if !allowed {
-					c.logger.Warn("bind rejected: IP not in whitelist",
-						zap.String("remote_ip", remoteIP),
-					)
-					return refuse(smpp.StatusInvBnd, "address "+remoteIP+" not allowed")
-				}
-			}
-
-			// Bind mode check.
-			if len(connCfg.AllowedBindModes) > 0 {
-				modeName := bindModeName(c.BindMode)
-				allowed := false
-				for _, m := range connCfg.AllowedBindModes {
-					if m == modeName {
-						allowed = true
-						break
-					}
-				}
-				if !allowed {
-					c.logger.Warn("bind rejected: bind mode not allowed",
-						zap.String("bind_mode", modeName),
-					)
-					return refuse(smpp.StatusInvBnd, "bind mode "+modeName+" not allowed")
-				}
-			}
-
-			c.connConfig = connCfg
-			// Per-connection auth succeeded — proceed to bind response.
-		} else if err != nil {
-			// Found but auth failed (wrong password or disabled).
-			c.logger.Warn("bind rejected: authentication failed", zap.Error(err))
-			return authFailed(smpp.StatusInvPaswd, err.Error())
-		} else {
-			// Not found — reject with clear message (no fallback to global).
-			c.logger.Warn("bind rejected: no client config for system_id",
-				zap.String("system_id", systemID),
-			)
-			return authFailed(smpp.StatusInvBnd, "no such account")
-		}
-	} else {
-		// ConnConfigStore is nil — test/legacy path only.
-		// Fall back to global password check.
-		if cfg.Password != "" && password != cfg.Password {
-			c.logger.Warn("bind rejected: invalid password")
-			return authFailed(smpp.StatusInvBnd, "invalid password")
-		}
-
-		// Check system_id whitelist if configured.
-		if len(cfg.AllowedEngines) > 0 {
-			allowed := false
-			for _, a := range cfg.AllowedEngines {
-				if a == systemID {
-					allowed = true
-					break
-				}
-			}
-			if !allowed {
-				c.logger.Warn("bind rejected: system_id not in allowed list")
-				return authFailed(smpp.StatusInvBnd, "system_id not allowed")
-			}
-		}
+	connCfg, err := cfg.Accounts.Authenticate(systemID, password)
+	if err != nil {
+		// Wrong password, disabled account, or the account cannot be read.
+		c.logger.Warn("bind rejected: authentication failed", zap.Error(err))
+		return authFailed(smpp.StatusInvPaswd, err.Error())
 	}
+	if connCfg == nil {
+		c.logger.Warn("bind rejected: no account for the system_id")
+		return authFailed(smpp.StatusInvBnd, "no such account")
+	}
+	if remoteIP := extractIP(c.conn.RemoteAddr().String()); len(connCfg.AllowedIPs) > 0 && !slices.Contains(connCfg.AllowedIPs, remoteIP) {
+		c.logger.Warn("bind rejected: IP not in whitelist", zap.String("remote_ip", remoteIP))
+		return refuse(smpp.StatusInvBnd, "address "+remoteIP+" not allowed")
+	}
+	if mode := bindModeName(c.BindMode); len(connCfg.AllowedBindModes) > 0 && !slices.Contains(connCfg.AllowedBindModes, mode) {
+		c.logger.Warn("bind rejected: bind mode not allowed", zap.String("bind_mode", mode))
+		return refuse(smpp.StatusInvBnd, "bind mode "+mode+" not allowed")
+	}
+	c.connConfig = connCfg
 
 	// Build bind response body: system_id C-string + optional TLVs.
 	serverID := cfg.ServerSystemID
@@ -327,9 +271,9 @@ func (c *Connection) handleBind(pdu *smpp.PDU, cfg BindConfig) bool {
 	}
 	respBody := writeCStringBytes(serverID)
 
-	// When configured for SMPP 5.0, include sc_interface_version TLV (0x0210)
-	// in the bind response to advertise 5.0 support.
-	if cfg.SMPPVersion == "5.0" {
+	// A client that binds with SMPP 5.0 is told that the gateway speaks it
+	// too: sc_interface_version (0x0210). Others get a plain 3.4 response.
+	if version >= 0x50 {
 		tlvs := make(smpp.TLVSet)
 		tlvs.SetUint8(smpp.TagSCInterfaceVersion, 0x50)
 		respBody = append(respBody, tlvs.Encode()...)
@@ -340,7 +284,7 @@ func (c *Connection) handleBind(pdu *smpp.PDU, cfg BindConfig) bool {
 	return true
 }
 
-// ConnConfig returns the per-connection config, or nil if using global auth.
+// ConnConfig returns the account of the bound client, nil before the bind.
 func (c *Connection) ConnConfig() *ConnectionConfig {
 	return c.connConfig
 }
@@ -657,32 +601,6 @@ func appendCString(buf []byte, s string) []byte {
 	buf = append(buf, []byte(s)...)
 	buf = append(buf, 0x00)
 	return buf
-}
-
-// ParseBindTransceiver extracts system_id and password from bind body.
-func ParseBindTransceiver(body []byte) (systemID, password string) {
-	systemID, offset := readCString(body, 0)
-	password, _ = readCString(body, offset)
-	return
-}
-
-// EncodeBindTransceiverResp builds a bind_transceiver_resp body.
-func EncodeBindTransceiverResp(systemID string) []byte {
-	return writeCStringBytes(systemID)
-}
-
-// EncodeSubmitSMResp builds a submit_sm_resp body with message_id.
-func EncodeSubmitSMResp(messageID string) []byte {
-	return writeCStringBytes(messageID)
-}
-
-// ParseSubmitSMRespBody extracts message_id from submit_sm_resp body.
-func ParseSubmitSMRespBody(body []byte) string {
-	if len(body) == 0 {
-		return ""
-	}
-	msgID, _ := readCString(body, 0)
-	return msgID
 }
 
 // FormatError returns an SMPP error description for common status codes.

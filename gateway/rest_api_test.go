@@ -87,6 +87,9 @@ func newTestMetrics() *Metrics {
 		RouteResolutions: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "test_smscgw_route_resolutions_total",
 		}, []string{"type", "result"}),
+		HeldRouteChanged: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "test_smscgw_held_route_changed_total",
+		}, []string{"route_now"}),
 		PathFallback: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "test_smscgw_path_fallback_total",
 		}, []string{"from", "to", "reason"}),

@@ -82,24 +82,6 @@ func (t *MTRouteTable) resolveVia(msisdn string, pm *PoolManager, exclude map[st
 	return nil, routeVia{}, fmt.Errorf("no route for MSISDN %q", msisdn)
 }
 
-// PoolsFor returns the pool names of the route for a destination, healthy or not.
-func (t *MTRouteTable) PoolsFor(msisdn string) []string {
-	t.mu.RLock()
-	defer t.mu.RUnlock()
-	msisdn = strings.TrimPrefix(msisdn, "+")
-	for _, route := range t.routes {
-		if !route.matches(msisdn) {
-			continue
-		}
-		var names []string
-		for _, p := range route.Pools {
-			names = append(names, p.Name)
-		}
-		return names
-	}
-	return nil
-}
-
 // Match returns the route a destination takes (longest prefix, then "*"), nil
 // for none. A leading "+" is ignored.
 func (t *MTRouteTable) Match(msisdn string) *MTRoute {

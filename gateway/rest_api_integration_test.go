@@ -511,7 +511,7 @@ func TestIntegration_MORouteTable(t *testing.T) {
 	}
 
 	router := NewRouter(store, metrics, cfg, logger)
-	router.SetServer(NewServer(cfg, metrics, logger))
+	router.SetServer(NewServer(cfg, nil, metrics, logger))
 
 	// Set up a mock HTTP callback server
 	var mu sync.Mutex
@@ -1119,35 +1119,16 @@ func TestIntegration_RESTSubmitThroughPool(t *testing.T) {
 
 	router := NewRouter(store, metrics, cfg, logger)
 
-	// Set up a single southbound pool
-	smppCfg := smpp.Config{
-		Host:           "127.0.0.1",
-		Port:           port,
-		SystemID:       "testclient",
-		Password:       "password",
-		SourceAddr:     "test",
-		SourceAddrTON:  0x05,
-		SourceAddrNPI:  0x00,
-		EnquireLinkSec: 30,
-	}
-	poolCfg := smpp.PoolConfig{
-		Connections:      1,
-		WindowSize:       10,
-		DeliverWorkers:   4,
-		DeliverQueueSize: 100,
-		SubmitTimeout:    10 * time.Second,
-	}
-
-	pool := smpp.NewPool(smppCfg, poolCfg, router.HandleDeliver, logger)
+	pm := NewPoolManager(router.HandleDeliver, logger)
+	router.SetPoolManager(pm)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-
-	if err := pool.Connect(ctx); err != nil {
+	if err := pm.Add(ctx, &SouthboundPoolConfig{Name: "smsc", Host: "127.0.0.1", Port: port, SystemID: "testclient",
+		Password: "password", SourceAddr: "test", Connections: 1, WindowSize: 10}); err != nil {
 		t.Fatalf("connect pool: %v", err)
 	}
-	defer func() { _ = pool.Close() }()
-
-	router.SetSouthbound(pool)
+	defer pm.Close()
+	router.SetMTRoutes([]*MTRoute{{Prefix: "*", Strategy: "failover", Pools: []RoutePool{{Name: "smsc"}}}})
 	router.StartForwardWorkers(2)
 
 	// Create REST API key

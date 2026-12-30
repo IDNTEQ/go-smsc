@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"net"
 	"sync"
@@ -27,11 +28,11 @@ type Server struct {
 	conns       map[string]*Connection // connID (=system_id) → Connection
 	disconnects map[string]time.Time   // connID → time of last disconnect
 
-	router          *Router
-	connConfigStore *ConnectionConfigStore
-	metrics         *Metrics
-	logger          *zap.Logger
-	done            chan struct{}
+	router   *Router
+	accounts *ConnectionConfigStore // clients that may bind
+	metrics  *Metrics
+	logger   *zap.Logger
+	done     chan struct{}
 
 	// bindLimiter refuses binds from an address with too many failed ones
 	// (GW_BIND_FAIL_LIMIT); nil when off.
@@ -41,10 +42,12 @@ type Server struct {
 	Events *EventLog
 }
 
-// NewServer creates a new northbound SMPP server.
-func NewServer(cfg Config, metrics *Metrics, logger *zap.Logger) *Server {
+// NewServer creates a new northbound SMPP server. accounts holds the clients
+// that may bind; the server does not start without it.
+func NewServer(cfg Config, accounts *ConnectionConfigStore, metrics *Metrics, logger *zap.Logger) *Server {
 	s := &Server{
 		cfg:         cfg,
+		accounts:    accounts,
 		conns:       make(map[string]*Connection),
 		disconnects: make(map[string]time.Time),
 		metrics:     metrics,
@@ -70,13 +73,11 @@ func (s *Server) SetRouter(r *Router) {
 	s.router = r
 }
 
-// SetConnConfigStore sets the per-connection configuration store.
-func (s *Server) SetConnConfigStore(store *ConnectionConfigStore) {
-	s.connConfigStore = store
-}
-
 // Start begins listening for engine SMPP connections.
 func (s *Server) Start() error {
+	if s.accounts == nil {
+		return errors.New("the SMPP server needs the store of client accounts")
+	}
 	listener, err := net.Listen("tcp", s.cfg.ListenAddr)
 	if err != nil {
 		return fmt.Errorf("listen on %s: %w", s.cfg.ListenAddr, err)
@@ -197,11 +198,8 @@ func (s *Server) handleConnection(c *Connection) {
 	c.ReadLoop(
 		s.done,
 		BindConfig{
-			Password:        s.cfg.ServerPassword,
-			AllowedEngines:  s.cfg.AllowedEngines,
-			ServerSystemID:  s.cfg.ServerSystemID,
-			SMPPVersion:     s.cfg.SMPPVersion,
-			ConnConfigStore: s.connConfigStore,
+			ServerSystemID: s.cfg.ServerSystemID,
+			Accounts:       s.accounts,
 			OnRefused: func(c *Connection, reason string) {
 				s.Events.Add(EventCrit, c.SystemID+" bind refused · "+reason)
 			},
@@ -525,7 +523,6 @@ type ConnectionInfo struct {
 	BindMode     string    `json:"bind_mode"`
 	TotalSubmits uint64    `json:"total_submits"`
 	CurrentTPS   uint64    `json:"current_tps"`
-	HasConfig    bool      `json:"has_config"`
 }
 
 // ConnectionDetail extends ConnectionInfo with optional client config details.
@@ -567,7 +564,6 @@ func (s *Server) GetConnectionDetail(connID string) *ConnectionDetail {
 			BindMode:     bindModeName(c.BindMode),
 			TotalSubmits: c.TotalSubmits(),
 			CurrentTPS:   c.CurrentTPS(),
-			HasConfig:    c.connConfig != nil,
 		},
 	}
 
@@ -607,7 +603,6 @@ func (s *Server) ListConnections() []ConnectionInfo {
 			BindMode:     bindModeName(c.BindMode),
 			TotalSubmits: c.TotalSubmits(),
 			CurrentTPS:   c.CurrentTPS(),
-			HasConfig:    c.connConfig != nil,
 		})
 	}
 	return result

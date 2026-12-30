@@ -38,14 +38,9 @@ func startReceiptGateway(t *testing.T, ctx context.Context, cfg Config, south fu
 	south(router)
 	router.StartForwardWorkers(8)
 
-	srv := NewServer(cfg, newTestMetrics(), logger)
+	srv := NewServer(cfg, testAccounts(t, store, "engine:secret"), newTestMetrics(), logger)
 	srv.SetRouter(router)
 	router.SetServer(srv)
-	ccs := NewConnectionConfigStore(store)
-	srv.SetConnConfigStore(ccs)
-	if _, err := BootstrapClients(ccs, []string{"engine:secret"}); err != nil {
-		t.Fatal(err)
-	}
 	if err := srv.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -151,7 +146,7 @@ func TestReceiptBeforeCorrelation(t *testing.T) {
 	sub := &overtakingSubmitter{status: "DELIVRD"}
 	g := startReceiptGateway(t, ctx, Config{}, func(r *Router) {
 		sub.router = r
-		r.SetSouthboundSubmitter(sub)
+		routeAllTo(t, r, sub)
 	})
 	ids := map[string]bool{}
 	for i := 0; i < 5; i++ {
@@ -218,7 +213,7 @@ func TestReceiptBackToBack(t *testing.T) {
 func TestUnknownReceiptDropped(t *testing.T) {
 	core, logs := observer.New(zapcore.DebugLevel)
 	r := NewRouter(openTestStore(t), newTestMetrics(), Config{ForwardQueueSize: 10, EarlyReceiptWaitMs: 50}, zap.New(core))
-	r.SetServer(NewServer(Config{}, newTestMetrics(), zap.NewNop()))
+	r.SetServer(NewServer(Config{}, nil, newTestMetrics(), zap.NewNop()))
 	d, err := smpp.ParseDeliver(receipt("99910000001", "99900060", "SMSC-X", "DELIVRD", nil))
 	if err != nil {
 		t.Fatal(err)
@@ -259,7 +254,7 @@ func TestEarlyFailureNotTakenByRefusedSubmit(t *testing.T) {
 	sub := &overtakingSubmitter{status: "UNDELIV"}
 	g := startReceiptGateway(t, ctx, Config{RejectReceiptWaitMs: 1500}, func(r *Router) {
 		sub.router = r
-		r.SetSouthboundSubmitter(sub)
+		routeAllTo(t, r, sub)
 	})
 	const dst = "99910000077"
 	g.router.awaitRejectReceipt("GW-R", "engine", dst, "99900060", 0x45)
@@ -283,7 +278,7 @@ func TestEarlyFailureNotTakenByRefusedSubmit(t *testing.T) {
 func TestRefusalsMatchHeldReceiptsInOrder(t *testing.T) {
 	r := NewRouter(openTestStore(t), newTestMetrics(),
 		Config{ForwardQueueSize: 10, RejectReceiptWaitMs: 60000, EarlyReceiptWaitMs: 60000}, zaptest.NewLogger(t))
-	r.SetServer(NewServer(Config{}, newTestMetrics(), zap.NewNop()))
+	r.SetServer(NewServer(Config{}, nil, newTestMetrics(), zap.NewNop()))
 	const dst = "99910000088"
 	r.awaitRejectReceipt("GW-A", "engine", dst, "99900060", 0x45)
 	r.awaitRejectReceipt("GW-B", "engine", dst, "99900060", 0x45)
@@ -320,7 +315,7 @@ func TestHeldReceiptsMatchRefusalsInOrder(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	g := startReceiptGateway(t, ctx, Config{RejectReceiptWaitMs: 60000, EarlyReceiptWaitMs: 60000}, func(r *Router) {
-		r.SetSouthboundSubmitter(&overtakingSubmitter{router: r, status: "DELIVRD"})
+		routeAllTo(t, r, &overtakingSubmitter{router: r, status: "DELIVRD"})
 	})
 	r := g.router
 	const dst = "99910000089"
@@ -395,7 +390,7 @@ func TestRefusalDoesNotTakeInflightReceipt(t *testing.T) {
 			matches = m
 			mu.Unlock()
 		}
-		r.SetSouthboundSubmitter(sub)
+		routeAllTo(t, r, sub)
 	})
 	g.router.awaitRejectReceipt("GW-R", "engine", dst, "99900060", 0x45)
 	id := g.submit(t, dst)
@@ -426,7 +421,7 @@ func TestExpiryDoesNotTakeInflightReceipt(t *testing.T) {
 			r.early.mu.Unlock()
 			r.expireEarlyReceipt("SMSC-H", e) // the receipt's timer fires now
 		}
-		r.SetSouthboundSubmitter(sub)
+		routeAllTo(t, r, sub)
 	})
 	g.router.awaitRejectReceipt("GW-R", "engine", dst, "99900060", 0x45)
 	t.Cleanup(func() { g.router.takeRejected(dst, "") }) // stops its timer

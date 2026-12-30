@@ -25,7 +25,11 @@ type Metrics struct {
 	CallbackTotal *prometheus.CounterVec // labels: status (success, retry, failed)
 
 	// Routing
-	RouteResolutions *prometheus.CounterVec // labels: type (mt, mo), result (routed, fallback, no_route)
+	RouteResolutions *prometheus.CounterVec // labels: type (mt, mo), result (mt: routed, no_route, pool_down; mo: routed, fallback)
+	// HeldRouteChanged counts attempts of messages held by a delivery policy
+	// whose route no longer leads to a pool with one. Label: route_now
+	// (pool_without_policy, pool_down, no_route).
+	HeldRouteChanged *prometheus.CounterVec
 	// PathFallback counts messages a pool did not serve that went to the next
 	// pool of the route in the same attempt. Labels: from, to (pools), reason.
 	PathFallback *prometheus.CounterVec
@@ -129,6 +133,10 @@ func NewMetrics(instance string) *Metrics {
 			Name: "smscgw_route_resolutions_total",
 			Help: "Total route table resolution outcomes",
 		}, []string{"type", "result"}),
+		HeldRouteChanged: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "smscgw_held_route_changed_total",
+			Help: "Attempts of messages held by a delivery policy whose route now leads to a pool without one, to no connected pool, or that no route matches",
+		}, []string{"route_now"}),
 		PathFallback: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "smscgw_path_fallback_total",
 			Help: "Messages a pool did not serve (e.g. the 5G module for a subscriber without 5G registration) that went to the next pool of their route",
@@ -187,6 +195,7 @@ func NewMetrics(instance string) *Metrics {
 		m.AlertTotal,
 		m.CallbackTotal,
 		m.RouteResolutions,
+		m.HeldRouteChanged,
 		m.PathFallback,
 		m.PoolHealthGauge,
 		m.AdminLoginTotal,

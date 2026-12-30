@@ -31,3 +31,22 @@ func TestLoadBootstrapFile(t *testing.T) {
 		t.Fatal("pool without host accepted")
 	}
 }
+
+// A setting the gateway does not know or cannot use is an error in the file,
+// not a pool that never connects.
+func TestLoadBootstrapFile_BadSettings(t *testing.T) {
+	for name, pool := range map[string]string{
+		"unknown field":     `{"name":"a","host":"h","port":2775,"windowsize":10}`,
+		"bind_mode":         `{"name":"a","host":"h","port":2775,"bind_mode":"trx"}`,
+		"interface_version": `{"name":"a","host":"h","port":2775,"interface_version":"4.0"}`,
+		"port":              `{"name":"a","host":"h","port":70000}`,
+	} {
+		p := filepath.Join(t.TempDir(), "b.json")
+		if err := os.WriteFile(p, []byte(`{"pools":[`+pool+`]}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadBootstrapFile(p, nil); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}

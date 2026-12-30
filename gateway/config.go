@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"net"
 	"os"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -17,37 +16,18 @@ type Config struct {
 
 	// Northbound (server) — accepts engine connections
 	ListenAddr     string
-	AllowedEngines []string // system_id whitelist (empty = allow all)
-	ServerSystemID string   // system_id to present in bind_resp
-	ServerPassword string   // password engines must present
+	ServerSystemID string // system_id to present in bind_resp
 
 	// BootstrapClients are "system_id:password" northbound accounts created at
 	// startup if missing (GW_BOOTSTRAP_CLIENTS, comma-separated).
 	BootstrapClients []string
 	// BootstrapFile (GW_BOOTSTRAP_FILE) is a JSON file with southbound pools
 	// and MT routes, applied at start: pools that do not exist yet are
-	// created, routes are created or replaced by prefix. When set, the
-	// single-pool GW_SMSC_* bootstrap is not used.
+	// created, routes are created or replaced by prefix.
 	BootstrapFile string
 
-	// Southbound (client) — connects to real/mock SMSC
-	SMSCHost       string
-	SMSCPort       int
-	SMSCSystemID   string
-	SMSCPassword   string
-	SMSCSourceAddr string
-	// SMSCSourceAddrTON / NPI (decimal, 0 to 255) replace the TON and NPI
-	// derived from SMSCSourceAddr; empty keeps the derived values.
-	SMSCSourceAddrTON string
-	SMSCSourceAddrNPI string
-
-	// Pool settings
-	PoolConnections int
-	PoolWindowSize  int
-
 	// Store
-	DataDir         string
-	MaxMessages     int
+	DataDir         string // GW_DATA_DIR, required
 	MessageTTL      time.Duration
 	CleanupInterval time.Duration
 
@@ -97,8 +77,11 @@ type Config struct {
 
 	// REST API + Admin UI
 	HTTPAddr        string // address for REST API + Admin UI server (default ":8080")
-	HTTPTLSCertFile string // TLS cert for HTTP server (defaults to TLSCertFile)
-	HTTPTLSKeyFile  string // TLS key for HTTP server (defaults to TLSKeyFile)
+	HTTPTLSCertFile string // GW_HTTP_TLS_CERT: TLS certificate of that server
+	HTTPTLSKeyFile  string // GW_HTTP_TLS_KEY
+	// HTTPPlaintext (GW_HTTP_PLAINTEXT) says that the HTTP server is meant to
+	// run without TLS although the SMPP listener has it.
+	HTTPPlaintext bool
 
 	// Admin
 	JWTSecret string // secret for signing JWT tokens
@@ -122,19 +105,13 @@ type Config struct {
 	// Metrics
 	MetricsAddr string
 
-	// SMPP version negotiation
-	SMPPVersion         string // "3.4" or "5.0", from GW_SMPP_VERSION (default "3.4")
-	BindMode            string // "transceiver", "transmitter", "receiver", from GW_BIND_MODE (default "transceiver")
-	CongestionThreshold int    // 0-99, from GW_CONGESTION_THRESHOLD (default 80)
-
 	// Device gateway (GW_DEVICE_*): handset apps on a WebSocket as the
 	// "device" route; off while Device.Addrs is empty.
 	Device DeviceConfig
 
 	// 5G service based SMS (GW_5G_*): the "5g" route; off while
-	// FiveG.SBIAddr is empty. fiveGErr holds values that did not parse.
-	FiveG    FiveGConfig
-	fiveGErr error
+	// FiveG.SBIAddr is empty.
+	FiveG FiveGConfig
 }
 
 // InstanceName is the instance label of the stage metrics: GW_INSTANCE, else
@@ -155,40 +132,36 @@ func (c Config) InstanceName() string {
 	return net.JoinHostPort(host, port)
 }
 
-// Validate refuses settings the gateway cannot start with.
+// Validate refuses settings the gateway cannot start with, all at once.
 func (c Config) Validate() error {
-	if err := checkRemovedEnv(); err != nil {
-		return err
+	var e envReader
+	if c.DataDir == "" {
+		e.bad("GW_DATA_DIR is required: the directory of the message store. It must survive a restart, or accepted messages are lost")
 	}
 	if c.Mode != "production" && c.Mode != "lab" {
-		return fmt.Errorf("GW_MODE %q: production or lab", c.Mode)
+		e.bad("GW_MODE: production or lab")
 	}
 	if c.AuditRetentionDays < 1 {
-		return fmt.Errorf("GW_AUDIT_RETENTION_DAYS must be 1 or more")
+		e.bad("GW_AUDIT_RETENTION_DAYS must be 1 or more")
+	}
+	if (c.TLSCertFile == "") != (c.TLSKeyFile == "") {
+		e.bad("GW_TLS_CERT and GW_TLS_KEY go together")
+	}
+	switch {
+	case (c.HTTPTLSCertFile == "") != (c.HTTPTLSKeyFile == ""):
+		e.bad("GW_HTTP_TLS_CERT and GW_HTTP_TLS_KEY go together")
+	case c.HTTPTLSCertFile != "" && c.HTTPPlaintext:
+		e.bad("GW_HTTP_PLAINTEXT and GW_HTTP_TLS_CERT exclude each other")
+	case c.HTTPTLSCertFile == "" && !c.HTTPPlaintext && c.TLSCertFile != "":
+		e.bad("GW_TLS_CERT is set but GW_HTTP_TLS_CERT is not: the SMPP certificate is not used for the HTTP server (REST API, admin UI). Set GW_HTTP_TLS_CERT and GW_HTTP_TLS_KEY, or GW_HTTP_PLAINTEXT=true to serve it without TLS")
 	}
 	if _, err := NewCallbackPolicy(c.CallbackAllow); err != nil {
-		return err
+		e.errs = append(e.errs, err)
 	}
-	if c.fiveGErr != nil {
-		return c.fiveGErr
+	if err := c.FiveG.Validate(); err != nil {
+		e.errs = append(e.errs, err)
 	}
-	return c.FiveG.Validate()
-}
-
-// removedEnv are variables an earlier version read, with what replaced them.
-// The gateway does not start while one is set, so a setting that no longer
-// applies cannot go unnoticed.
-var removedEnv = []struct{ name, instead string }{
-	{"GW_BLACKLIST_FILE", "Blocked numbers are kept in the store: paste the list into Block numbers on the Filters page or import it as filters.numbers in a configuration file (Configuration page, or POST /admin/api/config/preview and config/apply), then remove GW_BLACKLIST_FILE"},
-}
-
-func checkRemovedEnv() error {
-	for _, r := range removedEnv {
-		if _, set := os.LookupEnv(r.name); set {
-			return fmt.Errorf("%s was removed and the gateway does not start while it is set. %s", r.name, r.instead)
-		}
-	}
-	return nil
+	return e.err()
 }
 
 // IdentitySecret reads the key of GW_IDENTITY_SECRET_FILE: nil when not set,
@@ -208,171 +181,82 @@ func (c Config) IdentitySecret() ([]byte, error) {
 	return key, nil
 }
 
-// LoadConfig reads configuration from environment variables.
-func LoadConfig() Config {
-	allowed := splitList(getEnv("GW_ALLOWED_ENGINES", ""))
-	fiveG, fiveGErr := loadFiveGConfig()
+// LoadConfig reads the configuration from the environment and validates it.
+// The error names every setting that is removed, malformed or missing; the
+// gateway must not start with it.
+func LoadConfig() (Config, error) {
+	e := &envReader{}
+	e.removed()
+	c := Config{
+		Instance:       e.str("GW_INSTANCE", ""),
+		ListenAddr:     e.str("GW_LISTEN_ADDR", ":2776"),
+		ServerSystemID: e.str("GW_SERVER_SYSTEM_ID", "smscgw"),
 
-	return Config{
-		FiveG:    fiveG,
-		fiveGErr: fiveGErr,
+		BootstrapClients: e.list("GW_BOOTSTRAP_CLIENTS", ""),
+		BootstrapFile:    e.str("GW_BOOTSTRAP_FILE", ""),
 
-		Instance:       getEnv("GW_INSTANCE", ""),
-		ListenAddr:     getEnv("GW_LISTEN_ADDR", ":2776"),
-		AllowedEngines: allowed,
-		ServerSystemID: getEnv("GW_SERVER_SYSTEM_ID", "smscgw"),
-		ServerPassword: getEnv("GW_SERVER_PASSWORD", "password"),
+		DataDir:         e.str("GW_DATA_DIR", ""),
+		MessageTTL:      e.units("GW_MESSAGE_TTL_HOURS", 24, 1, time.Hour),
+		CleanupInterval: e.units("GW_CLEANUP_INTERVAL_MIN", 5, 1, time.Minute),
 
-		BootstrapClients: splitList(getEnv("GW_BOOTSTRAP_CLIENTS", "")),
-		BootstrapFile:    getEnv("GW_BOOTSTRAP_FILE", ""),
+		RetryInterval:       e.units("GW_RETRY_INTERVAL_SEC", 5, 1, time.Second),
+		MaxRetryAge:         e.units("GW_MAX_RETRY_AGE_MIN", 60, 1, time.Minute),
+		ReconnectGraceSec:   e.integer("GW_RECONNECT_GRACE_SEC", 60, 0),
+		RejectReceiptWaitMs: e.integer("GW_REJECT_RECEIPT_WAIT_MS", 3000, 0),
+		EarlyReceiptWaitMs:  e.integer("GW_EARLY_RECEIPT_WAIT_MS", 5000, 1),
 
-		SMSCHost:          getEnv("GW_SMSC_HOST", "localhost"),
-		SMSCPort:          getEnvInt("GW_SMSC_PORT", 2775),
-		SMSCSystemID:      getEnv("GW_SMSC_SYSTEM_ID", "smppclient"),
-		SMSCPassword:      getEnv("GW_SMSC_PASSWORD", "password"),
-		SMSCSourceAddr:    getEnv("GW_SMSC_SOURCE_ADDR", ""),
-		SMSCSourceAddrTON: getEnv("GW_SMSC_SOURCE_ADDR_TON", ""),
-		SMSCSourceAddrNPI: getEnv("GW_SMSC_SOURCE_ADDR_NPI", ""),
+		MaxSubmitRetries:    e.integer("GW_MAX_SUBMIT_RETRIES", 3, 0),
+		SubmitRetryInterval: e.units("GW_SUBMIT_RETRY_INTERVAL_SEC", 10, 0, time.Second),
 
-		PoolConnections: getEnvInt("GW_POOL_CONNECTIONS", 5),
-		PoolWindowSize:  getEnvInt("GW_POOL_WINDOW_SIZE", defaultWindow),
+		ForwardWorkers:   e.integer("GW_FORWARD_WORKERS", 64, 1),
+		ForwardQueueSize: e.integer("GW_FORWARD_QUEUE_SIZE", 10000, 1),
+		RetryDrainLimit:  e.integer("GW_RETRY_DRAIN_LIMIT", 200, 1),
 
-		DataDir:         getEnv("GW_DATA_DIR", "/tmp/smscgw-data"),
-		MaxMessages:     getEnvInt("GW_MAX_MESSAGES", 1000000),
-		MessageTTL:      time.Duration(getEnvInt("GW_MESSAGE_TTL_HOURS", 24)) * time.Hour,
-		CleanupInterval: time.Duration(getEnvInt("GW_CLEANUP_INTERVAL_MIN", 5)) * time.Minute,
+		RateLimitTPS: e.integer("GW_RATE_LIMIT_TPS", 0, 0),
 
-		RetryInterval:       time.Duration(getEnvInt("GW_RETRY_INTERVAL_SEC", 5)) * time.Second,
-		MaxRetryAge:         time.Duration(getEnvInt("GW_MAX_RETRY_AGE_MIN", 60)) * time.Minute,
-		ReconnectGraceSec:   getEnvInt("GW_RECONNECT_GRACE_SEC", 60),
-		RejectReceiptWaitMs: getEnvInt("GW_REJECT_RECEIPT_WAIT_MS", 3000),
-		EarlyReceiptWaitMs:  getEnvInt("GW_EARLY_RECEIPT_WAIT_MS", 5000),
+		CallbackAllow: e.list("GW_CALLBACK_ALLOW", ""),
 
-		MaxSubmitRetries:    getEnvInt("GW_MAX_SUBMIT_RETRIES", 3),
-		SubmitRetryInterval: time.Duration(getEnvInt("GW_SUBMIT_RETRY_INTERVAL_SEC", 10)) * time.Second,
+		BindFailLimit:  e.integer("GW_BIND_FAIL_LIMIT", 10, 0),
+		BindFailWindow: e.duration("GW_BIND_FAIL_WINDOW", time.Minute),
 
-		ForwardWorkers:   getEnvInt("GW_FORWARD_WORKERS", 64),
-		ForwardQueueSize: getEnvInt("GW_FORWARD_QUEUE_SIZE", 10000),
-		RetryDrainLimit:  getEnvInt("GW_RETRY_DRAIN_LIMIT", 200),
+		EnquireLinkSec: e.integer("GW_ENQUIRE_LINK_SEC", 30, 0),
+		IdleTimeoutSec: e.integer("GW_IDLE_TIMEOUT_SEC", 120, 0),
 
-		RateLimitTPS: getEnvInt("GW_RATE_LIMIT_TPS", 0),
+		TLSCertFile: e.str("GW_TLS_CERT", ""),
+		TLSKeyFile:  e.str("GW_TLS_KEY", ""),
 
-		CallbackAllow: splitTrim(getEnv("GW_CALLBACK_ALLOW", "")),
+		HTTPAddr:        e.str("GW_HTTP_ADDR", ":8080"),
+		HTTPTLSCertFile: e.str("GW_HTTP_TLS_CERT", ""),
+		HTTPTLSKeyFile:  e.str("GW_HTTP_TLS_KEY", ""),
+		HTTPPlaintext:   e.boolean("GW_HTTP_PLAINTEXT", false),
 
-		BindFailLimit:  getEnvInt("GW_BIND_FAIL_LIMIT", 10),
-		BindFailWindow: getEnvDuration("GW_BIND_FAIL_WINDOW", time.Minute),
+		JWTSecret:          e.str("GW_JWT_SECRET", ""),
+		IdentitySecretFile: e.str("GW_IDENTITY_SECRET_FILE", ""),
+		SecretKeyFile:      e.str("GW_SECRET_KEY_FILE", ""),
+		AuditRetentionDays: e.integer("GW_AUDIT_RETENTION_DAYS", 400, 1),
+		Mode:               e.str("GW_MODE", "production"),
 
-		EnquireLinkSec: getEnvInt("GW_ENQUIRE_LINK_SEC", 30),
-		IdleTimeoutSec: getEnvInt("GW_IDLE_TIMEOUT_SEC", 120),
+		DrainTimeoutSec: e.integer("GW_DRAIN_TIMEOUT_SEC", 10, 0),
 
-		TLSCertFile: getEnv("GW_TLS_CERT", ""),
-		TLSKeyFile:  getEnv("GW_TLS_KEY", ""),
-
-		HTTPAddr:        getEnv("GW_HTTP_ADDR", ":8080"),
-		HTTPTLSCertFile: getEnv("GW_HTTP_TLS_CERT", ""),
-		HTTPTLSKeyFile:  getEnv("GW_HTTP_TLS_KEY", ""),
-
-		JWTSecret:          getEnv("GW_JWT_SECRET", ""),
-		IdentitySecretFile: getEnv("GW_IDENTITY_SECRET_FILE", ""),
-		SecretKeyFile:      getEnv("GW_SECRET_KEY_FILE", ""),
-		AuditRetentionDays: getEnvInt("GW_AUDIT_RETENTION_DAYS", 400),
-		Mode:               getEnv("GW_MODE", "production"),
-
-		DrainTimeoutSec: getEnvInt("GW_DRAIN_TIMEOUT_SEC", 10),
-
-		MetricsAddr: getEnv("GW_METRICS_ADDR", ":9090"),
-
-		SMPPVersion:         getEnv("GW_SMPP_VERSION", "3.4"),
-		BindMode:            getEnv("GW_BIND_MODE", "transceiver"),
-		CongestionThreshold: getEnvInt("GW_CONGESTION_THRESHOLD", 80),
+		MetricsAddr: e.str("GW_METRICS_ADDR", ":9090"),
 
 		Device: DeviceConfig{
-			Addrs:          splitTrim(getEnv("GW_DEVICE_ADDR", "")),
-			TLSCertFile:    getEnv("GW_DEVICE_TLS_CERT", ""),
-			TLSKeyFile:     getEnv("GW_DEVICE_TLS_KEY", ""),
-			PlaintextCIDRs: splitTrim(getEnv("GW_DEVICE_PLAINTEXT_CIDRS", "")),
-			SCAddress:      getEnv("GW_DEVICE_SC_ADDRESS", ""),
-			MTTimeout:      getEnvDuration("GW_DEVICE_MT_TIMEOUT", 30*time.Second),
-			Hold:           getEnvDuration("GW_DEVICE_HOLD", 60*time.Second),
-			TunnelTargets:  splitTrim(getEnv("GW_DEVICE_TUNNEL_TARGETS", "")),
-			TunnelDefault:  getEnv("GW_DEVICE_TUNNEL_DEFAULT", ""),
-			TunnelRedirect: getEnvBool("GW_DEVICE_TUNNEL_REDIRECT", false),
-			BIPIdle:        getEnvDuration("GW_DEVICE_BIP_IDLE", 5*time.Minute),
+			Addrs:          e.list("GW_DEVICE_ADDR", ""),
+			TLSCertFile:    e.str("GW_DEVICE_TLS_CERT", ""),
+			TLSKeyFile:     e.str("GW_DEVICE_TLS_KEY", ""),
+			PlaintextCIDRs: e.list("GW_DEVICE_PLAINTEXT_CIDRS", ""),
+			SCAddress:      e.str("GW_DEVICE_SC_ADDRESS", ""),
+			MTTimeout:      e.duration("GW_DEVICE_MT_TIMEOUT", 30*time.Second),
+			Hold:           e.duration("GW_DEVICE_HOLD", 60*time.Second),
+			TunnelTargets:  e.list("GW_DEVICE_TUNNEL_TARGETS", ""),
+			TunnelDefault:  e.str("GW_DEVICE_TUNNEL_DEFAULT", ""),
+			TunnelRedirect: e.boolean("GW_DEVICE_TUNNEL_REDIRECT", false),
+			BIPIdle:        e.duration("GW_DEVICE_BIP_IDLE", 5*time.Minute),
 		},
+		FiveG: loadFiveGConfig(e),
 	}
-}
-
-// ParseAddrByte reads an optional TON or NPI: empty gives nil, otherwise a
-// decimal number from 0 to 255.
-func ParseAddrByte(name, v string) (*uint8, error) {
-	if v == "" {
-		return nil, nil
+	if err := c.Validate(); err != nil {
+		e.errs = append(e.errs, err)
 	}
-	n, err := strconv.ParseUint(v, 10, 8)
-	if err != nil {
-		return nil, fmt.Errorf("%s %q: a number from 0 to 255", name, v)
-	}
-	b := uint8(n)
-	return &b, nil
-}
-
-// getEnvDuration reads a Go duration ("30s", "5m") or whole seconds.
-func getEnvDuration(key string, fallback time.Duration) time.Duration {
-	v := os.Getenv(key)
-	if v == "" {
-		return fallback
-	}
-	if d, err := time.ParseDuration(v); err == nil && d > 0 {
-		return d
-	}
-	if n, err := strconv.Atoi(v); err == nil && n > 0 {
-		return time.Duration(n) * time.Second
-	}
-	return fallback
-}
-
-// getEnvBool reads true/false, 1/0, yes/no.
-func getEnvBool(key string, fallback bool) bool {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv(key))) {
-	case "1", "true", "yes", "on":
-		return true
-	case "0", "false", "no", "off":
-		return false
-	}
-	return fallback
-}
-
-// splitTrim splits a comma-separated list and drops empty items.
-func splitTrim(v string) []string {
-	var out []string
-	for _, s := range strings.Split(v, ",") {
-		if s = strings.TrimSpace(s); s != "" {
-			out = append(out, s)
-		}
-	}
-	return out
-}
-
-func getEnv(key, fallback string) string {
-	if v := os.Getenv(key); v != "" {
-		return v
-	}
-	return fallback
-}
-
-func getEnvInt(key string, fallback int) int {
-	if v := os.Getenv(key); v != "" {
-		if n, err := strconv.Atoi(v); err == nil {
-			return n
-		}
-	}
-	return fallback
-}
-
-// splitList splits a comma-separated list; an empty string gives nil.
-func splitList(v string) []string {
-	if v == "" {
-		return nil
-	}
-	return strings.Split(v, ",")
+	return c, e.err()
 }

@@ -101,23 +101,52 @@ A standalone SMSC gateway that sits between SMPP clients and upstream SMSCs. Acc
 
 ### Run with Docker
 
-No image is published; build it from the repository:
+No image is published; build it from the repository. `bootstrap.json` names the next-hop SMSC and
+the route to it:
+
+```json
+{
+  "pools": [
+    {"name": "smsc", "host": "smsc.example.com", "port": 2775, "system_id": "myapp",
+     "password_env": "SMSC_PASSWORD", "connections": 5, "window_size": 100, "interface_version": "3.4"}
+  ],
+  "mt_routes": [{"prefix": "*", "strategy": "failover", "pools": [{"name": "smsc"}]}]
+}
+```
 
 ```bash
 docker build -f cmd/smsc-gateway/Dockerfile -t smsc-gateway .
 docker run -p 2776:2776 -p 8080:8080 -p 9090:9090 \
-  -e GW_SMSC_HOST=smsc.example.com \
-  -e GW_SMSC_PORT=2775 \
-  -e GW_SMSC_SYSTEM_ID=myapp \
-  -e GW_SMSC_PASSWORD=secret \
+  -v smsc-data:/data -e GW_DATA_DIR=/data \
+  -v "$PWD/bootstrap.json:/etc/smsc/bootstrap.json:ro" -e GW_BOOTSTRAP_FILE=/etc/smsc/bootstrap.json \
+  -e SMSC_PASSWORD=secret \
+  -e GW_BOOTSTRAP_CLIENTS=esme1:its-password \
   smsc-gateway
 ```
 
 ### Run from Source
 
 ```bash
-go run ./cmd/smsc-gateway
+GW_DATA_DIR=./data go run ./cmd/smsc-gateway
 ```
+
+### Next hops
+
+The gateway connects only to the pools it is given: in the bootstrap file, in the admin UI, or with
+the admin API. The file's pools are created when no pool of that name is stored, its routes are
+created or replaced by prefix at every start, and a field the gateway does not know is an error. The
+pool fields are `name`, `host`, `port`, `system_id`, `password` or `password_env` (the name of an
+environment variable), `connections`, `window_size` (throughput is at most window / response time:
+with 100 and 100 ms, 1,000 messages/s per connection), `bind_mode` (`transceiver`, `transmitter`,
+`receiver`), `interface_version` (`3.4`, `5.0`), `source_addr` with `source_addr_ton` and
+`source_addr_npi`, `tls_enabled`, and the settings of
+[docs/delivery-retry.md](docs/delivery-retry.md).
+
+A gateway without pools or MT routes starts, connects to nothing and waits for an admin to add them.
+The log has a warning, the dashboard a notice, and `GET /admin/api/stats` lists what is missing in
+`setup`. A message that no MT route matches, or whose pools are all down, gets a failure receipt
+after its retries. The message log says why, and `smscgw_route_resolutions_total{type="mt"}` counts
+each such attempt as `no_route` or `pool_down`.
 
 ### Build Static Binary
 
@@ -157,36 +186,63 @@ package main
 
 import (
     "context"
+    "os/signal"
+    "syscall"
+    "time"
 
     "github.com/idnteq/go-smsc/gateway"
-    "github.com/idnteq/go-smsc/smpp"
     "go.uber.org/zap"
 )
 
 func main() {
     logger, _ := zap.NewProduction()
-    ctx := context.Background()
+    ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+    defer stop()
 
-    cfg := gateway.LoadConfig()                        // reads GW_* env vars
+    cfg, err := gateway.LoadConfig() // reads the GW_* variables
+    if err != nil {
+        logger.Fatal("configuration", zap.Error(err))
+    }
     metrics := gateway.NewMetrics(cfg.InstanceName())
-    store, _ := gateway.NewMessageStore(cfg.DataDir, logger)
+    store, err := gateway.NewMessageStore(cfg.DataDir, logger)
+    if err != nil {
+        logger.Fatal("store", zap.Error(err))
+    }
     defer store.Close()
 
     router := gateway.NewRouter(store, metrics, cfg, logger)
-    server := gateway.NewServer(cfg, metrics, logger)
+    accounts := gateway.NewConnectionConfigStore(store) // the SMPP clients that may bind
+    if _, err := gateway.BootstrapClients(accounts, cfg.BootstrapClients); err != nil {
+        logger.Fatal("accounts", zap.Error(err))
+    }
+    server := gateway.NewServer(cfg, accounts, metrics, logger)
     server.SetRouter(router)
     router.SetServer(server)
 
-    // Create southbound SMPP pool
-    pool := smpp.NewPool(smpp.Config{
-        Host: cfg.SMSCHost, Port: cfg.SMSCPort,
-        SystemID: cfg.SMSCSystemID, Password: cfg.SMSCPassword,
-    }, smpp.DefaultPoolConfig(), router.HandleDeliver, logger)
-    router.SetSouthbound(pool)
-    pool.Connect(ctx)
-    defer pool.Close()
+    // Next hops, and the routes to them
+    pools := gateway.NewPoolManager(router.HandleDeliver, logger)
+    router.SetPoolManager(pools)
+    defer router.StopDeliveries() // after the pools, before the store
+    defer pools.Close()
+    if err := pools.Add(ctx, &gateway.SouthboundPoolConfig{
+        Name: "smsc", Host: "smsc.example.com", Port: 2775,
+        SystemID: "myapp", PasswordEnv: "SMSC_PASSWORD", InterfaceVersion: "3.4",
+    }); err != nil {
+        logger.Fatal("pool", zap.Error(err))
+    }
+    router.SetMTRoutes([]*gateway.MTRoute{{
+        Prefix: "*", Strategy: "failover", Pools: []gateway.RoutePool{{Name: "smsc"}},
+    }})
+    if err := router.RecoverDeliveries(); err != nil {
+        logger.Fatal("queued messages", zap.Error(err))
+    }
+    router.StartForwardWorkers(cfg.ForwardWorkers)
+    go router.RunSubmitRetryLoop(ctx, time.Second)
+    go router.RunRetryLoop(ctx, cfg.RetryInterval, cfg.MaxRetryAge)
 
-    server.Start()
+    if err := server.Start(); err != nil {
+        logger.Fatal("listener", zap.Error(err))
+    }
     defer server.Stop()
 
     <-ctx.Done()
@@ -229,7 +285,7 @@ The protocol, limits and close codes are in [docs/device-protocol.md](docs/devic
 
 ```bash
 # Listener: TLS, or plaintext on loopback / GW_DEVICE_PLAINTEXT_CIDRS only
-GW_DEVICE_ADDR=127.0.0.1:8812 GW_DEVICE_TUNNEL_TARGETS=127.0.0.1:8443 ./smsc-gateway
+GW_DATA_DIR=./data GW_DEVICE_ADDR=127.0.0.1:8812 GW_DEVICE_TUNNEL_TARGETS=127.0.0.1:8443 ./smsc-gateway
 
 # Admin JWT, then a device token (shown once; only its SHA-256 is stored)
 JWT=$(curl -s -X POST http://localhost:8080/admin/api/login   -d '{"username":"admin","password":"..."}' | jq -r .token)
@@ -254,7 +310,7 @@ receipt (`0x1400`) work the same. A subscriber the 5G core does not serve goes t
 pool, e.g. MAP:
 
 ```bash
-GW_5G_SBI_ADDR=127.0.10.20:7777 GW_5G_SC_ADDRESS=99990000001 \
+GW_DATA_DIR=./data GW_5G_SBI_ADDR=127.0.10.20:7777 GW_5G_SC_ADDRESS=99990000001 \
 GW_5G_NRF_URI=http://127.0.10.10:7777 GW_5G_PEER_SCHEME=http ./smsc-gateway
 # MT route: {"prefix":"*","strategy":"failover","pools":[{"name":"5g"},{"name":"ss7"}]}
 ```
@@ -265,38 +321,43 @@ CP layer) and can be used on its own.
 
 ### Configuration
 
-All settings via environment variables (`GW_5G_*` for the 5G module: [docs/5g.md](docs/5g.md#configuration)):
+All settings come from environment variables (`GW_5G_*` for the 5G module:
+[docs/5g.md](docs/5g.md#configuration)). An empty variable counts as unset. The gateway does not
+start when a value cannot be used, a required setting is missing, or a variable of an earlier
+version is set; the error names all of them at once, without their values.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
+| `GW_DATA_DIR` | required | Directory of the message store. It must survive a restart: accepted messages, accounts, pools and routes are in it |
 | `GW_LISTEN_ADDR` | `:2776` | Northbound SMPP listen address |
-| `GW_INSTANCE` | the listen address | Name of this gateway in the stage metrics (`instance` label). Without a host in the listen address, the host name is used |
-| `GW_SERVER_PASSWORD` | `password` | Password for SMPP client auth |
-| `GW_SMSC_HOST` | `localhost` | Upstream SMSC host |
-| `GW_SMSC_PORT` | `2775` | Upstream SMSC port |
-| `GW_SMSC_SYSTEM_ID` | `smppclient` | Upstream SMSC system_id |
-| `GW_SMSC_PASSWORD` | `password` | Upstream SMSC password |
-| `GW_SMSC_SOURCE_ADDR` | | source_addr of the gateway's own submit_sm. Digits (with or without `+`) go out as an international number (TON 1, NPI 1), text as alphanumeric (TON 5, NPI 0) |
-| `GW_SMSC_SOURCE_ADDR_TON` / `_NPI` | | Replace the derived TON / NPI (0 to 255), e.g. TON 2 for a national short code. In a pool configuration: `source_addr_ton`, `source_addr_npi` |
-| `GW_POOL_CONNECTIONS` | `5` | Southbound connections per pool |
-| `GW_POOL_WINDOW_SIZE` | `100` | Submit window per connection. Throughput is at most window / response time: with 100 ms, 1,000 messages/s per connection. Set it to what your SMSC allows |
-| `GW_DATA_DIR` | `/tmp/smscgw-data` | Pebble data directory |
-| `GW_MAX_MESSAGES` | `1000000` | Max stored messages |
-| `GW_HTTP_ADDR` | `:8080` | REST API + Admin UI address |
-| `GW_METRICS_ADDR` | `:9090` | Prometheus metrics address |
-| `GW_TLS_CERT` | | TLS certificate file |
-| `GW_TLS_KEY` | | TLS key file |
-| `GW_JWT_SECRET` | | Signs admin sessions. Without it a random key is used and a restart signs everyone out |
-| `GW_INSTANCE` | | Instance id: stage metrics, the manifest, and the audience of console sign-ins |
+| `GW_SERVER_SYSTEM_ID` | `smscgw` | system_id in the bind responses to clients. A client that binds with SMPP 5.0 also gets `sc_interface_version` |
+| `GW_BOOTSTRAP_CLIENTS` | | Client accounts to create at the start if they do not exist: `system_id:password`, comma-separated. Every SMPP client needs an account; more settings are in the admin UI |
+| `GW_BOOTSTRAP_FILE` | | JSON file with next-hop pools, MT routes and devices ([Next hops](#next-hops)) |
+| `GW_INSTANCE` | the SMPP listen address | Name of this gateway: the `instance` label of the stage metrics, the manifest, and the audience of console sign-ins. Without a host in the listen address, the host name is used |
 | `GW_MODE` | `production` | `lab` or `production`, shown as a badge in the admin UI |
+| `GW_HTTP_ADDR` | `:8080` | REST API and admin UI address |
+| `GW_HTTP_TLS_CERT`, `GW_HTTP_TLS_KEY` | | TLS of the REST API and admin UI. The SMPP certificate is not used for them |
+| `GW_HTTP_PLAINTEXT` | `false` | Needed to serve HTTP without TLS while the SMPP listener has it (`GW_TLS_CERT`), for example behind a proxy that ends TLS |
+| `GW_TLS_CERT`, `GW_TLS_KEY` | | TLS of the northbound SMPP listener |
+| `GW_METRICS_ADDR` | `:9090` | Prometheus metrics address |
+| `GW_JWT_SECRET` | | Signs admin sessions. Without it a random key is used and a restart signs everyone out |
 | `GW_IDENTITY_SECRET_FILE` | | Key shared with the IDNTEQ console; when set, the console's signed user header is accepted ([docs/admin.md](docs/admin.md)) |
 | `GW_SECRET_KEY_FILE` | `secret.key` in `GW_DATA_DIR` | Key (32 bytes or more) that seals the passwords of next-hop pools in the store (AES-256-GCM). Without it the gateway makes `secret.key` in the data directory at the first start (mode 0600); keep that directory private or point this at a key kept elsewhere, such as a systemd credential. A pool whose stored password does not open with the key is left out at start with an error in the log: create it again |
 | `GW_AUDIT_RETENTION_DAYS` | `400` | Days the audit log is kept |
 | `GW_CALLBACK_ALLOW` | | Internal addresses HTTP callbacks may reach (MO routes with an http target and the REST `callback_url`), comma-separated: addresses, networks (`10.1.0.0/16`) or host names. Public addresses need no entry; loopback, private, link-local (`169.254.169.254` too), unspecified, multicast and other reserved addresses are refused unless listed. Checked when the URL is set and again at every connection, so a name that later resolves to an internal address is refused. Redirects are not followed |
 | `GW_FORWARD_WORKERS` | `64` | Southbound forwarding goroutines. Every pool adds connections x window |
+| `GW_FORWARD_QUEUE_SIZE` | `10000` | Messages waiting in memory for a forwarding goroutine; more wait in the store |
 | `GW_RATE_LIMIT_TPS` | `0` | Max submits/sec per connection (0 = unlimited) |
 | `GW_MAX_SUBMIT_RETRIES` | `3` | Retries before synthetic failure DLR |
 | `GW_SUBMIT_RETRY_INTERVAL_SEC` | `10` | Wait before a failed submit is sent again |
+| `GW_RETRY_INTERVAL_SEC` | `5` | How often receipts and MO waiting for a client are tried again |
+| `GW_RETRY_DRAIN_LIMIT` | `200` | How many of them per try |
+| `GW_MAX_RETRY_AGE_MIN` | `60` | How long they are kept |
+| `GW_RECONNECT_GRACE_SEC` | `60` | How long an MO waits for its client to bind again before another client gets it |
+| `GW_REJECT_RECEIPT_WAIT_MS` | `3000` | After a permanent refusal: wait for the SMSC's failure receipt before the gateway makes one |
+| `GW_EARLY_RECEIPT_WAIT_MS` | `5000` | How long a receipt that overtook its `submit_sm_resp` is held |
+| `GW_MESSAGE_TTL_HOURS` | `24` | How long submitted messages are kept for their receipts |
+| `GW_CLEANUP_INTERVAL_MIN` | `5` | How often older ones are deleted |
 | `GW_BIND_FAIL_LIMIT` | `10` | Failed northbound binds (wrong password, unknown account) from one address before its binds are refused with `ESME_RBINDFAIL` and the connection closed, until the window ends; 0 = no limit. IPv6 counts per /64. Counted in `smscgw_bind_refused_total` (`reason` auth or limited) |
 | `GW_BIND_FAIL_WINDOW` | `1m` | Window of `GW_BIND_FAIL_LIMIT` |
 | `GW_ENQUIRE_LINK_SEC` | `30` | Keep-alive interval for client connections |

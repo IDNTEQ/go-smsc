@@ -1,9 +1,11 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"slices"
 	"time"
@@ -34,8 +36,8 @@ type BootstrapResult struct {
 	Devices      []string // MSISDNs
 }
 
-// LoadBootstrapFile reads and checks a bootstrap file: every pool has a name,
-// host and port; every route has a prefix and refers to pools of the file, to
+// LoadBootstrapFile reads and checks a bootstrap file: every pool has valid
+// settings; every route has a prefix and refers to pools of the file, to
 // pools that already exist (known) or to the reserved "device" pool; every
 // device has a name, an MSISDN and a token_sha256.
 func LoadBootstrapFile(path string, known []string) (*BootstrapFile, error) {
@@ -44,13 +46,18 @@ func LoadBootstrapFile(path string, known []string) (*BootstrapFile, error) {
 		return nil, err
 	}
 	var bf BootstrapFile
-	if err := json.Unmarshal(raw, &bf); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields() // a misspelt setting is an error, not a default
+	if err := dec.Decode(&bf); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, fmt.Errorf("%s: more than one JSON value", path)
 	}
 	names := append(slices.Clone(known), DevicePoolName, FiveGPoolName)
 	for _, p := range bf.Pools {
-		if p.Name == "" || p.Host == "" || p.Port == 0 {
-			return nil, fmt.Errorf("%s: a pool needs name, host and port", path)
+		if err := p.validate(); err != nil {
+			return nil, fmt.Errorf("%s: %w", path, err)
 		}
 		if reservedPool(p.Name) {
 			return nil, fmt.Errorf("%s: pool name %q is reserved for a built-in next hop", path, p.Name)

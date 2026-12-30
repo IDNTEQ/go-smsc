@@ -145,12 +145,6 @@ func WriteCStringBytes(s string) []byte {
 	return b
 }
 
-// EncodeBindTransceiver builds the body of a bind_transceiver PDU.
-// This is a convenience wrapper around EncodeBind for backward compatibility.
-func EncodeBindTransceiver(systemID, password, systemType string) []byte {
-	return EncodeBind(BindTransceiver, systemID, password, systemType, 0x34)
-}
-
 // EncodeSubmitSM builds the body of a submit_sm PDU with OTA-appropriate fields.
 func EncodeSubmitSM(sourceAddr string, sourceTON, sourceNPI byte,
 	destAddr string, destTON, destNPI byte,

@@ -56,16 +56,16 @@ func TestNewPoolManager(t *testing.T) {
 	if pm == nil {
 		t.Fatal("NewPoolManager returned nil")
 	}
-	if len(pm.pools) != 0 {
-		t.Errorf("expected 0 pools, got %d", len(pm.pools))
+	if len(pm.submitters) != 0 {
+		t.Errorf("expected 0 pools, got %d", len(pm.submitters))
 	}
 }
 
-func TestGet_NonExistent(t *testing.T) {
+func TestGetSubmitter_NonExistent(t *testing.T) {
 	logger := zaptest.NewLogger(t)
 	pm := NewPoolManager(newTestHandler(), logger)
 
-	p, ok := pm.Get("does-not-exist")
+	p, ok := pm.GetSubmitter("does-not-exist")
 	if ok {
 		t.Error("expected ok=false for non-existent pool")
 	}
@@ -127,12 +127,12 @@ func TestClose_Empty(t *testing.T) {
 	// Should not panic.
 	pm.Close()
 
-	if len(pm.pools) != 0 {
-		t.Errorf("expected 0 pools after Close, got %d", len(pm.pools))
+	if len(pm.submitters) != 0 {
+		t.Errorf("expected 0 pools after Close, got %d", len(pm.submitters))
 	}
 }
 
-func TestAdd_AndGet(t *testing.T) {
+func TestAdd_AndGetSubmitter(t *testing.T) {
 	port, cleanup := startTestSMSC(t)
 	defer cleanup()
 
@@ -159,7 +159,7 @@ func TestAdd_AndGet(t *testing.T) {
 	}
 
 	// Verify Get returns the pool.
-	p, ok := pm.Get("test-pool")
+	p, ok := pm.GetSubmitter("test-pool")
 	if !ok {
 		t.Fatal("expected Get to find 'test-pool'")
 	}
@@ -228,7 +228,7 @@ func TestAdd_ConnectionFailure(t *testing.T) {
 	}
 
 	// Pool should NOT have been added.
-	_, ok := pm.Get("bad-pool")
+	_, ok := pm.GetSubmitter("bad-pool")
 	if ok {
 		t.Error("pool should not exist after failed Add")
 	}
@@ -371,7 +371,7 @@ func TestRemove_Existing(t *testing.T) {
 	}
 
 	// Verify it exists.
-	if _, ok := pm.Get("removable"); !ok {
+	if _, ok := pm.GetSubmitter("removable"); !ok {
 		t.Fatal("expected pool to exist before Remove")
 	}
 
@@ -381,7 +381,7 @@ func TestRemove_Existing(t *testing.T) {
 	}
 
 	// Verify it's gone.
-	if _, ok := pm.Get("removable"); ok {
+	if _, ok := pm.GetSubmitter("removable"); ok {
 		t.Error("expected pool to be gone after Remove")
 	}
 
@@ -440,9 +440,9 @@ func TestReplaceAndRemove_ClosePools(t *testing.T) {
 		return &SouthboundPoolConfig{Name: "p1", Host: "127.0.0.1", Port: port,
 			SystemID: "testclient", Password: "password", Connections: 1, WindowSize: window}
 	}
-	current := func() *smpp.Pool {
+	current := func() Submitter {
 		t.Helper()
-		p, ok := pm.Get("p1")
+		p, ok := pm.GetSubmitter("p1")
 		if !ok {
 			t.Fatal("pool p1 not found")
 		}
@@ -487,7 +487,7 @@ func TestReplaceAndRemove_ClosePools(t *testing.T) {
 	if err := pm.Replace(ctx, cfg(port, 60)); err == nil {
 		t.Fatal("Replace of a removed pool succeeded")
 	}
-	if _, ok := pm.Get("p1"); ok {
+	if _, ok := pm.GetSubmitter("p1"); ok {
 		t.Fatal("the removed pool came back")
 	}
 }

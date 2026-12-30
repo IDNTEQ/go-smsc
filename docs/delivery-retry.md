@@ -52,7 +52,11 @@ The optional parameter `delivery_failure_reason` decides between temporary and p
 error) is permanent. With 1 (destination address invalid) or without it the `command_status`
 decides, in the same way as for other pools.
 
-If the route of a waiting message changes to another pool, the message keeps these rules.
+If the route of a waiting message changes, to a pool without `response_after_delivery`, to pools that
+are all down, or because no route matches any more, the message keeps its deadline and is tried on the
+default schedule (every 30 seconds while there is no way south). It is not lost, and an unknown
+outcome is still not sent again. Each such attempt is a warning in the log and counts in
+`smscgw_held_route_changed_total`, because the change can also be a mistake.
 
 The outcome is unknown when the message may have reached the handset but no result came back: the
 response timed out, the connection broke, the gateway restarted, or the SMSC answered with
@@ -112,6 +116,7 @@ The store is written to the disk every 10 ms. A crash can lose what was accepted
 
 - `smscgw_submit_total{status="failed_temporary|failed_throttled|failed_permanent|failed_unknown"}`
 - `smscgw_alert_total{result="released|nothing_held"}`
+- `smscgw_held_route_changed_total{route_now="pool_without_policy|pool_down|no_route"}`
 - The stage metrics ([stage-metrics.md](stage-metrics.md)) count each attempt as `delivered`, `absent_subscriber`,
   `unknown_subscriber` or `failed`, and a refusal with `ESME_RTHROTTLED` or `ESME_RMSGQFUL` as back-pressure received
   (and as `failed` when the message then runs out of time).
