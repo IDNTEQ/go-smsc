@@ -54,6 +54,7 @@ const (
 	CauseUENotReachable          = "UE_NOT_REACHABLE"
 	CauseResourceURIStructureErr = "RESOURCE_URI_STRUCTURE_NOT_FOUND"
 	CauseSubscriptionNotFound    = "SUBSCRIPTION_NOT_FOUND"
+	CauseAccessTokenClaimMissing = "ACCESS_TOKEN_CLAIM_MISSING"
 )
 
 // Error is a response with a status other than 2xx. Problem is nil when the
@@ -118,8 +119,13 @@ func (e *TransportError) Unwrap() error { return e.Err }
 
 // WriteProblem answers a request with problem details.
 func WriteProblem(w http.ResponseWriter, status int, cause, detail string) {
-	b, _ := json.Marshal(ProblemDetails{Status: status, Cause: cause, Detail: detail, Title: http.StatusText(status)})
+	writeProblem(w, ProblemDetails{Status: status, Cause: cause, Detail: detail})
+}
+
+func writeProblem(w http.ResponseWriter, pd ProblemDetails) {
+	pd.Title = http.StatusText(pd.Status)
+	b, _ := json.Marshal(pd)
 	w.Header().Set("Content-Type", ContentTypeProblem)
-	w.WriteHeader(status)
+	w.WriteHeader(pd.Status)
 	_, _ = w.Write(b)
 }

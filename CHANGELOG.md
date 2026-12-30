@@ -13,6 +13,10 @@
 - A pool that does not serve a subscriber (the 5G module for one the UDM does not know, or one
   without SBI support) hands the message to the route's next pool in the same attempt
   (`smscgw_path_fallback_total`).
+- MoForwardSm is protected: with `GW_5G_OAUTH2` it needs an access token signed by the NRF
+  (`GW_5G_NRF_TOKEN_KEY`; signature, expiry, audience, scope and PLMN are checked). The gateway does
+  not start with a 5G module that has neither OAuth2, nor mutual TLS (`GW_5G_TLS_CLIENT_CA`), nor
+  `GW_5G_SBI_OPEN=true` for a closed network. Package `sbi`: `TokenVerifier`.
 - Pools have a `path` (`smpp`, `map`, `diameter`): what is behind them. `map` and `diameter` need
   `response_after_delivery`; the gateway refuses others.
 - `pipeline_stage_messages_total` has a `path` label (smpp, map, diameter, smsf, ipsmgw, smsrouter,

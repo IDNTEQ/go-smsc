@@ -31,7 +31,17 @@ const maxSBIBody = 64 << 10
 
 func (g *FiveG) routes() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST "+sbi.MOURLPath, g.handleMO)
+	var mo http.Handler = http.HandlerFunc(g.handleMO)
+	if g.tokens != nil {
+		mo = g.tokens.Protect(sbi.ServiceNiwmscSMS, g.cfg.sbiRoot()+"/"+sbi.ServiceNiwmscSMS+"/v1", mo, func(r *http.Request, err error) {
+			g.m.moOutcome("unauthorized")
+			g.logger.Warn("5G MO refused: access token", zap.String("remote", r.RemoteAddr),
+				zap.String("user_agent", r.UserAgent()), zap.Error(err))
+		})
+	}
+	mux.Handle("POST "+sbi.MOURLPath, mo)
+	// A notification carries no access token (TS 29.500 6.7.3): the random
+	// token of the subscription in its path stands for it.
 	mux.HandleFunc("POST "+eeCallbackPath+"{token}", g.handleEENotify)
 	return mux
 }

@@ -81,6 +81,7 @@ func (g *FiveG) profiles() []*sbi.NFProfile {
 		NFServiceStatus:   "REGISTERED",
 		APIPrefix:         trimSlash(u.Path),
 		AllowedNFTypes:    []string{sbi.NFTypeSMSF, sbi.NFTypeIPSMGW},
+		Oauth2Required:    &g.cfg.OAuth2,
 	}
 	ep := sbi.IPEndPoint{Transport: "TCP", Port: port}
 	if ip := net.ParseIP(host); ip != nil {

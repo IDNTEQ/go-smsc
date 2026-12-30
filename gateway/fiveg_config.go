@@ -56,7 +56,9 @@ type FiveGConfig struct {
 	SCAddress       string // GW_5G_SC_ADDRESS: E.164 digits of the service centre
 
 	NRFURI   string // GW_5G_NRF_URI: NRF apiRoot; empty = no NRF
-	OAuth2   bool   // GW_5G_OAUTH2: access tokens from the NRF
+	OAuth2   bool   // GW_5G_OAUTH2: access tokens from the NRF, sent to peers and required from them
+	NRFKeys  string // GW_5G_NRF_TOKEN_KEY: PEM file with the NRF's public keys or certificates, which sign the tokens
+	SBIOpen  bool   // GW_5G_SBI_OPEN: serve requests without a token or a client certificate (closed networks, labs)
 	UDMURI   string // GW_5G_UDM_URI: UDM apiRoot, instead of discovery
 	Peers    []StaticPeer
 	PeerPort int // GW_5G_PEER_PORT: port of peers the UDM names by FQDN or address (0: the scheme's)
@@ -109,6 +111,8 @@ func loadFiveGConfig(e *envReader) FiveGConfig {
 		SCAddress:       strings.TrimPrefix(e.str("GW_5G_SC_ADDRESS", ""), "+"),
 		NRFURI:          e.str("GW_5G_NRF_URI", ""),
 		OAuth2:          e.boolean("GW_5G_OAUTH2", false),
+		NRFKeys:         e.str("GW_5G_NRF_TOKEN_KEY", ""),
+		SBIOpen:         e.boolean("GW_5G_SBI_OPEN", false),
 		UDMURI:          e.str("GW_5G_UDM_URI", ""),
 		PeerPort:        e.integer("GW_5G_PEER_PORT", 0, 0),
 		PeerScheme:      e.str("GW_5G_PEER_SCHEME", "https"),
@@ -231,6 +235,18 @@ func (c *FiveGConfig) Validate() error {
 	} else if c.OAuth2 {
 		bad("GW_5G_OAUTH2 needs GW_5G_NRF_URI: the NRF issues the tokens")
 	}
+	switch protected := c.OAuth2 || c.ClientCAFile != ""; {
+	case !protected && !c.SBIOpen:
+		bad("the 5G SBI server would accept MO messages from anyone who reaches it: set GW_5G_OAUTH2=true with GW_5G_NRF_TOKEN_KEY (access tokens), GW_5G_TLS_CLIENT_CA (mutual TLS), or GW_5G_SBI_OPEN=true if only the 5G core can reach it (a closed network, a lab)")
+	case protected && c.SBIOpen:
+		bad("GW_5G_SBI_OPEN excludes GW_5G_OAUTH2 and GW_5G_TLS_CLIENT_CA: the server is either open or protected")
+	}
+	if c.OAuth2 && c.NRFKeys == "" {
+		bad("GW_5G_OAUTH2 needs GW_5G_NRF_TOKEN_KEY: the NRF's public key or certificate, to check the tokens of requests to go-smsc")
+	}
+	if !c.OAuth2 && c.NRFKeys != "" {
+		bad("GW_5G_NRF_TOKEN_KEY has no effect without GW_5G_OAUTH2=true")
+	}
 	if c.UDMURI != "" {
 		if err := checkRoot(c.UDMURI); err != nil {
 			bad("GW_5G_UDM_URI: %v", err)
@@ -344,6 +360,51 @@ func (c *FiveGConfig) serverTLS() (*tls.Config, error) {
 		t.ClientAuth = tls.RequireAndVerifyClientCert
 	}
 	return t, nil
+}
+
+// tokenVerifier checks the access tokens of requests to the SMS-IWMSC, nil
+// without OAuth2.
+func (c *FiveGConfig) tokenVerifier() (*sbi.TokenVerifier, error) {
+	if !c.OAuth2 {
+		return nil, nil
+	}
+	pem, err := os.ReadFile(c.NRFKeys)
+	if err != nil {
+		return nil, fmt.Errorf("GW_5G_NRF_TOKEN_KEY: %w", err)
+	}
+	keys, err := sbi.ParsePublicKeys(pem)
+	if err != nil {
+		return nil, fmt.Errorf("GW_5G_NRF_TOKEN_KEY: %w", err)
+	}
+	var plmn *sbi.PlmnID
+	if c.PLMN != "" {
+		p, err := sbi.ParsePlmnID(c.PLMN)
+		if err != nil {
+			return nil, fmt.Errorf("GW_5G_PLMN: %w", err)
+		}
+		plmn = &p
+	}
+	v, err := sbi.NewTokenVerifier(keys, sbi.NFTypeSMSIWMSC, c.IWMSCInstanceID, plmn)
+	if err != nil {
+		return nil, fmt.Errorf("GW_5G_NRF_TOKEN_KEY: %w", err)
+	}
+	return v, nil
+}
+
+// auth names how the SBI server knows its peers, for the log and the admin
+// page.
+func (c *FiveGConfig) auth() []string {
+	out := []string{}
+	if c.OAuth2 {
+		out = append(out, "oauth2")
+	}
+	if c.ClientCAFile != "" {
+		out = append(out, "mtls")
+	}
+	if c.SBIOpen {
+		out = append(out, "open")
+	}
+	return out
 }
 
 // clientTLS is the TLS configuration towards https peers.
