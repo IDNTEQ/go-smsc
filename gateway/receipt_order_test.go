@@ -475,10 +475,21 @@ func TestReleasedReceiptDoesNotHoldTheForwardWorker(t *testing.T) {
 	waitUntil(t, "messages behind the slow receipt sent", func() bool { return sent() == 3 })
 	waitUntil(t, "receipt for the engine in the store", func() bool { return r.store.PendingRetryCount() == 1 })
 	var cb CallbackRecord
+	waitUntil(t, "the callback in the store", func() bool {
+		return r.store.GetJSON("callback:GW-2", &cb) == nil && cb.Payload != nil
+	})
 	if err := r.store.GetJSON("callback:GW-2", &cb); err != nil || cb.Payload == nil || cb.Payload.Status != "DELIVRD" || cb.Retries != 0 {
 		t.Errorf("stored callback %+v, %v", cb, err)
 	}
-	go r.drainCallbackRetries()
+	waitUntil(t, "the entry of the retry loop", func() bool {
+		n := 0
+		_ = r.store.ScanPrefix("callback-retry:", func(string, []byte) error { n++; return nil })
+		return n == 1
+	})
+	time.Sleep(20 * time.Millisecond) // it is due
+	var drain sync.WaitGroup
+	t.Cleanup(drain.Wait)
+	drain.Go(r.drainCallbackRetries)
 	select {
 	case got := <-calls:
 		if got != "/GW-2" {
@@ -530,5 +541,26 @@ func TestRefusalsOfTwoSenders(t *testing.T) {
 	defer r.early.mu.Unlock()
 	if r.early.byID["SMSC-B"] == nil {
 		t.Error("B's receipt is gone")
+	}
+}
+
+// TestReleasedReceiptWaitsForItsTurn: a burst that takes all release slots for
+// a moment does not send receipts through the store and its retry interval.
+func TestReleasedReceiptWaitsForItsTurn(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	g := startReceiptGateway(t, ctx, Config{}, func(r *Router) {
+		routeAllTo(t, r, &overtakingSubmitter{router: r, status: "DELIVRD"})
+	})
+	for range maxReleasing {
+		g.router.releasing <- struct{}{}
+	}
+	id := g.submit(t, "4917")
+	time.Sleep(50 * time.Millisecond)
+	for range maxReleasing {
+		<-g.router.releasing
+	}
+	if g.collect(1, 5*time.Second)[id] == nil { // no retry loop runs here
+		t.Error("the receipt did not go out when its turn came")
 	}
 }

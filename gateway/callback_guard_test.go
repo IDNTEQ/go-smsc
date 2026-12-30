@@ -209,11 +209,23 @@ func TestCallbackPolicy_CheckURLs(t *testing.T) {
 			t.Errorf("%s accepted", bad)
 		}
 	}
+	// The name with a final dot is another one: only without it does the DNS
+	// search list apply, which leads to an internal address here.
 	var lookups atomic.Int32
-	p.lookup = func(context.Context, string, string) ([]netip.Addr, error) {
+	p.lookup = func(_ context.Context, _, host string) ([]netip.Addr, error) {
 		lookups.Add(1)
+		if host == "b.example.com" {
+			return []netip.Addr{netip.MustParseAddr("10.0.0.1")}, nil
+		}
 		return []netip.Addr{netip.MustParseAddr("8.8.8.8")}, nil
 	}
+	if err := p.CheckURLs(context.Background(), []string{"http://b.example.com./"}); err != nil {
+		t.Error(err)
+	}
+	if err := p.CheckURLs(context.Background(), []string{"http://b.example.com./", "http://b.example.com/"}); err == nil {
+		t.Error("the internal address was not refused")
+	}
+	lookups.Store(0)
 	err = p.CheckURLs(context.Background(), []string{"http://a.example.com/1", "http://a.example.com/2", "http://A.example.com:8080/3"})
 	if n := lookups.Load(); err != nil || n != 1 {
 		t.Errorf("%d lookups for three URLs of one host, %v", n, err)

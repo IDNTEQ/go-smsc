@@ -158,7 +158,7 @@ func (p *CallbackPolicy) CheckURLs(ctx context.Context, urls []string) error {
 			return err
 		}
 		if host != "" {
-			hosts[normHost(host)] = true
+			hosts[strings.ToLower(host)] = true // a final dot stays: it skips the DNS search list
 		}
 	}
 	ctx, cancel := context.WithTimeout(ctx, p.limit)
