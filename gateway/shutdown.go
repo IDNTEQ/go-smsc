@@ -75,6 +75,16 @@ func (r *Router) Stopping() bool {
 	return r.stopped
 }
 
+// StopSending makes every pool send nothing more. A message that waits for room
+// in a pool's window fails there as not sent, which puts it back into the store.
+func (pm *PoolManager) StopSending() {
+	for _, sub := range pm.Submitters() {
+		if s, ok := sub.(interface{ StopSending() }); ok {
+			s.StopSending()
+		}
+	}
+}
+
 // Drain hands no more messages to the pools and waits until those with them
 // have their result, at most this long or until enough is closed. It returns
 // false if some were left; it has logged which clients and pools they are for.
@@ -83,6 +93,9 @@ func (r *Router) Drain(atMost time.Duration, enough <-chan struct{}) bool {
 	r.stateMu.Lock()
 	r.stopped = true
 	r.stateMu.Unlock()
+	if r.poolManager != nil {
+		r.poolManager.StopSending()
+	}
 	r.logger.Info("stopping: no new messages; waiting for the ones that are with a pool",
 		zap.Duration("at_most", atMost), zap.Any("in_progress", r.InProgress()))
 	done := make(chan struct{})

@@ -1115,21 +1115,25 @@ func (r *Router) TotalThrottled() int64 { return r.totalThrottled.Load() }
 // the message log. noOutcome: that attempt counted no stage outcome
 // (back-pressure), so giving up counts it as failed.
 func (r *Router) retryOrFail(p *PendingSubmit, reason string, noOutcome bool) {
-	if p.RetryCount < r.maxSubmitRetries && r.store != nil {
+	next, stopping := p.RetryCount+1, r.Stopping()
+	if stopping {
+		next = p.RetryCount // the stop ended it: not an attempt that counts
+	}
+	if (p.RetryCount < r.maxSubmitRetries || stopping) && r.store != nil {
 		err := r.store.EnqueueSubmitRetry(&PendingSubmit{
 			GwMsgID:    p.GwMsgID,
 			ConnID:     p.ConnID,
 			MSISDN:     p.MSISDN,
 			SourceAddr: p.SourceAddr,
 			RawBody:    p.RawBody,
-			RetryCount: p.RetryCount + 1,
+			RetryCount: next,
 			EnqueuedAt: time.Now().Add(r.submitRetryDelay), // when it is due
 		})
 		if err == nil {
 			_ = r.store.UpdateMessageLog(p.GwMsgID, func(e *MessageLogEntry) { e.Reason = reason })
 			r.logger.Debug("submit queued for retry",
 				zap.String("gw_msg_id", p.GwMsgID),
-				zap.Int("retry", p.RetryCount+1),
+				zap.Int("retry", next),
 				zap.Int("max", r.maxSubmitRetries),
 			)
 			return

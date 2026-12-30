@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -197,8 +198,9 @@ func run(stop context.Context, cfg gateway.Config, logger *zap.Logger) error {
 			zap.Strings("pools_created", res.PoolsCreated), zap.Strings("mt_routes", res.MTRoutes),
 			zap.Strings("devices", res.Devices))
 	}
-	defer router.StopDeliveries() // after the pools are closed, before the store is
-	defer poolManager.Close()
+	defer router.StopDeliveries()                  // after the pools are closed, before the store is
+	closePools := sync.OnceFunc(poolManager.Close) // a second call waits for the first
+	defer closePools()
 
 	// MT routes only steer submits, which arrive once the listener is open.
 	// They are loaded after the bootstrap, which can add some.
@@ -385,7 +387,7 @@ func run(stop context.Context, cfg gateway.Config, logger *zap.Logger) error {
 	settle := func() {
 		done := make(chan struct{})
 		go func() {
-			poolManager.Close()
+			closePools()
 			router.StopDeliveries()
 			close(done)
 		}()

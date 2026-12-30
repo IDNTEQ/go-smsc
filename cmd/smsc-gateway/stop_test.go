@@ -309,6 +309,31 @@ func TestStopLetsDeliveriesFinish(t *testing.T) {
 	}
 }
 
+// The window has room for 2. What waits for room does not go out during the
+// drain, although the responses make room; it goes out after the restart.
+func TestStopDoesNotStartDeliveries(t *testing.T) {
+	hop := newNextHop(t, 1500*time.Millisecond)
+	p := newProcess(t, hop, 30, 2)
+	p.start()
+	a := p.bind("a")
+	for i := range 5 {
+		a.submit(fmt.Sprintf("49160000%02d", i))
+	}
+	waitUntil(t, "the window is full", func() bool { n, _ := hop.count(); return n == 2 })
+	p.signal()
+	p.exit(10 * time.Second)
+	if n, _ := hop.count(); n != 2 {
+		t.Fatalf("%d messages went out, 2 were with the next hop\n%s", n, p.log())
+	}
+	hop.setDelay(0)
+	p.start()
+	waitUntil(t, "the others go out", func() bool { n, _ := hop.count(); return n == 5 })
+	time.Sleep(3 * time.Second)
+	if n, copies := hop.count(); n != 5 || copies != 5 {
+		t.Fatalf("%d messages, %d copies", n, copies)
+	}
+}
+
 // A signal during the start ends it, also while a pool is connecting.
 func TestStopDuringTheStart(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0") // takes connections, never answers a bind

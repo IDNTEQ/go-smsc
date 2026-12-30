@@ -35,6 +35,7 @@ type Pool struct {
 	mu         sync.RWMutex
 
 	ctx    context.Context // cancelled by Close
+	noMore atomic.Bool     // StopSending
 	cancel context.CancelFunc
 	loops  sync.WaitGroup // the reconnect loops
 }
@@ -164,7 +165,7 @@ func (p *Pool) Submit(req *SubmitRequest) (*SubmitResponse, error) {
 	numConns := uint64(len(conns))
 	deadline := time.Now().Add(p.poolConfig.SubmitTimeout)
 
-	for {
+	for !p.noMore.Load() {
 		// Try each connection starting from the round-robin position.
 		start := atomic.AddUint64(&p.nextConn, 1)
 		for i := uint64(0); i < numConns; i++ {
@@ -209,7 +210,7 @@ func (p *Pool) SubmitRaw(body []byte) (*SubmitResponse, error) {
 	numConns := uint64(len(conns))
 	deadline := time.Now().Add(p.poolConfig.SubmitTimeout)
 
-	for {
+	for !p.noMore.Load() {
 		start := atomic.AddUint64(&p.nextConn, 1)
 		for i := uint64(0); i < numConns; i++ {
 			idx := (start + i) % numConns
@@ -238,6 +239,10 @@ func (p *Pool) SubmitRaw(body []byte) (*SubmitResponse, error) {
 
 	return nil, fmt.Errorf("no bound connections with available window capacity")
 }
+
+// StopSending makes every submit that is not on the wire yet fail, also those
+// that wait for window room. Those sent still get their responses.
+func (p *Pool) StopSending() { p.noMore.Store(true) }
 
 // Close shuts down the pool: stops the reconnect loops (an attempt in progress
 // is cancelled) and waits for them, then closes all client connections.
