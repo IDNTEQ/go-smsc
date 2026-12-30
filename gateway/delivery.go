@@ -194,6 +194,7 @@ func (r *Router) deliverSouth(sub Submitter, pol *DeliveryPolicy, p *PendingSubm
 		r.giveUp(p, "EXPIRED", p.LastError, "validity period over")
 		return
 	}
+	defer r.handing(p)()
 	start := r.startAttempt(p.MSISDN)
 	sent := *p
 	sent.Sent = true
@@ -220,6 +221,11 @@ func (r *Router) deliverSouth(sub Submitter, pol *DeliveryPolicy, p *PendingSubm
 	defer release()
 	_ = r.metrics.Stage.attempt(resp, err, !pol.ReceiptLater, path) // back-pressure is outcomeThrottled below
 	result, se := deliveryOutcome(resp, err)
+	if err != nil && result == outcomeTemporary && r.Stopping() {
+		r.endAttempt(p.MSISDN, start)
+		r.putBack(p)
+		return
+	}
 
 	if result == outcomeDelivered {
 		r.endAttempt(p.MSISDN, start)
@@ -691,7 +697,10 @@ type deliveryState struct {
 	stateMu         sync.Mutex
 	deliveryWorkers int
 	stopped         bool
-	deliveries      sync.WaitGroup
-	handsets        map[string]*handset // by waitKeyDigits
-	retrying        int                 // handsets with retrying set
+
+	southMu    sync.Mutex
+	south      map[*PendingSubmit]handedOver // what is with a pool now (shutdown.go)
+	deliveries sync.WaitGroup
+	handsets   map[string]*handset // by waitKeyDigits
+	retrying   int                 // handsets with retrying set
 }

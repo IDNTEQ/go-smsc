@@ -2,6 +2,13 @@
 
 ## Unreleased (0.6.0)
 
+### Stopping
+
+- A stop waits up to 60 s (`GW_DRAIN_TIMEOUT_SEC`, was 10) for messages that are with a next hop, for REST and retried ones
+  too, and logs at the limit which clients and pools still had some. What is not with a next hop yet stays stored and goes
+  out after the restart. A second signal exits at once. Set Docker's stop timeout to 75 s.
+- Library: `Router.Drain`, `Router.InProgress` and `Server.StopAccepting`; `Server.Stop` no longer waits.
+
 ### 5G service based SMS
 
 - go-smsc can be the SMS-GMSC and SMS-IWMSC of a 5G core (TS 23.540, Release 18): the built-in

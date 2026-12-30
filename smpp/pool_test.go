@@ -164,3 +164,35 @@ func TestPoolConnectionLostDuringRateWait(t *testing.T) {
 		t.Error("the place on the lost connection was not given back")
 	}
 }
+
+// StopSending ends the waits for room and for the rate at once; what was sent
+// still gets its answer.
+func TestPoolStopSending(t *testing.T) {
+	for name, cfg := range map[string]PoolConfig{
+		"window": {Connections: 1, WindowSize: 1},
+		"rate":   {Connections: 1, WindowSize: 10, MaxTPS: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := testPool(t, cfg, 300*time.Millisecond)
+			sent, waits := make(chan error, 1), make(chan error, 1)
+			go func() { _, err := p.SubmitRaw([]byte("x")); sent <- err }()
+			waitFor(t, "the first submit on its way", func() bool { return p.Stats().InFlight == 1 })
+			go func() { _, err := p.SubmitRaw([]byte("x")); waits <- err }()
+			waitFor(t, "the second submit to wait", func() bool { st := p.Stats(); return st.WaitingRate+st.WaitingWindow == 1 })
+			start := time.Now()
+			p.StopSending()
+			if err := <-waits; err == nil {
+				t.Error("the waiting submit went out")
+			}
+			if d := time.Since(start); d > 200*time.Millisecond {
+				t.Errorf("the wait ended after %s", d)
+			}
+			if err := <-sent; err != nil {
+				t.Errorf("the submit on its way: %v", err)
+			}
+			if _, err := p.Reserve(); err == nil {
+				t.Error("a new submit got a place")
+			}
+		})
+	}
+}

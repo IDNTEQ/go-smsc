@@ -2,6 +2,7 @@ package smpp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -41,6 +42,9 @@ type Pool struct {
 	ctx    context.Context // cancelled by Close
 	cancel context.CancelFunc
 	loops  sync.WaitGroup // the reconnect loops
+
+	sending context.Context // cancelled by StopSending and Close
+	noMore  context.CancelFunc
 }
 
 type poolConn struct {
@@ -94,6 +98,7 @@ func NewPool(smppConfig Config, poolConfig PoolConfig, handler DeliverHandler, l
 		p.pace = pacer{gap: time.Second / time.Duration(poolConfig.MaxTPS), turn: make(chan struct{}, 1)}
 	}
 	p.ctx, p.cancel = context.WithCancel(context.Background())
+	p.sending, p.noMore = context.WithCancel(p.ctx)
 	return p
 }
 
@@ -160,6 +165,8 @@ func (p *Pool) Connect(ctx context.Context) error {
 	return nil
 }
 
+var errStopped = errors.New("the pool sends no more: it is closed or stopping")
+
 // Submit sends an SMS on the next connection with room in its window and waits
 // for the response. If every window is full it waits up to SubmitTimeout.
 func (p *Pool) Submit(req *SubmitRequest) (*SubmitResponse, error) {
@@ -197,6 +204,9 @@ func (p *Pool) Reserve() (*Slot, error) {
 	if len(conns) == 0 {
 		return nil, fmt.Errorf("pool not connected")
 	}
+	if p.sending.Err() != nil {
+		return nil, errStopped
+	}
 	s := p.tryReserve(conns)
 	for {
 		if s == nil {
@@ -210,7 +220,7 @@ func (p *Pool) Reserve() (*Slot, error) {
 		}
 		if !p.awaitTurn() {
 			s.Release()
-			return nil, fmt.Errorf("pool closed")
+			return nil, errStopped
 		}
 		if s.conn.client.IsBound() {
 			return s, nil
@@ -256,7 +266,7 @@ func (p *Pool) awaitSlot(conns []*poolConn) *Slot {
 		select {
 		case <-p.freed:
 		case <-check.C:
-		case <-p.ctx.Done():
+		case <-p.sending.Done():
 			return nil
 		case <-deadline.C:
 			return nil
@@ -275,6 +285,9 @@ func (s *Slot) SubmitRaw(body []byte) (*SubmitResponse, error) {
 
 func (s *Slot) send(f func(*Client) (*SubmitResponse, error)) (*SubmitResponse, error) {
 	defer s.Release()
+	if s.p.sending.Err() != nil {
+		return nil, errStopped
+	}
 	s.p.stats.inFlight.Add(1)
 	defer s.p.stats.inFlight.Add(-1)
 	return f(s.conn.client)
@@ -290,7 +303,7 @@ func (s *Slot) Release() {
 }
 
 // awaitTurn waits until the next submit may go under MaxTPS; false when the
-// pool is closed.
+// pool sends no more.
 func (p *Pool) awaitTurn() bool {
 	if p.pace.gap == 0 {
 		return true
@@ -314,7 +327,7 @@ func (p *Pool) awaitTurn() bool {
 		wait()
 		select {
 		case p.pace.turn <- struct{}{}:
-		case <-p.ctx.Done():
+		case <-p.sending.Done():
 			return false
 		}
 	}
@@ -325,10 +338,10 @@ func (p *Pool) awaitTurn() bool {
 		defer t.Stop()
 		select {
 		case <-t.C:
-		case <-p.ctx.Done():
+		case <-p.sending.Done():
 		}
 	}
-	return p.ctx.Err() == nil
+	return p.sending.Err() == nil
 }
 
 // pacer spaces submits evenly: gap apart, no bursts after a pause. An SMSC
@@ -382,6 +395,10 @@ func (p *Pool) Stats() PoolStats {
 		WaitingWindow: int(p.stats.waitingWindow.Load()), WaitingRate: int(p.stats.waitingRate.Load()),
 		WindowWaits: p.stats.windowWaits.Load(), RateWaits: p.stats.rateWaits.Load()}
 }
+
+// StopSending makes every submit that is not on the wire yet fail, also those
+// that wait for room in a window or for their turn under MaxTPS. Those sent still get their responses.
+func (p *Pool) StopSending() { p.noMore() }
 
 // Close shuts down the pool: stops the reconnect loops (an attempt in progress
 // is cancelled) and waits for them, then closes all client connections.

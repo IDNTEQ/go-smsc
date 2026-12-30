@@ -116,13 +116,37 @@ the route to it:
 
 ```bash
 docker build -f cmd/smsc-gateway/Dockerfile -t smsc-gateway .
-docker run -p 2776:2776 -p 8080:8080 -p 9090:9090 \
+docker run --stop-timeout 75 -p 2776:2776 -p 8080:8080 -p 9090:9090 \
   -v smsc-data:/data -e GW_DATA_DIR=/data \
   -v "$PWD/bootstrap.json:/etc/smsc/bootstrap.json:ro" -e GW_BOOTSTRAP_FILE=/etc/smsc/bootstrap.json \
   -e SMSC_PASSWORD=secret \
   -e GW_BOOTSTRAP_CLIENTS=esme1:its-password \
   smsc-gateway
 ```
+
+### Stopping
+
+On SIGTERM or SIGINT the gateway takes no new messages (`submit_sm` gets `ESME_RSYSERR`, REST gets 503) and hands no more to
+the next hops. Clients stay bound, so receipts and MO still reach them.
+
+- **With a next hop, no result yet:** the gateway waits, at most `GW_DRAIN_TIMEOUT_SEC` (60). One delivery through a protocol
+  gateway such as ss7-gateway takes up to 50 seconds.
+- **Not with a next hop yet:** they stay in the store and go out after the restart.
+- **At the limit** the log says for which clients and pools messages were still in progress, how many, and since when. For a
+  pool with `response_after_delivery` their outcome is unknown: the client gets an `UNKNOWN` receipt and they are not sent
+  again ([delivery retries](docs/delivery-retry.md)). A message for any other pool is sent again, as after any lost
+  connection.
+- **A second signal** ends the wait and exits at once. Everything is in the store.
+
+After the wait the gateway needs up to 15 seconds to close everything, and it must not be killed before that:
+
+| | Its limit | With the default of 60 |
+|---|---|---|
+| Docker | 10 s unless set | too short: `--stop-timeout 75`, or `stop_grace_period: 75s` as in [deploy/compose.yaml](deploy/compose.yaml) |
+| systemd | `TimeoutStopSec`, 90 s unless set | fits; set in [deploy/smsc-gateway.service](deploy/smsc-gateway.service) |
+| Kubernetes | `terminationGracePeriodSeconds`, 30 unless set | too short: 75 |
+
+A killed gateway loses nothing either, except the last 10 ms of accepted messages.
 
 ### Run from Source
 
@@ -177,7 +201,7 @@ CGO_ENABLED=0 go build -o smsc-gateway ./cmd/smsc-gateway
 - **Retry with backoff** — automatic retry for failed southbound submits
 - **Delivery retries** — schedule, alert-triggered retry and outcome handling for SMSCs without a message store ([docs/delivery-retry.md](docs/delivery-retry.md))
 - **Rate limiting** — per-connection TPS limits
-- **Graceful shutdown** — drain in-flight messages before stopping
+- **Graceful shutdown** — messages that are with a next hop finish, the others stay stored and go out after the restart ([stopping](#stopping))
 - **Device route** — a handset app with a SIM in a PC/SC reader acts as the SMSC for one MSISDN over a WebSocket (SMS-PP download, MO, BIP tunnel)
 - **5G service based SMS** — SMS-GMSC and SMS-IWMSC of a 5G core (TS 23.540): NRF registration and discovery, routing information from the UDM, MT to the IP-SM-GW or SMSF over HTTP/2, MO from them, alerts from the UDM; per subscriber with fallback to MAP or Diameter ([docs/5g.md](docs/5g.md))
 - **Delivery paths** — per route and prefix: SMPP to an SMSC, MAP via ss7-gateway, Diameter via the Diameter gateway (both SMPP 5.0 with answers after the delivery), the 5G core, the device route
@@ -249,6 +273,8 @@ func main() {
     defer server.Stop()
 
     <-ctx.Done()
+    server.StopAccepting()
+    router.Drain(time.Duration(cfg.DrainTimeoutSec)*time.Second, nil) // what is with a pool finishes
 }
 ```
 
@@ -366,7 +392,7 @@ version is set; the error names all of them at once, without their values.
 | `GW_BIND_FAIL_WINDOW` | `1m` | Window of `GW_BIND_FAIL_LIMIT` |
 | `GW_ENQUIRE_LINK_SEC` | `30` | Keep-alive interval for client connections |
 | `GW_IDLE_TIMEOUT_SEC` | `120` | Close idle connections after this |
-| `GW_DRAIN_TIMEOUT_SEC` | `10` | Graceful shutdown drain timeout |
+| `GW_DRAIN_TIMEOUT_SEC` | `60` | How long a stop waits for messages that are with a next hop ([stopping](#stopping)). Docker and systemd must wait 15 s longer |
 | `GW_DEVICE_ADDR` | | Device listener address(es), comma-separated (empty = off) |
 | `GW_DEVICE_TLS_CERT`, `GW_DEVICE_TLS_KEY` | | Device listener TLS |
 | `GW_DEVICE_PLAINTEXT_CIDRS` | | Networks where `ws://` is allowed besides loopback |
