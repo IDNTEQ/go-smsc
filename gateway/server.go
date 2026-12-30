@@ -346,6 +346,13 @@ func (s *Server) GetConnection(connID string) *Connection {
 	return nil
 }
 
+// canReceive reports whether a client has a session that can receive.
+func (s *Server) canReceive(connID string) bool {
+	s.connMu.RLock()
+	defer s.connMu.RUnlock()
+	return slices.ContainsFunc(s.conns[connID], (*Connection).receives)
+}
+
 // receiver returns the next session of a client that can receive, in turn.
 func (s *Server) receiver(connID string) *Connection {
 	s.connMu.RLock()
