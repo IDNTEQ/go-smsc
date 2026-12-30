@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -35,10 +36,45 @@ type ClientOptions struct {
 
 // Client sends SBI requests over HTTP/2: with TLS (ALPN h2) to https:// URIs
 // and with prior knowledge (h2c) to http:// URIs (TS 29.500 5.2, 5.3).
+//
+// Requests to a peer share connections, streamsPerConnection on each: the next
+// connection is opened when the earlier ones carry that many. A peer that
+// allows fewer streams makes the requests wait for one.
 type Client struct {
-	hc      *http.Client
+	newHTTP func() *http.Client
 	timeout time.Duration
 	tokens  atomic.Pointer[TokenSource]
+
+	mu    sync.Mutex
+	conns []*http.Client   // each holds one connection per peer
+	used  map[string][]int // requests in progress by scheme and host, per member of conns
+}
+
+// streamsPerConnection is the number of concurrent streams RFC 9113 6.5.2
+// recommends every server to allow at least.
+const streamsPerConnection = 100
+
+// take returns the client for the next request to a peer: the first one with
+// room on its connection. Call release when the request has ended.
+func (c *Client) take(peer string) (hc *http.Client, release func()) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	used := c.used[peer]
+	i := slices.IndexFunc(used, func(n int) bool { return n < streamsPerConnection })
+	if i < 0 {
+		i = len(used)
+		used = append(used, 0)
+		c.used[peer] = used
+		if i == len(c.conns) {
+			c.conns = append(c.conns, c.newHTTP())
+		}
+	}
+	used[i]++
+	return c.conns[i], func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		c.used[peer][i]--
+	}
 }
 
 // NewClient returns a Client.
@@ -52,34 +88,41 @@ func NewClient(o ClientOptions) *Client {
 	var p http.Protocols
 	p.SetHTTP2(true)
 	p.SetUnencryptedHTTP2(true)
+	return &Client{timeout: o.Timeout, used: map[string][]int{}, newHTTP: func() *http.Client { return newHTTPClient(o, &p) }}
+}
+
+// newHTTPClient returns a client that keeps one connection to each peer.
+func newHTTPClient(o ClientOptions, p *http.Protocols) *http.Client {
 	tr := &http.Transport{
-		Protocols:           &p,
+		Protocols: p,
+		// One connection: requests at the same time wait for it instead of
+		// opening one each, and past the peer's limit they wait for a stream.
+		MaxConnsPerHost: 1,
+		HTTP2: &http.HTTP2Config{StrictMaxConcurrentRequests: true,
+			SendPingTimeout: time.Minute, PingTimeout: 15 * time.Second}, // a dead connection is noticed
 		TLSClientConfig:     o.TLS,
 		DialContext:         (&net.Dialer{Timeout: o.DialTimeout, KeepAlive: 30 * time.Second}).DialContext,
 		TLSHandshakeTimeout: o.DialTimeout,
 		IdleConnTimeout:     90 * time.Second,
-		MaxIdleConnsPerHost: 4,
+		MaxIdleConnsPerHost: 1,
 		ForceAttemptHTTP2:   true,
 	}
 	if tr.TLSClientConfig != nil {
 		tr.TLSClientConfig = tr.TLSClientConfig.Clone()
 	}
-	return &Client{
-		hc: &http.Client{
-			Transport: tr,
-			// 307/308 from an SCP or an NF set are followed with the same
-			// method and body (ES3XX, TS 29.500 6.10.9).
-			CheckRedirect: func(req *http.Request, via []*http.Request) error {
-				if len(via) >= 3 {
-					return errors.New("more than 3 redirections")
-				}
-				if via[0].URL.Scheme == "https" && req.URL.Scheme != "https" {
-					return errors.New("redirection from https to " + req.URL.Scheme + " refused")
-				}
-				return nil
-			},
+	return &http.Client{
+		Transport: tr,
+		// 307/308 from an SCP or an NF set are followed with the same
+		// method and body (ES3XX, TS 29.500 6.10.9).
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 3 {
+				return errors.New("more than 3 redirections")
+			}
+			if via[0].URL.Scheme == "https" && req.URL.Scheme != "https" {
+				return errors.New("redirection from https to " + req.URL.Scheme + " refused")
+			}
+			return nil
 		},
-		timeout: o.Timeout,
 	}
 }
 
@@ -88,7 +131,13 @@ func NewClient(o ClientOptions) *Client {
 func (c *Client) SetTokens(ts *TokenSource) { c.tokens.Store(ts) }
 
 // CloseIdle closes idle connections.
-func (c *Client) CloseIdle() { c.hc.CloseIdleConnections() }
+func (c *Client) CloseIdle() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, hc := range c.conns {
+		hc.CloseIdleConnections()
+	}
+}
 
 // Request is one SBI request.
 type Request struct {
@@ -192,7 +241,9 @@ func (c *Client) do(ctx context.Context, r *Request, fresh bool) (*Response, err
 	if bearer != "" {
 		req.Header.Set("Authorization", "Bearer "+bearer)
 	}
-	hr, err := c.hc.Do(req)
+	hc, release := c.take(req.URL.Scheme + "://" + req.URL.Host)
+	defer release()
+	hr, err := hc.Do(req)
 	if err != nil {
 		return nil, &TransportError{Op: r.Op, Sent: sent.Load(), Err: err}
 	}
