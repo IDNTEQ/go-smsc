@@ -83,6 +83,11 @@
 - Configuration export and import: settings, accounts, pools, routes and filters as one JSON
   file, with passwords sealed under the gateway's secret key. An import is previewed as a list of
   changes and applied only if nothing changed since. New page Configuration (admin).
+- A message is charged once: two receipts for it at the same time wrote two delivery records. A
+  delivered message stays delivered, whatever comes later. CDRs keep their order when the clock
+  gives the same time twice (Windows).
+- An import preview is also out of date after a change of only a pool password; applying it
+  brought the old password back.
 - New role `billing` (go-smsc's own): sees the CDRs only.
 - REST submits are in the message log (account `rest-api`).
 

@@ -67,6 +67,10 @@ type CDRLog struct {
 
 	costMu sync.Mutex
 	costs  map[string]cachedCost
+
+	now    func() time.Time
+	timeMu sync.Mutex
+	last   time.Time // of the newest record
 }
 
 type cachedCost struct {
@@ -81,7 +85,21 @@ const costCacheTTL = 10 * time.Second
 // NewCDRLog returns the CDR log in store; cost gives an account's
 // cost_per_sms.
 func NewCDRLog(store *MessageStore, settings *SettingsStore, cost func(account string) float64) *CDRLog {
-	return &CDRLog{store: store, settings: settings, cost: cost, costs: map[string]cachedCost{}}
+	return &CDRLog{store: store, settings: settings, cost: cost, costs: map[string]cachedCost{}, now: time.Now}
+}
+
+// nextTime is the time of a new record: now, but always after the record
+// before. The records are kept in the order of their time, and a clock can
+// give the same time twice (on Windows it moves in steps).
+func (l *CDRLog) nextTime() time.Time {
+	l.timeMu.Lock()
+	defer l.timeMu.Unlock()
+	t := l.now().UTC().Round(0)
+	if !t.After(l.last) {
+		t = l.last.Add(1)
+	}
+	l.last = t
+	return t
 }
 
 // accountCost is cost(account), cached for costCacheTTL.
@@ -129,7 +147,7 @@ func (l *CDRLog) observe(prev string, e *MessageLogEntry) {
 		return
 	}
 	rec := CDR{
-		Time: time.Now().UTC(), Event: event, MsgID: e.GwMsgID, SmscMsgID: e.SmscMsgID,
+		Event: event, MsgID: e.GwMsgID, SmscMsgID: e.SmscMsgID,
 		Account: e.ConnID, Source: e.SourceAddr, Dest: e.DestAddr, Route: e.Route, Pool: e.Pool,
 		Outcome: outcome, Status: e.DLRStatus, Reason: e.Reason, SubmittedAt: e.CreatedAt.UTC(),
 	}
@@ -139,14 +157,12 @@ func (l *CDRLog) observe(prev string, e *MessageLogEntry) {
 	_ = l.Add(&rec)
 }
 
-// Add writes a record; ID is set here, Time when it is zero.
+// Add writes a record; its ID and Time are set here.
 func (l *CDRLog) Add(rec *CDR) error {
 	if l == nil || l.store == nil {
 		return nil
 	}
-	if rec.Time.IsZero() {
-		rec.Time = time.Now().UTC()
-	}
+	rec.Time = l.nextTime()
 	rec.ID = fmt.Sprintf("%020d:%s:%s", rec.Time.UnixNano(), rec.MsgID, rec.Event)
 	data, err := json.Marshal(rec)
 	if err != nil {
@@ -161,9 +177,11 @@ func (l *CDRLog) Prune() error {
 	if l == nil || l.store == nil {
 		return nil
 	}
-	days := l.settings.Get().CDRRetentionDays
-	cut := fmt.Sprintf("%s%020d", cdrPrefix, time.Now().Add(-time.Duration(days)*24*time.Hour).UnixNano())
-	return l.store.db.DeleteRange([]byte(cdrPrefix), []byte(cut), pebble.NoSync)
+	cut := prefixUpperBound([]byte(cdrPrefix))
+	if days := l.settings.Get().CDRRetentionDays; days > 0 {
+		cut = []byte(fmt.Sprintf("%s%020d", cdrPrefix, l.now().Add(-time.Duration(days)*24*time.Hour).UnixNano()))
+	}
+	return l.store.db.DeleteRange([]byte(cdrPrefix), cut, pebble.NoSync)
 }
 
 // CDRQuery selects records.

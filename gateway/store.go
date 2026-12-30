@@ -100,8 +100,14 @@ type MessageStore struct {
 	// Queues per account (queue_accounts.go).
 	accounts accountQueues
 
+	// recordMu serialises the changes of one message's log entry and REST
+	// status, by its gateway id: two receipts for a message, or a receipt and
+	// the submit's own result, must see each other's change.
+	recordMu [numShards]sync.Mutex
+
 	// logHook sees every message log entry that is written, with the status
-	// it had before ("" for a new entry); the CDRs come from it (cdr.go).
+	// it had before ("" for a new entry); the CDRs come from it (cdr.go). For
+	// an update it runs under the message's recordMu.
 	logHook atomic.Pointer[func(prev string, e *MessageLogEntry)]
 
 	unsynced atomic.Bool // there are writes for syncLoop
@@ -702,9 +708,33 @@ func (s *MessageStore) SetMessageStatus(st *MessageStatus) error {
 	return s.SetJSON("status:"+st.GwMsgID, st)
 }
 
+// lockRecord locks the log entry and the REST status of a message.
+func (s *MessageStore) lockRecord(gwMsgID string) *sync.Mutex {
+	mu := &s.recordMu[shardIndex(gwMsgID)]
+	mu.Lock()
+	return mu
+}
+
+// statusRank orders the statuses of a message. A status never goes back: a
+// message that was delivered (and charged for) stays delivered, whatever comes
+// later, e.g. a second receipt or the submit's own late result.
+func statusRank(status string) int {
+	switch status {
+	case "forwarded":
+		return 1
+	case "failed":
+		return 2
+	case "delivered", "rejected":
+		return 3
+	}
+	return 0 // accepted, waiting
+}
+
 // UpdateMessageStatus changes the lifecycle fields of a status record and
-// keeps the rest (from, reference). A missing record is created.
+// keeps the rest (from, reference). A missing record is created. An update
+// that would take the status back (statusRank) is left out.
 func (s *MessageStore) UpdateMessageStatus(gwMsgID string, update func(*MessageStatus)) error {
+	defer s.lockRecord(gwMsgID).Unlock()
 	st, err := s.GetMessageStatus(gwMsgID)
 	if err != nil {
 		return err
@@ -712,7 +742,11 @@ func (s *MessageStore) UpdateMessageStatus(gwMsgID string, update func(*MessageS
 	if st == nil {
 		st = &MessageStatus{GwMsgID: gwMsgID}
 	}
+	prev := statusRank(st.Status)
 	update(st)
+	if statusRank(st.Status) < prev {
+		return nil
+	}
 	st.UpdatedAt = time.Now()
 	return s.SetMessageStatus(st)
 }
@@ -788,8 +822,10 @@ func (s *MessageStore) LogMessage(entry *MessageLogEntry) error {
 func (s *MessageStore) SetLogHook(h func(prev string, e *MessageLogEntry)) { s.logHook.Store(&h) }
 
 // UpdateMessageLog looks up a log entry by gwMsgID via the secondary index,
-// applies the updater function, and saves the entry back.
+// applies the updater function, and saves the entry back. An update that would
+// take the status back (statusRank) is left out.
 func (s *MessageStore) UpdateMessageLog(gwMsgID string, updater func(*MessageLogEntry)) error {
+	defer s.lockRecord(gwMsgID).Unlock()
 	// Lookup the log key via secondary index.
 	idxKey := []byte("logidx:" + gwMsgID)
 	logKeyBytes, closer, err := s.db.Get(idxKey)
@@ -822,6 +858,9 @@ func (s *MessageStore) UpdateMessageLog(gwMsgID string, updater func(*MessageLog
 
 	prev := entry.Status
 	updater(&entry)
+	if statusRank(entry.Status) < statusRank(prev) {
+		return nil
+	}
 	entry.UpdatedAt = time.Now()
 
 	newData, err := json.Marshal(&entry)

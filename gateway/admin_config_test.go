@@ -210,3 +210,22 @@ func TestConfig_ImportErrors(t *testing.T) {
 		t.Errorf("apply with errors: %d", code)
 	}
 }
+
+// A password changed after the preview makes the preview out of date, though
+// nothing else differs: applying it would bring the old password back.
+func TestConfig_PasswordChangeMakesThePreviewStale(t *testing.T) {
+	ts, h, port := configStack(t)
+	_, cf := exportConfig(t, ts, h)
+	cf.Settings.CDRRetentionDays++
+	p := preview(t, ts, h, cf)
+	change := fmt.Sprintf(`{"host":"127.0.0.1","port":%d,"system_id":"test","password":"pool-secret-4","connections":1}`, port)
+	if rr := do(ts.mux, "PUT", "/admin/api/pools/net", change, h); rr.Code != http.StatusOK {
+		t.Fatalf("%d %s", rr.Code, rr.Body.String())
+	}
+	if code, body := applyConfig(ts, h, cf, p.Base); code != http.StatusConflict {
+		t.Errorf("apply after a password change: %d %s", code, body)
+	}
+	if got := ts.poolManager.GetConfig("net").Password; got != "pool-secret-4" {
+		t.Errorf("the old pool password is back: %q", got)
+	}
+}
