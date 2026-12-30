@@ -118,6 +118,10 @@ func TestLaneOfARemovedPool(t *testing.T) {
 	for name, stop := range map[string]func(*Router, *stuckSubmitter) error{
 		"removed": func(r *Router, _ *stuckSubmitter) error { return r.poolManager.Remove("stuck") },
 		"down":    func(_ *Router, s *stuckSubmitter) error { s.down.Store(true); return nil },
+		"no longer in the route": func(r *Router, _ *stuckSubmitter) error {
+			r.SetMTRoutes([]*MTRoute{{Prefix: "991", Strategy: "failover", Pools: []RoutePool{{Name: "south"}}}})
+			return nil
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			r, stuck, good := twoHops(t, Config{ForwardQueueSize: 100})

@@ -244,8 +244,9 @@ func (r *Router) laneWorker(l *lane) {
 				}
 			}
 			r.run(t, func(t forwardTask) bool {
-				if cur, ok := r.poolManager.GetSubmitter(l.name); !ok || cur != l.sub || !l.sub.IsHealthy() {
-					return r.route(t) // the pool went down or changed while the message waited
+				cur, ok := r.poolManager.GetSubmitter(l.name)
+				if !ok || cur != l.sub || !l.sub.IsHealthy() || !r.mtRoutes.leadsTo(t.msg.MSISDN, l.name) {
+					return r.route(t) // the pool or the route changed while the message waited
 				}
 				t.msg.inLane = true
 				r.send(l.sub, l.pol, t.msg)
