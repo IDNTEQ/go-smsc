@@ -142,6 +142,9 @@ with 100 and 100 ms, 1,000 messages/s per connection), `bind_mode` (`transceiver
 `source_addr_npi`, `tls_enabled`, and the settings of
 [docs/delivery-retry.md](docs/delivery-retry.md).
 
+A pool whose SMSC cannot be reached at start is tried again every 5 seconds, whether it comes from the
+store or from the file. Until it connects it is listed as down and can be edited or deleted.
+
 A gateway without pools or MT routes starts, connects to nothing and waits for an admin to add them.
 The log has a warning, the dashboard a notice, and `GET /admin/api/stats` lists what is missing in
 `setup`. A message that no MT route matches, or whose pools are all down, gets a failure receipt

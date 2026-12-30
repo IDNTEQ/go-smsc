@@ -22,6 +22,7 @@ type Connection struct {
 	BindMode  smpp.BindMode // bind mode negotiated during bind
 	conn      net.Conn
 	writeMu   sync.Mutex
+	writeWait time.Duration // how long a write may take
 	bound     bool
 	seqNum    atomic.Uint32
 	createdAt time.Time
@@ -62,6 +63,7 @@ func NewConnection(id string, conn net.Conn, logger *zap.Logger) *Connection {
 	c := &Connection{
 		ID:        id,
 		conn:      conn,
+		writeWait: 10 * time.Second,
 		createdAt: time.Now(),
 		logger:    logger.With(zap.String("conn_id", id)),
 	}
@@ -348,12 +350,19 @@ func (c *Connection) ResolveDeliverResp(seqNum uint32, status uint32) {
 	}
 }
 
-// WritePDU encodes and writes a PDU to the engine, serialized via mutex.
+// WritePDU encodes and writes a PDU to the engine, serialized via mutex. An
+// engine that does not read for writeWait loses its session: part of the PDU
+// may be on the wire, and the writer (a receipt worker of a southbound session,
+// for one) must not wait for it forever.
 func (c *Connection) WritePDU(pdu *smpp.PDU) error {
 	data := smpp.EncodePDU(pdu)
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
+	_ = c.conn.SetWriteDeadline(time.Now().Add(c.writeWait))
 	_, err := c.conn.Write(data)
+	if err != nil {
+		_ = c.conn.Close()
+	}
 	return err
 }
 

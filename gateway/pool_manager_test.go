@@ -3,6 +3,8 @@ package gateway
 import (
 	"context"
 	"net"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -489,5 +491,141 @@ func TestReplaceAndRemove_ClosePools(t *testing.T) {
 	}
 	if _, ok := pm.GetSubmitter("p1"); ok {
 		t.Fatal("the removed pool came back")
+	}
+}
+
+// silentSMSC accepts connections and never answers the bind.
+func silentSMSC(t *testing.T) (port int, dialled <-chan struct{}) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	ch := make(chan struct{}, 10)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			t.Cleanup(func() { _ = c.Close() })
+			ch <- struct{}{}
+		}
+	}()
+	return ln.Addr().(*net.TCPAddr).Port, ch
+}
+
+// While a pool waits for its SMSC to answer the bind, the other pools can be
+// used, and the manager can be closed.
+func TestAdd_DoesNotHoldUpOtherPools(t *testing.T) {
+	pm := NewPoolManager(newTestHandler(), zaptest.NewLogger(t))
+	t.Cleanup(pm.Close)
+	port, dialled := silentSMSC(t)
+	if err := pm.AddSubmitter("other", &countingSubmitter{}); err != nil {
+		t.Fatal(err)
+	}
+	cfg := func() *SouthboundPoolConfig {
+		return &SouthboundPoolConfig{Name: "silent", Host: "127.0.0.1", Port: port, SystemID: "a", Connections: 1}
+	}
+	added := make(chan error, 1)
+	go func() { added <- pm.Add(context.Background(), cfg()) }()
+	<-dialled
+	used := make(chan struct{})
+	go func() {
+		defer close(used)
+		if _, ok := pm.GetSubmitter("other"); !ok || !pm.Health("other").Healthy || len(pm.Names()) != 1 {
+			t.Error("the other pool is not there")
+		}
+		if err := pm.Add(context.Background(), cfg()); err == nil || !strings.Contains(err.Error(), "already exists") {
+			t.Errorf("a second pool of the name: %v", err)
+		}
+		pm.Close()
+	}()
+	select {
+	case <-used:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the manager is locked while a pool connects")
+	}
+	if err := <-added; err == nil {
+		t.Error("the pool was added to a closed manager")
+	}
+}
+
+// A pool added with AddRetrying whose SMSC is down is there, but down, and
+// connects when the SMSC is up. Deleted or changed meanwhile, it does not come
+// back.
+func TestAddRetrying(t *testing.T) {
+	pm := NewPoolManager(newTestHandler(), zaptest.NewLogger(t))
+	pm.retry = 20 * time.Millisecond
+	t.Cleanup(pm.Close)
+	ctx := context.Background()
+	down := freePort(t)
+	add := func(name string, connected func()) {
+		t.Helper()
+		up, err := pm.AddRetrying(ctx, &SouthboundPoolConfig{Name: name, Host: "127.0.0.1", Port: down, SystemID: "a",
+			Connections: 1, ResponseAfterDelivery: true}, connected)
+		if err != nil || up {
+			t.Fatalf("%s: up %v, %v", name, up, err)
+		}
+	}
+	var saved atomic.Int32
+	add("net", func() { saved.Add(1) })
+	add("deleted", func() { t.Error("the deleted pool connected") })
+	add("changed", func() { t.Error("the old settings of the changed pool connected") })
+
+	if h := pm.Health("net"); h.Healthy || pm.GetConfig("net") == nil || pm.Policy("net") == nil {
+		t.Errorf("waiting pool: %+v", h)
+	}
+	if list := pm.ListWithHealth(); len(list) != 3 || list[2].Name != "net" || list[2].Port != down || list[2].Healthy || len(pm.AllHealth()) != 3 {
+		t.Errorf("list: %+v", list)
+	}
+	if err := pm.Add(ctx, &SouthboundPoolConfig{Name: "net", Host: "127.0.0.1", Port: down}); err == nil || !strings.Contains(err.Error(), "already exists") {
+		t.Errorf("a second pool of the name: %v", err)
+	}
+	if err := pm.Remove("deleted"); err != nil {
+		t.Error(err)
+	}
+	up, stopSMSC := startTestSMSC(t)
+	t.Cleanup(stopSMSC)
+	if err := pm.Replace(ctx, &SouthboundPoolConfig{Name: "changed", Host: "127.0.0.1", Port: up, SystemID: "a", Connections: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if !pm.Health("changed").Healthy {
+		t.Error("the changed pool is not connected")
+	}
+
+	srv := mocksmsc.NewServer(mocksmsc.Config{Port: down}, zaptest.NewLogger(t))
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(srv.Stop)
+	waitUntil(t, "the waiting pool connects", func() bool { return pm.Health("net").Healthy })
+	time.Sleep(100 * time.Millisecond)
+	if n := saved.Load(); n != 1 {
+		t.Errorf("connected ran %d times", n)
+	}
+	if got := strings.Join(pm.Names(), " "); got != "changed net" || pm.GetConfig("changed").Port != up {
+		t.Errorf("pools: %s", got)
+	}
+	if _, err := pm.AddRetrying(ctx, &SouthboundPoolConfig{Name: "bad"}, nil); err == nil {
+		t.Error("a pool without a host was added")
+	}
+
+	// A submitter that is not a pool keeps its name, and a pool keeps its.
+	own := &countingSubmitter{}
+	if err := pm.AddSubmitter("own", own); err != nil {
+		t.Fatal(err)
+	}
+	for _, port := range []int{up, freePort(t)} {
+		if _, err := pm.AddRetrying(ctx, &SouthboundPoolConfig{Name: "own", Host: "127.0.0.1", Port: port, Connections: 1}, nil); err == nil {
+			t.Error("a pool took the name of a submitter")
+		}
+	}
+	if s, _ := pm.GetSubmitter("own"); s != own || pm.GetConfig("own") != nil {
+		t.Error("the submitter is gone")
+	}
+	if err := pm.AddSubmitter("net", own); err == nil {
+		t.Error("a submitter took the name of a pool")
 	}
 }

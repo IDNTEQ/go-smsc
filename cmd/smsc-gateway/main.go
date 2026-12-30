@@ -115,17 +115,15 @@ func run(ctx context.Context, cfg gateway.Config, logger *zap.Logger) error {
 	}
 	router.SetMORoutes(moRoutes)
 
-	// Load persisted pool configs from Pebble and connect each.
+	// Load persisted pool configs from Pebble and connect each; one that does
+	// not connect now is tried again in the background.
 	poolConfigs, err := routeConfig.LoadAllPoolConfigs()
 	if err != nil {
 		logger.Error("stored pools left out", zap.Error(err))
 	}
 	for _, pc := range poolConfigs {
-		if err := poolManager.Add(ctx, pc); err != nil {
-			logger.Warn("failed to load pool from config",
-				zap.String("pool", pc.Name),
-				zap.Error(err),
-			)
+		if _, err := poolManager.AddRetrying(ctx, pc, nil); err != nil {
+			logger.Error("stored pool left out", zap.String("pool", pc.Name), zap.Error(err))
 		}
 	}
 

@@ -2,11 +2,11 @@ package gateway
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
 	"slices"
-	"sort"
 	"sync"
 	"time"
 
@@ -93,20 +93,37 @@ type PoolHealth struct {
 // response_after_delivery.
 const defaultWindow = 100
 
+// poolRetryInterval is the wait between the attempts to connect a pool added
+// with AddRetrying.
+const poolRetryInterval = 5 * time.Second
+
 // PoolManager manages the named next hops: SMPP pools (with a configuration)
-// and the built-in ones.
+// and the built-in ones. mu is never held while a pool connects or closes:
+// every submit needs it.
 type PoolManager struct {
-	submitters map[string]Submitter
+	submitters map[string]Submitter // connected at least once
 	configs    map[string]*SouthboundPoolConfig
-	handler    smpp.DeliverHandler
-	logger     *zap.Logger
-	mu         sync.RWMutex
+	adding     map[string]bool         // names Add is connecting
+	waiting    map[string]*waitingPool // in configs, not connected yet (AddRetrying)
+
+	ctx     context.Context // ended by Close
+	cancel  context.CancelFunc
+	busy    sync.WaitGroup // connection attempts
+	retry   time.Duration
+	handler smpp.DeliverHandler
+	logger  *zap.Logger
+	mu      sync.RWMutex
 
 	onAlert func(*smpp.Alert)
 	onPool  func(slots int, pol *DeliveryPolicy) // a pool was added that can have slots messages in progress
 
 	// policies of built-in next hops that are not SMPP pools (the 5G module).
 	policies map[string]*DeliveryPolicy
+}
+
+// waitingPool is a pool that is tried again until it connects.
+type waitingPool struct {
+	cancel context.CancelFunc // ends the attempts
 }
 
 // Policy returns the delivery policy of the named pool, nil if it has none.
@@ -122,33 +139,157 @@ func (pm *PoolManager) Policy(name string) *DeliveryPolicy {
 // NewPoolManager creates a new PoolManager. The handler is shared across all
 // pools and receives DLR/MO deliver_sm PDUs from every southbound connection.
 func NewPoolManager(handler smpp.DeliverHandler, logger *zap.Logger) *PoolManager {
-	return &PoolManager{
+	pm := &PoolManager{
 		submitters: make(map[string]Submitter),
 		configs:    make(map[string]*SouthboundPoolConfig),
+		adding:     make(map[string]bool),
+		waiting:    make(map[string]*waitingPool),
 		policies:   make(map[string]*DeliveryPolicy),
 		handler:    handler,
 		logger:     logger,
+		retry:      poolRetryInterval,
 	}
+	pm.ctx, pm.cancel = context.WithCancel(context.Background())
+	return pm
+}
+
+// errClosing: the gateway stops.
+var errClosing = errors.New("the pool manager is closed")
+
+// startAttempt counts a connection attempt in, for Close to wait for. The
+// returned context ends with the manager. Hold pm.mu.
+func (pm *PoolManager) startAttempt(ctx context.Context) (context.Context, func(), error) {
+	if pm.ctx.Err() != nil {
+		return nil, nil, errClosing
+	}
+	pm.busy.Add(1)
+	ctx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(pm.ctx, cancel)
+	return ctx, func() { stop(); cancel(); pm.busy.Done() }, nil
 }
 
 // Add creates and connects a new named southbound pool.
 // Returns an error if the name is already taken or if all connections fail.
 func (pm *PoolManager) Add(ctx context.Context, cfg *SouthboundPoolConfig) error {
-	pm.mu.Lock()
-	defer pm.mu.Unlock()
+	return pm.add(ctx, cfg, nil)
+}
 
-	if reservedPool(cfg.Name) {
-		return fmt.Errorf("pool name %q is reserved for a built-in next hop", cfg.Name)
-	}
-	if _, exists := pm.submitters[cfg.Name]; exists {
-		return fmt.Errorf("pool %q already exists", cfg.Name)
-	}
-	pool, err := pm.connect(ctx, cfg)
+// add is Add; connected (may be nil) runs with pm.mu held just before the pool
+// is registered.
+func (pm *PoolManager) add(ctx context.Context, cfg *SouthboundPoolConfig, connected func()) error {
+	ctx, done, err := pm.reserve(ctx, cfg.Name)
 	if err != nil {
 		return err
 	}
-	pm.register(cfg, pool)
-	return nil
+	defer done()
+	pool, err := pm.connect(ctx, cfg)
+	pm.mu.Lock()
+	delete(pm.adding, cfg.Name)
+	if err == nil && pm.ctx.Err() != nil {
+		err = errClosing
+	}
+	if err == nil {
+		if connected != nil {
+			connected()
+		}
+		pm.register(cfg, pool)
+	}
+	pm.mu.Unlock()
+	if err != nil && pool != nil {
+		_ = pool.Close()
+	}
+	return err
+}
+
+// taken reports whether a next hop has the name: a pool, connected or not, or a
+// submitter that is not a pool. Hold pm.mu.
+func (pm *PoolManager) taken(name string) bool {
+	return pm.submitters[name] != nil || pm.configs[name] != nil || pm.adding[name]
+}
+
+// reserve takes a name for a pool that Add connects.
+func (pm *PoolManager) reserve(ctx context.Context, name string) (context.Context, func(), error) {
+	pm.mu.Lock()
+	defer pm.mu.Unlock()
+	if reservedPool(name) {
+		return nil, nil, fmt.Errorf("pool name %q is reserved for a built-in next hop", name)
+	}
+	if pm.taken(name) {
+		return nil, nil, fmt.Errorf("pool %q already exists", name)
+	}
+	ctx, done, err := pm.startAttempt(ctx)
+	if err == nil {
+		pm.adding[name] = true
+	}
+	return ctx, done, err
+}
+
+// AddRetrying adds a pool that is needed at start: one whose SMSC cannot be
+// reached now is there, but down, and is tried again in the background until it
+// connects, is replaced or removed, or ctx ends. connected (may be nil) runs
+// when the pool connects, before it takes messages and before a later change of
+// the pool; it must not call the PoolManager. up reports whether the pool is
+// connected already; an error means that it cannot be added at all.
+func (pm *PoolManager) AddRetrying(ctx context.Context, cfg *SouthboundPoolConfig, connected func()) (up bool, err error) {
+	if err := cfg.validate(); err != nil {
+		return false, err
+	}
+	cfg.setDefaults() // from here on others can read cfg
+	err = pm.add(ctx, cfg, connected)
+	if err == nil {
+		return true, nil
+	}
+	pm.mu.Lock()
+	defer pm.mu.Unlock()
+	if reservedPool(cfg.Name) || pm.taken(cfg.Name) {
+		return false, err
+	}
+	ctx, done, aerr := pm.startAttempt(ctx)
+	if aerr != nil {
+		return false, aerr
+	}
+	pm.logger.Warn("southbound pool not connected, trying again", zap.String("name", cfg.Name),
+		zap.Duration("every", pm.retry), zap.Error(err))
+	ctx, cancel := context.WithCancel(ctx)
+	w := &waitingPool{cancel: cancel}
+	pm.waiting[cfg.Name] = w
+	pm.configs[cfg.Name] = cfg
+	go func() {
+		defer done()
+		defer cancel()
+		pm.keepTrying(ctx, cfg, w, connected)
+	}()
+	return false, nil
+}
+
+// keepTrying connects a waiting pool until it succeeds or ctx ends.
+func (pm *PoolManager) keepTrying(ctx context.Context, cfg *SouthboundPoolConfig, w *waitingPool, connected func()) {
+	t := time.NewTicker(pm.retry)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		pool, err := pm.connect(ctx, cfg)
+		if err != nil {
+			continue // the pool logged why
+		}
+		pm.mu.Lock()
+		ours := pm.waiting[cfg.Name] == w // not replaced or removed meanwhile
+		if ours {
+			if connected != nil {
+				connected()
+			}
+			pm.register(cfg, pool)
+		}
+		pm.mu.Unlock()
+		if !ours {
+			_ = pool.Close()
+		}
+		return
+	}
 }
 
 // Replace connects a pool with the new configuration of an existing pool
@@ -157,12 +298,17 @@ func (pm *PoolManager) Add(ctx context.Context, cfg *SouthboundPoolConfig) error
 // running and the error is returned. If the pool was removed while the new
 // one connected, the new one is closed and the pool stays removed.
 func (pm *PoolManager) Replace(ctx context.Context, cfg *SouthboundPoolConfig) error {
-	pm.mu.RLock()
-	_, ok := pm.configs[cfg.Name]
-	pm.mu.RUnlock()
-	if !ok {
+	pm.mu.Lock()
+	if _, ok := pm.configs[cfg.Name]; !ok {
+		pm.mu.Unlock()
 		return fmt.Errorf("pool %q not found", cfg.Name)
 	}
+	ctx, done, err := pm.startAttempt(ctx)
+	pm.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	defer done()
 	pool, err := pm.connect(ctx, cfg)
 	if err != nil {
 		return err
@@ -205,11 +351,22 @@ func (cfg *SouthboundPoolConfig) validate() error {
 	return cfg.validatePath()
 }
 
+// setDefaults fills in the number of connections and the window.
+func (cfg *SouthboundPoolConfig) setDefaults() {
+	if cfg.Connections <= 0 {
+		cfg.Connections = 2
+	}
+	if cfg.WindowSize <= 0 {
+		cfg.WindowSize = defaultWindow
+	}
+}
+
 // connect builds and connects the SMPP pool of a configuration.
 func (pm *PoolManager) connect(ctx context.Context, cfg *SouthboundPoolConfig) (*smpp.Pool, error) {
 	if err := cfg.validate(); err != nil {
 		return nil, err
 	}
+	cfg.setDefaults()
 	pol := cfg.policy()
 	password := cfg.Password
 	if cfg.PasswordEnv != "" {
@@ -264,13 +421,6 @@ func (pm *PoolManager) connect(ctx context.Context, cfg *SouthboundPoolConfig) (
 		InterfaceVersion:      ifVersion,
 	}
 
-	if cfg.Connections <= 0 {
-		cfg.Connections = 2
-	}
-	if cfg.WindowSize <= 0 {
-		cfg.WindowSize = defaultWindow
-	}
-
 	poolCfg := smpp.PoolConfig{
 		Connections:      cfg.Connections,
 		WindowSize:       cfg.WindowSize,
@@ -286,8 +436,10 @@ func (pm *PoolManager) connect(ctx context.Context, cfg *SouthboundPoolConfig) (
 	return pool, nil
 }
 
-// register puts a connected pool under its name. Hold pm.mu.
+// register puts a connected pool under its name and ends the attempts to
+// connect it, if it was waiting. Hold pm.mu.
 func (pm *PoolManager) register(cfg *SouthboundPoolConfig, pool *smpp.Pool) {
+	pm.stopWaiting(cfg.Name)
 	pol := cfg.policy()
 	sub := NewSMPPSubmitter(pool)
 	sub.path = cfg.Path
@@ -305,12 +457,20 @@ func (pm *PoolManager) register(cfg *SouthboundPoolConfig, pool *smpp.Pool) {
 	)
 }
 
+// stopWaiting ends the attempts to connect a waiting pool. Hold pm.mu.
+func (pm *PoolManager) stopWaiting(name string) {
+	if w := pm.waiting[name]; w != nil {
+		w.cancel()
+		delete(pm.waiting, name)
+	}
+}
+
 // AddSubmitter registers a Submitter that is not an SMPP pool, such as the
 // device gateway under DevicePoolName.
 func (pm *PoolManager) AddSubmitter(name string, sub Submitter) error {
 	pm.mu.Lock()
 	defer pm.mu.Unlock()
-	if _, exists := pm.submitters[name]; exists {
+	if pm.taken(name) {
 		return fmt.Errorf("pool %q already exists", name)
 	}
 	pm.submitters[name] = sub
@@ -327,7 +487,7 @@ func (pm *PoolManager) AddPolicySubmitter(name string, sub Submitter, pol *Deliv
 	}
 	pm.mu.Lock()
 	defer pm.mu.Unlock()
-	if _, exists := pm.submitters[name]; exists {
+	if pm.taken(name) {
 		return fmt.Errorf("pool %q already exists", name)
 	}
 	pm.submitters[name] = sub
@@ -360,20 +520,22 @@ func (pm *PoolManager) Submitters() []Submitter {
 
 // Remove closes and removes the named pool. Returns an error if not found.
 func (pm *PoolManager) Remove(name string) error {
-	pm.mu.Lock()
-	defer pm.mu.Unlock()
-
 	if reservedPool(name) {
 		return fmt.Errorf("pool %q is a built-in next hop and cannot be removed", name)
 	}
-	sub, ok := pm.submitters[name]
-	if !ok {
+	pm.mu.Lock()
+	sub := pm.submitters[name]
+	if sub == nil && pm.waiting[name] == nil {
+		pm.mu.Unlock()
 		return fmt.Errorf("pool %q not found", name)
 	}
-
-	_ = sub.Close()
+	pm.stopWaiting(name)
 	delete(pm.submitters, name)
 	delete(pm.configs, name)
+	pm.mu.Unlock()
+	if sub != nil {
+		_ = sub.Close()
+	}
 	pm.logger.Info("southbound pool removed", zap.String("name", name))
 	return nil
 }
@@ -390,12 +552,16 @@ func (pm *PoolManager) Health(name string) PoolHealth {
 	return PoolHealth{Name: name, ActiveConnections: sub.ActiveConnections(), Healthy: sub.IsHealthy()}
 }
 
-// AllHealth returns the health status of every managed pool.
+// AllHealth returns the health status of every managed pool; one that is not
+// connected yet is unhealthy.
 func (pm *PoolManager) AllHealth() []PoolHealth {
 	pm.mu.RLock()
 	defer pm.mu.RUnlock()
 
-	result := make([]PoolHealth, 0, len(pm.submitters))
+	result := make([]PoolHealth, 0, len(pm.submitters)+len(pm.waiting))
+	for name := range pm.waiting {
+		result = append(result, PoolHealth{Name: name})
+	}
 	for name, sub := range pm.submitters {
 		result = append(result, PoolHealth{Name: name, ActiveConnections: sub.ActiveConnections(), Healthy: sub.IsHealthy()})
 	}
@@ -423,17 +589,15 @@ func (pm *PoolManager) ListWithHealth() []PoolListEntry {
 	pm.mu.RLock()
 	defer pm.mu.RUnlock()
 
-	result := make([]PoolListEntry, 0, len(pm.submitters))
+	names := pm.names()
+	result := make([]PoolListEntry, 0, len(names))
 
-	for name, sub := range pm.submitters {
-		cfg := pm.configs[name]
-		active := sub.ActiveConnections()
-		entry := PoolListEntry{
-			Name:              name,
-			ActiveConnections: active,
-			Healthy:           sub.IsHealthy(),
+	for _, name := range names {
+		entry := PoolListEntry{Name: name}
+		if sub := pm.submitters[name]; sub != nil {
+			entry.ActiveConnections, entry.Healthy = sub.ActiveConnections(), sub.IsHealthy()
 		}
-		if cfg != nil {
+		if cfg := pm.configs[name]; cfg != nil {
 			entry.Host = cfg.Host
 			entry.Port = cfg.Port
 			entry.SystemID = cfg.SystemID
@@ -445,10 +609,6 @@ func (pm *PoolManager) ListWithHealth() []PoolListEntry {
 		}
 		result = append(result, entry)
 	}
-
-	sort.Slice(result, func(i, j int) bool {
-		return result[i].Name < result[j].Name
-	})
 	return result
 }
 
@@ -474,26 +634,37 @@ func (pm *PoolManager) GetConfig(name string) *SouthboundPoolConfig {
 	return pm.configs[name]
 }
 
-// Names returns the names of all managed pools, sorted.
+// Names returns the names of all managed pools, also of those not connected
+// yet, sorted.
 func (pm *PoolManager) Names() []string {
 	pm.mu.RLock()
 	defer pm.mu.RUnlock()
-	names := make([]string, 0, len(pm.submitters))
+	return pm.names()
+}
+
+func (pm *PoolManager) names() []string {
+	names := make([]string, 0, len(pm.submitters)+len(pm.waiting))
 	names = slices.AppendSeq(names, maps.Keys(pm.submitters))
+	names = slices.AppendSeq(names, maps.Keys(pm.waiting))
 	slices.Sort(names)
 	return names
 }
 
-// Close shuts down all managed pools and clears internal state.
+// Close shuts down all managed pools, ends the attempts to connect others and
+// waits for them. No pool can be added afterwards.
 func (pm *PoolManager) Close() {
 	pm.mu.Lock()
-	defer pm.mu.Unlock()
+	pm.cancel()
+	subs := maps.Clone(pm.submitters)
+	clear(pm.submitters)
+	clear(pm.configs)
+	clear(pm.waiting)
+	clear(pm.policies)
+	pm.mu.Unlock()
 
-	for name, sub := range pm.submitters {
+	for name, sub := range subs {
 		_ = sub.Close()
 		pm.logger.Info("southbound pool closed", zap.String("name", name))
 	}
-	clear(pm.submitters)
-	clear(pm.configs)
-	clear(pm.policies)
+	pm.busy.Wait()
 }
