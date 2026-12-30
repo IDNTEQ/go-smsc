@@ -71,6 +71,8 @@ type fakeCore struct {
 	subscribed  int
 	eeSubs      map[string]sbi.EeSubscription // open subscriptions by id
 	eeHold      chan struct{}                 // the next one is answered when this closes
+	timer       int                           // heartBeatTimer of the NRF; 0 takes the proposed one
+	nobody      bool                          // discoveries find nobody
 	token       string                        // answer of the NRF to a token request; "" refuses
 }
 
@@ -97,7 +99,7 @@ func h2cServer(t *testing.T, h http.Handler, edit ...func(*http.Server)) *httpte
 }
 
 func newFakeCore(t *testing.T) *fakeCore {
-	c := &fakeCore{t: t, registered: map[string]*sbi.NFProfile{}, heartbeats: map[string]int{},
+	c := &fakeCore{t: t, timer: 1, registered: map[string]*sbi.NFProfile{}, heartbeats: map[string]int{},
 		udmPlans: map[string][]udmAnswer{}, mtPlans: map[string][]smsfAnswer{}, callbacks: map[string]string{}, eeSubs: map[string]sbi.EeSubscription{}}
 	nrf := http.NewServeMux()
 	nrf.HandleFunc("PUT /nnrf-nfm/v1/nf-instances/{id}", func(w http.ResponseWriter, r *http.Request) {
@@ -107,9 +109,12 @@ func newFakeCore(t *testing.T) *fakeCore {
 			return
 		}
 		c.mu.Lock()
-		c.registered[p.NFType] = &p
+		stored := p
+		c.registered[p.NFType] = &stored
+		if c.timer > 0 {
+			p.HeartBeatTimer = c.timer
+		}
 		c.mu.Unlock()
-		p.HeartBeatTimer = 1
 		w.Header().Set("Location", r.URL.String())
 		writeJSONStatus(w, 201, p)
 	})
@@ -120,9 +125,15 @@ func newFakeCore(t *testing.T) *fakeCore {
 			return
 		}
 		c.mu.Lock()
+		defer c.mu.Unlock()
 		c.heartbeats[r.PathValue("id")]++
-		c.mu.Unlock()
-		w.WriteHeader(204)
+		for _, p := range c.registered {
+			if p.NFInstanceID == r.PathValue("id") {
+				w.WriteHeader(204)
+				return
+			}
+		}
+		sbi.WriteProblem(w, 404, "RESOURCE_URI_STRUCTURE_NOT_FOUND", "unknown instance")
 	})
 	nrf.HandleFunc("DELETE /nnrf-nfm/v1/nf-instances/{id}", func(w http.ResponseWriter, r *http.Request) {
 		c.mu.Lock()
@@ -146,6 +157,11 @@ func newFakeCore(t *testing.T) *fakeCore {
 				srv = c.ips
 			}
 		}
+		c.mu.Lock()
+		if c.nobody {
+			srv = nil
+		}
+		c.mu.Unlock()
 		res := sbi.SearchResult{ValidityPeriod: 60, NFInstances: []sbi.NFProfile{}}
 		if srv != nil {
 			u, _ := url.Parse(srv.URL)
@@ -346,7 +362,11 @@ type fiveGHarness struct {
 // MAP pool ("ss7", a fake ss7-gateway) behind it in the catch-all route.
 func startFiveG(t *testing.T, edit func(*FiveGConfig)) *fiveGHarness {
 	t.Helper()
-	core := newFakeCore(t)
+	return startFiveGOn(t, newFakeCore(t), edit)
+}
+
+func startFiveGOn(t *testing.T, core *fakeCore, edit func(*FiveGConfig)) *fiveGHarness {
+	t.Helper()
 	ss7 := startDeliveringSMSC(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	h := &fiveGHarness{core: core, ss7: ss7, ctx: ctx}
@@ -354,7 +374,7 @@ func startFiveG(t *testing.T, edit func(*FiveGConfig)) *fiveGHarness {
 		SBIAddr: fmt.Sprintf("127.0.0.1:%d", freePort(t)), SCAddress: testSC, PLMN: "001-01",
 		NRFURI: core.nrf.URL, PeerScheme: "http", DomainOrder: []string{DomainIMS, DomainNAS},
 		AccessOrder: []string{"3gpp", "non3gpp"}, FallbackOn: fallbackConditions, MTPayload: "rp",
-		Timeout: 2 * time.Second, MTTimeout: time.Second, Window: 16, ReportStatus: "never",
+		Heartbeat: 10 * time.Second, Timeout: 2 * time.Second, MTTimeout: time.Second, Window: 16, ReportStatus: "never",
 		AlertTTL: time.Hour, MOReport: true, RequestAlert: true, RetryScheduleSec: []int{1}, SBIOpen: true,
 	}
 	if edit != nil {
@@ -726,11 +746,97 @@ func TestFiveG_NRF(t *testing.T) {
 	}
 }
 
+// restartNRF empties the NRF's register, as a restart does.
+func (c *fakeCore) restartNRF() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	clear(c.registered)
+	clear(c.heartbeats)
+}
+
+func (c *fakeCore) instances() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.registered)
+}
+
+// An NRF that restarted gets both instances again: at the next heartbeat at
+// the latest, whose time go-smsc proposes; at once when a request to the NRF
+// fails or finds nobody. Many such requests make few heartbeats.
+func TestFiveG_NRFRestart(t *testing.T) {
+	registered := func(h *fiveGHarness) {
+		t.Helper()
+		waitUntil(t, "two registrations", func() bool { return h.core.instances() == 2 })
+		waitUntil(t, "the module knows", func() bool {
+			for _, s := range h.g.nfStates() {
+				if !s.Registered || s.HeartbeatSec == 0 {
+					return false
+				}
+			}
+			return true
+		})
+	}
+	t.Run("heartbeat", func(t *testing.T) {
+		core := newFakeCore(t)
+		core.timer = 0
+		h := startFiveGOn(t, core, func(c *FiveGConfig) { c.Heartbeat = 2 * time.Second })
+		registered(h)
+		core.restartNRF()
+		start := time.Now()
+		waitUntil(t, "registered again", func() bool { return core.instances() == 2 })
+		if d := time.Since(start); d > 3*time.Second {
+			t.Errorf("registered again after %s, the heartbeat is 2 s", d)
+		}
+	})
+	for name, ask := range map[string]func(h *fiveGHarness) error{
+		"discovery finds nobody": func(h *fiveGHarness) error {
+			_, _, err := h.g.discover(h.ctx, h.g.gmsc, sbi.NFTypeUDM, "nudm-uecm", "", "msisdn-1", "")
+			return err
+		},
+		"token refused": func(h *fiveGHarness) error {
+			_, err := h.g.client.Do(h.ctx, &sbi.Request{Op: "x", Method: http.MethodGet, URL: h.core.udm.URL, Consumer: h.g.gmsc,
+				TargetNFType: sbi.NFTypeUDM, Scope: "nudm-uecm"})
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			core := newFakeCore(t)
+			core.timer, core.nobody = 600, true // no heartbeat in this test but the ones asked for
+			h := startFiveGOn(t, core, func(c *FiveGConfig) {
+				if name == "token refused" {
+					_, file := nrfKeyFile(t)
+					c.OAuth2, c.NRFKeys, c.SBIOpen = true, file, false
+				}
+			})
+			registered(h)
+			core.restartNRF()
+			start := time.Now()
+			for core.instances() < 2 && time.Since(start) < 5*time.Second {
+				if ask(h) == nil {
+					t.Fatal("the request to the NRF worked")
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			if d := time.Since(start); d > 3*time.Second {
+				t.Errorf("registered again after %s", d)
+			}
+			for end := time.Now().Add(2 * time.Second); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+				_ = ask(h)
+			}
+			core.mu.Lock()
+			defer core.mu.Unlock()
+			if n := core.heartbeats[h.g.cfg.GMSCInstanceID]; n < 1 || n > 5 {
+				t.Errorf("%d heartbeats", n)
+			}
+		})
+	}
+}
+
 // Configuration errors stop the start.
 func TestFiveG_ConfigValidation(t *testing.T) {
 	ok := FiveGConfig{SBIAddr: "127.0.0.1:7777", SCAddress: testSC, UDMURI: "http://127.0.0.1:1", PeerScheme: "https",
 		DomainOrder: []string{"ims", "nas"}, AccessOrder: []string{"3gpp"}, FallbackOn: []string{"no_udm"}, MTPayload: "rp",
-		Timeout: time.Second, MTTimeout: time.Second, AlertTTL: time.Hour, Window: 1, ReportStatus: "never", SBIOpen: true}
+		Heartbeat: 10 * time.Second, Timeout: time.Second, MTTimeout: time.Second, AlertTTL: time.Hour, Window: 1, ReportStatus: "never", SBIOpen: true}
 	if err := ok.Validate(); err != nil {
 		t.Fatal(err)
 	}
@@ -755,6 +861,7 @@ func TestFiveG_ConfigValidation(t *testing.T) {
 		"retry schedule":    func(c *FiveGConfig) { c.RetryScheduleSec = []int{0} },
 		"report":            func(c *FiveGConfig) { c.ReportStatus = "always" },
 		"PLMN":              func(c *FiveGConfig) { c.PLMN = "00101" },
+		"heartbeat":         func(c *FiveGConfig) { c.NRFURI, c.Heartbeat = "http://127.0.0.1:1", 500*time.Millisecond },
 		"NRF URI":           func(c *FiveGConfig) { c.NRFURI = "nrf:7777" },
 	} {
 		c := ok

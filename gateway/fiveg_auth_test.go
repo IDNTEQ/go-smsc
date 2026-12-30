@@ -24,10 +24,9 @@ import (
 	"github.com/idnteq/go-smsc/smpp"
 )
 
-// With OAuth2 the SMS-IWMSC takes an MO only with an access token of the
-// configured NRF key, issued for it; the UDM's notification comes without
-// one (TS 29.500 6.7.3).
-func TestFiveG_MONeedsAnAccessToken(t *testing.T) {
+// nrfKeyFile makes a key of the NRF and a file with its public half.
+func nrfKeyFile(t *testing.T) (*ecdsa.PrivateKey, string) {
+	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -40,6 +39,14 @@ func TestFiveG_MONeedsAnAccessToken(t *testing.T) {
 	if err := os.WriteFile(file, pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: pub}), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	return key, file
+}
+
+// With OAuth2 the SMS-IWMSC takes an MO only with an access token of the
+// configured NRF key, issued for it; the UDM's notification comes without
+// one (TS 29.500 6.7.3).
+func TestFiveG_MONeedsAnAccessToken(t *testing.T) {
+	key, file := nrfKeyFile(t)
 	h := startFiveG(t, func(c *FiveGConfig) { c.OAuth2, c.NRFKeys, c.SBIOpen = true, file, false })
 	token := func(aud any) string {
 		s, err := jwt.NewWithClaims(jwt.SigningMethodES256, jwt.MapClaims{"iss": udmID, "sub": smsfID, "aud": aud,
@@ -130,7 +137,7 @@ func TestFiveG_BadTokenKey(t *testing.T) {
 	}
 	for _, f := range []string{file, file + ".missing"} {
 		cfg := FiveGConfig{SBIAddr: "127.0.0.1:7777", SCAddress: testSC, NRFURI: "http://127.0.0.1:1", PeerScheme: "https",
-			DomainOrder: []string{"nas"}, AccessOrder: []string{"3gpp"}, MTPayload: "rp", Timeout: time.Second, MTTimeout: time.Second,
+			DomainOrder: []string{"nas"}, AccessOrder: []string{"3gpp"}, MTPayload: "rp", Heartbeat: 10 * time.Second, Timeout: time.Second, MTTimeout: time.Second,
 			AlertTTL: time.Hour, Window: 1, ReportStatus: "never", OAuth2: true, NRFKeys: f}
 		if _, err := NewFiveG(cfg, nil, nil, nil, nil, zap.NewNop()); err == nil || !strings.Contains(err.Error(), "GW_5G_NRF_TOKEN_KEY") {
 			t.Errorf("%s: %v", f, err)

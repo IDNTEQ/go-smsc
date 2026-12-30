@@ -64,8 +64,9 @@ type FiveG struct {
 	subs  eeSubscriptions
 	nfs   []*nfRegistration
 
-	nrfStop context.CancelFunc // ends the registration loops
-	nrfWG   sync.WaitGroup
+	nrfCheck [2]chan struct{}   // one per registration: ask the NRF now whether it knows us
+	nrfStop  context.CancelFunc // ends the registration loops
+	nrfWG    sync.WaitGroup
 
 	server   *http.Server
 	listener net.Listener
@@ -125,11 +126,15 @@ func NewFiveG(cfg FiveGConfig, store *MessageStore, receipts smpp.DeliverHandler
 	g.subs.byGPSI = map[string]*eeSub{}
 	g.subs.byToken = map[string]*eeSub{}
 	if cfg.NRFURI != "" {
+		for i := range g.nrfCheck {
+			g.nrfCheck[i] = make(chan struct{}, 1)
+		}
 		g.nrf = &sbi.NRF{Root: strings.TrimSuffix(cfg.NRFURI, "/"), Client: g.client}
 		if cfg.OAuth2 {
 			// Token requests themselves go without a token.
-			g.client.SetTokens(sbi.NewTokenSource(func() string { return g.nrf.Root },
-				sbi.NewClient(sbi.ClientOptions{TLS: clientTLS, Timeout: cfg.Timeout})))
+			ts := sbi.NewTokenSource(func() string { return g.nrf.Root }, sbi.NewClient(sbi.ClientOptions{TLS: clientTLS, Timeout: cfg.Timeout}))
+			ts.OnError = func(error) { g.checkNRF() }
+			g.client.SetTokens(ts)
 		}
 	}
 	return g, nil
@@ -389,10 +394,12 @@ func (g *FiveG) discover(ctx context.Context, c sbi.Consumer, t, service, instan
 	g.peers.seen(sbi.NFTypeNRF, "", g.nrf.Root, "config", time.Since(start), err)
 	g.m.request("Nnrf_NFDiscovery", err)
 	if err != nil {
+		g.checkNRF()
 		return "", "", err
 	}
 	root, id := res.BestRoot(service, g.cfg.PeerScheme)
 	if root == "" {
+		g.checkNRF() // an NRF that restarted knows nobody
 		return "", "", fmt.Errorf("%w: the NRF found no %s offering %s", errNoPeer, t, service)
 	}
 	validity := time.Duration(res.ValidityPeriod) * time.Second

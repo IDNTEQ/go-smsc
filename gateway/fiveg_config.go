@@ -63,11 +63,12 @@ type FiveGConfig struct {
 	Peers    []StaticPeer
 	PeerPort int // GW_5G_PEER_PORT: port of peers the UDM names by FQDN or address (0: the scheme's)
 
-	PeerScheme   string   // GW_5G_PEER_SCHEME: http or https, for those peers
-	DomainOrder  []string // GW_5G_DOMAIN_ORDER
-	AccessOrder  []string // GW_5G_ACCESS_ORDER: 3gpp, non3gpp
-	FallbackOn   []string // GW_5G_FALLBACK_ON
-	MTPayload    string   // GW_5G_MT_PAYLOAD: rp or cp
+	PeerScheme   string        // GW_5G_PEER_SCHEME: http or https, for those peers
+	DomainOrder  []string      // GW_5G_DOMAIN_ORDER
+	AccessOrder  []string      // GW_5G_ACCESS_ORDER: 3gpp, non3gpp
+	FallbackOn   []string      // GW_5G_FALLBACK_ON
+	MTPayload    string        // GW_5G_MT_PAYLOAD: rp or cp
+	Heartbeat    time.Duration // GW_5G_HEARTBEAT: heart-beat timer proposed to the NRF
 	Timeout      time.Duration
 	MTTimeout    time.Duration
 	Window       int
@@ -120,6 +121,7 @@ func loadFiveGConfig(e *envReader) FiveGConfig {
 		AccessOrder:     e.list("GW_5G_ACCESS_ORDER", "3gpp,non3gpp"),
 		FallbackOn:      e.list("GW_5G_FALLBACK_ON", strings.Join(fallbackConditions, ",")),
 		MTPayload:       e.str("GW_5G_MT_PAYLOAD", "rp"),
+		Heartbeat:       e.duration("GW_5G_HEARTBEAT", 10*time.Second),
 		Timeout:         e.duration("GW_5G_TIMEOUT", 10*time.Second),
 		MTTimeout:       e.duration("GW_5G_MT_TIMEOUT", 60*time.Second),
 		Window:          e.integer("GW_5G_WINDOW", 5000, 1),
@@ -231,6 +233,9 @@ func (c *FiveGConfig) Validate() error {
 	if c.NRFURI != "" {
 		if err := checkRoot(c.NRFURI); err != nil {
 			bad("GW_5G_NRF_URI: %v", err)
+		}
+		if c.Heartbeat < time.Second || c.Heartbeat > 10*time.Minute || c.Heartbeat%time.Second != 0 {
+			bad("GW_5G_HEARTBEAT must be 1s to 10m, in whole seconds")
 		}
 	} else if c.OAuth2 {
 		bad("GW_5G_OAUTH2 needs GW_5G_NRF_URI: the NRF issues the tokens")

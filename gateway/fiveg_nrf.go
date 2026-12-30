@@ -25,6 +25,7 @@ type nfRegistration struct {
 	mu        sync.Mutex
 	state     nfState
 	heartbeat time.Duration
+	check     <-chan struct{}
 }
 
 // nfState is the registration as the admin page shows it.
@@ -39,8 +40,21 @@ type nfState struct {
 	LastErrorAt   time.Time `json:"last_error_at,omitzero"`
 }
 
-// defaultHeartbeat is the heart-beat timer proposed to the NRF.
-const defaultHeartbeat = 60 * time.Second
+// minNRFGap is the least time between two requests of one instance to the NRF
+// that checkNRF asked for.
+const minNRFGap = time.Second
+
+// checkNRF has both instances send a heartbeat now, because an answer of the
+// NRF suggests that it lost its data in a restart: a 404 to the heartbeat then
+// registers again.
+func (g *FiveG) checkNRF() {
+	for _, c := range g.nrfCheck {
+		select {
+		case c <- struct{}{}:
+		default:
+		}
+	}
+}
 
 // profiles builds the NF profiles of the two instances.
 func (g *FiveG) profiles() []*sbi.NFProfile {
@@ -55,7 +69,7 @@ func (g *FiveG) profiles() []*sbi.NFProfile {
 		port = 80
 	}
 	base := func(t, id string) *sbi.NFProfile {
-		p := &sbi.NFProfile{NFInstanceID: id, NFType: t, NFStatus: "REGISTERED", HeartBeatTimer: int(defaultHeartbeat / time.Second)}
+		p := &sbi.NFProfile{NFInstanceID: id, NFType: t, NFStatus: "REGISTERED", HeartBeatTimer: int(g.cfg.Heartbeat / time.Second)}
 		if ip := net.ParseIP(host); ip != nil {
 			if ip.To4() != nil {
 				p.IPv4Addresses = []string{host}
@@ -113,8 +127,8 @@ func trimSlash(p string) string {
 func (g *FiveG) startNRF() {
 	ctx, cancel := context.WithCancel(g.ctx)
 	g.nrfStop = cancel
-	for _, p := range g.profiles() {
-		reg := &nfRegistration{profile: p, heartbeat: defaultHeartbeat}
+	for i, p := range g.profiles() {
+		reg := &nfRegistration{profile: p, heartbeat: g.cfg.Heartbeat, check: g.nrfCheck[i]}
 		reg.state = nfState{NFType: p.NFType, InstanceID: p.NFInstanceID}
 		g.nfs = append(g.nfs, reg)
 		g.m.registered.WithLabelValues(p.NFType).Set(0)
@@ -126,70 +140,83 @@ func (g *FiveG) startNRF() {
 	}
 }
 
-// keepRegistered registers, then sends heartbeats; a heartbeat the NRF does
-// not know (404) registers again, failures retry with back-off.
+// keepRegistered registers, then sends heartbeats at the NRF's timer, or
+// earlier when checkNRF asks. A heartbeat the NRF does not know (404) registers
+// again at once; other failures retry with back-off, at most the timer.
 func (g *FiveG) keepRegistered(loop context.Context, reg *nfRegistration) {
 	c := sbi.Consumer{NFType: reg.profile.NFType, NFInstanceID: reg.profile.NFInstanceID}
-	backoff := time.Second
+	const firstBackoff = time.Second
+	backoff := firstBackoff
 	registered := false
 	for {
-		var err error
-		wait := reg.heartbeat
+		select { // this request answers what checkNRF asked so far
+		case <-reg.check:
+		default:
+		}
 		ctx, cancel := context.WithTimeout(loop, g.cfg.Timeout)
+		var err error
+		var timer int
+		lost := false
 		if !registered {
 			var out *sbi.NFProfile
 			out, err = g.nrf.Register(ctx, reg.profile)
 			g.m.request("Nnrf_NFManagement_NFRegister", err)
 			if err == nil {
-				registered = true
-				if out.HeartBeatTimer > 0 {
-					reg.heartbeat = time.Duration(out.HeartBeatTimer) * time.Second
-				}
+				registered, timer = true, out.HeartBeatTimer
 				g.logger.Info("registered with the NRF", zap.String("nf_type", c.NFType), zap.String("instance", c.NFInstanceID),
-					zap.Duration("heartbeat", reg.heartbeat))
-				reg.set(func(s *nfState) {
-					s.Registered, s.Since, s.LastHeartbeat, s.LastError = true, time.Now(), time.Now(), ""
-					s.HeartbeatSec = int(reg.heartbeat / time.Second)
-				})
-				wait = reg.heartbeat
+					zap.Int("heartbeat_sec", timer))
+				reg.set(func(s *nfState) { s.Registered, s.Since = true, time.Now() })
 			}
 		} else {
-			err = g.nrf.Heartbeat(ctx, c)
+			timer, err = g.nrf.Heartbeat(ctx, c)
 			g.m.request("Nnrf_NFManagement_NFUpdate", err)
 			if e := sbi.AsError(err); e != nil && e.Status == http.StatusNotFound {
 				// The NRF lost the profile (restart, or the heartbeat came late).
-				registered = false
-				wait = 0
-			} else if err == nil {
-				reg.set(func(s *nfState) { s.LastHeartbeat, s.LastError = time.Now(), "" })
+				registered, lost = false, true
 			}
 		}
 		cancel()
 		g.peers.seen(sbi.NFTypeNRF, "", g.nrf.Root, "config", 0, err)
+		if timer > 0 {
+			reg.heartbeat = time.Duration(timer) * time.Second
+		}
+		wait, check := reg.heartbeat, reg.check
 		if err != nil {
 			g.logger.Warn("NRF", zap.String("nf_type", c.NFType), zap.Error(err))
 			reg.set(func(s *nfState) {
 				s.LastError, s.LastErrorAt = err.Error(), time.Now()
-				if !registered {
-					s.Registered = false
-				}
+				s.Registered = registered
 			})
-			if !registered {
-				wait = backoff
+			check = nil // tried again soon anyway
+			if lost {
+				wait = 0
+			} else {
+				wait = min(backoff, reg.heartbeat)
 				backoff = min(backoff*2, time.Minute)
 			}
 		} else {
-			backoff = time.Second
+			backoff = firstBackoff
+			reg.set(func(s *nfState) {
+				s.LastHeartbeat, s.LastError = time.Now(), ""
+				s.HeartbeatSec = int(reg.heartbeat / time.Second)
+			})
 		}
 		v := 0.0
 		if registered {
 			v = 1
 		}
 		g.m.registered.WithLabelValues(c.NFType).Set(v)
+		done := time.Now()
 		select {
 		case <-loop.Done():
 			return
 		case <-time.After(wait):
+		case <-check:
+			select {
+			case <-loop.Done():
+				return
+			case <-time.After(minNRFGap - time.Since(done)):
+			}
 		}
 	}
 }
