@@ -1,0 +1,16 @@
+# docker compose example; build the image first: docker build -t smsc-gateway -f cmd/smsc-gateway/Dockerfile .
+services:
+  smsc-gateway:
+    image: smsc-gateway
+    restart: unless-stopped
+    ports: ["2776:2776", "8080:8080", "9090:9090"]
+    environment:
+      GW_DATA_DIR: /data
+    env_file: smsc-gateway.env           # the other GW_* settings
+    volumes:
+      - data:/data
+    # Docker kills after 10 s unless told otherwise. GW_DRAIN_TIMEOUT_SEC (60) plus 15 s; raise them together.
+    stop_grace_period: 75s
+
+volumes:
+  data:

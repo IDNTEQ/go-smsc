@@ -184,7 +184,7 @@ func (p *Pool) Submit(req *SubmitRequest) (*SubmitResponse, error) {
 			}
 		}
 
-		if time.Now().After(deadline) {
+		if p.ctx.Err() != nil || time.Now().After(deadline) { // closed: nothing was sent
 			break
 		}
 
@@ -228,7 +228,7 @@ func (p *Pool) SubmitRaw(body []byte) (*SubmitResponse, error) {
 			}
 		}
 
-		if time.Now().After(deadline) {
+		if p.ctx.Err() != nil || time.Now().After(deadline) { // closed: nothing was sent
 			break
 		}
 

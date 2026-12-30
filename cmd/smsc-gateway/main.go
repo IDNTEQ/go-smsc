@@ -30,8 +30,18 @@ func main() {
 	}
 	logger.Info("SMSC Gateway starting", zap.String("version", gateway.Version))
 
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	signals := make(chan os.Signal, 2)
+	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		s := <-signals
+		logger.Info("stopping", zap.Stringer("signal", s))
+		cancel()
+		s = <-signals
+		logger.Warn("second signal: exiting at once", zap.Stringer("signal", s))
+		close(secondSignal)
+	}()
 
 	cfg, err := gateway.LoadConfig()
 	if err != nil {
@@ -42,14 +52,29 @@ func main() {
 	}
 }
 
-// run starts the gateway and blocks until ctx is done.
+// secondSignal is closed when another signal comes while the gateway stops.
+var secondSignal = make(chan struct{})
+
+// closingTime is the most that closing everything may take after the drain.
+const closingTime = 10 * time.Second
+
+// run starts the gateway and blocks until stop is done; then it lets the
+// messages that are with a pool finish (GW_DRAIN_TIMEOUT_SEC) and closes
+// everything.
 //
 // Order matters: a southbound pool hands receipts and MO to the router as
 // soon as it is bound (an SMSC flushes what it queued right after the bind),
 // and the router passes them to the northbound server. So the server, the
 // client accounts and the MO routes are wired before the first pool connects.
 // The listeners open last, once everything a submit needs is in place.
-func run(ctx context.Context, cfg gateway.Config, logger *zap.Logger) error {
+func run(stop context.Context, cfg gateway.Config, logger *zap.Logger) error {
+	closed := make(chan struct{})
+	defer close(closed) // after everything else
+
+	// What runs in the background goes on during the drain.
+	ctx, cancel := context.WithCancel(context.WithoutCancel(stop))
+	defer cancel()
+
 	// 1. Metrics
 	metrics := gateway.NewMetrics(cfg.InstanceName())
 
@@ -332,7 +357,51 @@ func run(ctx context.Context, cfg gateway.Config, logger *zap.Logger) error {
 	)
 
 	// 13. Wait for shutdown
-	<-ctx.Done()
-	logger.Info("SMSC Gateway shutdown complete")
+	<-stop.Done()
+	server.StopAccepting()
+	router.Drain(time.Duration(cfg.DrainTimeoutSec)*time.Second, secondSignal)
+	cancel()
+
+	exit := func() {
+		if err := store.Sync(); err != nil {
+			logger.Error("cannot sync the store", zap.Error(err))
+		}
+		_ = logger.Sync()
+		os.Exit(0)
+	}
+	// settle closes the pools while the clients are still bound: what was sent
+	// without an answer gets its UNKNOWN receipt now, and a message that never
+	// left goes back to the store.
+	settle := func() {
+		done := make(chan struct{})
+		go func() {
+			poolManager.Close()
+			router.StopDeliveries()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(500 * time.Millisecond): // devices and the 5G core end theirs below
+		}
+	}
+	settle()
+	select {
+	case <-secondSignal:
+		exit()
+	default:
+	}
+	// The deferred calls close the rest, the store last. If that does not end,
+	// or a second signal comes, the process ends without them: everything is
+	// in the store, and RecoverDeliveries takes it up at the next start.
+	go func() {
+		select {
+		case <-closed:
+		case <-secondSignal:
+			exit()
+		case <-time.After(closingTime):
+			logger.Error("closing takes too long: exiting without it", zap.Duration("after", closingTime))
+			exit()
+		}
+	}()
 	return nil
 }

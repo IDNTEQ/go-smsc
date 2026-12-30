@@ -532,6 +532,7 @@ func (r *Router) forwardSubmitRaw(p *PendingSubmit) {
 // accepts it and reports the delivery in a receipt.
 func (r *Router) forwardPlain(sub Submitter, p *PendingSubmit) {
 	gwMsgID, connID, destAddr, sourceAddr, rawBody := p.GwMsgID, p.ConnID, p.MSISDN, p.SourceAddr, p.RawBody
+	defer r.handing(p)()
 	resp, path, release, err := r.submitSouth(sub, destAddr, rawBody)
 	defer release()
 	bp := r.metrics.Stage.attempt(resp, err, false, path)
@@ -1293,6 +1294,7 @@ func (r *Router) retrySubmit(p *PendingSubmit) {
 		return
 	}
 
+	defer r.handing(p)()
 	resp, path, release, err := r.submitSouth(sub, p.MSISDN, p.RawBody)
 	defer release()
 	bp := r.metrics.Stage.attempt(resp, err, false, path)
