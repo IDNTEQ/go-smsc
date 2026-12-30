@@ -3,7 +3,8 @@
 //	go test -race -count=1 -json ./... > test-report.json
 //	go run ./tools/testreport -allow .github/test-skips.txt test-report.json
 //
-// It fails when a package failed to build, a test failed, no test ran, or a
+// It fails when a package failed to build, a test failed, a test or package
+// started and did not end (go test was killed), no test ran, or a
 // test skipped without an entry in the allow-list. A skipped test counts as a
 // failure because a test that silently skips proves nothing (gsm0348 passed CI
 // for months with its golden-vector test skipping itself).
@@ -18,7 +19,9 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -88,6 +91,7 @@ func report(r io.Reader, allow map[string]*allowEntry, w io.Writer) bool {
 	output := map[string]*strings.Builder{} // per test (or package), for failures
 	var failed, skipped, buildFailed []string
 	passed := 0
+	running := map[string]bool{} // started, no result yet
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 1024*1024), 64*1024*1024)
 	for sc.Scan() {
@@ -101,6 +105,12 @@ func report(r io.Reader, allow map[string]*allowEntry, w io.Writer) bool {
 		key := e.Package
 		if e.Test != "" {
 			key += " " + e.Test
+		}
+		switch e.Action {
+		case "start", "run":
+			running[key] = true
+		case "pass", "fail", "skip":
+			delete(running, key)
 		}
 		switch e.Action {
 		case "output", "build-output":
@@ -166,6 +176,10 @@ func report(r io.Reader, allow map[string]*allowEntry, w io.Writer) bool {
 	sort.Strings(stale)
 	for _, k := range stale {
 		_, _ = fmt.Fprintf(w, "note: allow-list entry did not skip: %s\n", k)
+	}
+	for _, k := range slices.Sorted(maps.Keys(running)) {
+		ok = false
+		_, _ = fmt.Fprintf(w, "DID NOT END %s\n%s\n", k, text(output[k]))
 	}
 	if passed == 0 {
 		ok = false
