@@ -392,10 +392,12 @@ func (s *MessageStore) EnqueueSubmitRetry(pending *PendingSubmit) error {
 	}
 	_ = batch.Delete(pending.activeKey(), nil)
 	defer s.unsynced.Store(true)
+	// Counted first: a drain can take the message out as soon as it is written.
+	s.countQueued(pending, 1)
 	if err := batch.Commit(pebble.NoSync); err != nil {
+		s.countQueued(pending, -1)
 		return err
 	}
-	s.countQueued(pending, 1)
 	return nil
 }
 
