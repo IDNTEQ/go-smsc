@@ -33,7 +33,7 @@ type Server struct {
 	connMu      sync.RWMutex
 	conns       map[string][]*Connection // connID (=system_id) → its sessions
 	nextSession atomic.Uint64
-	disconnects map[string]time.Time   // connID → time of last disconnect
+	disconnects map[string]time.Time // connID → time of last disconnect
 
 	router   *Router
 	accounts *ConnectionConfigStore // clients that may bind
