@@ -50,7 +50,7 @@ type Config struct {
 	ForwardWorkers   int // goroutines for southbound forwarding, besides those that each pool adds (default 64)
 	ForwardQueueSize int // bounded channel size (default 10000)
 
-	RetryDrainLimit int // max entries per retry drain tick (default 200)
+	RetryDrainLimit int // stored receipts and MO per client and try (default 200)
 
 	// Rate limiting
 	RateLimitTPS int // max submits/sec per connection (0 = unlimited)

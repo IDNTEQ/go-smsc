@@ -138,6 +138,11 @@
 
 ### Receipts and queues
 
+- Receipts and MO that wait in the store for their client follow as fast as the client takes them.
+  Before, it was 200 every 5 seconds for all clients together, the oldest first, so that one client
+  that was away with more than 200 of them held up those of all others. They stay in the store until
+  the client has taken them.
+- Up to 100 receipts per southbound connection wait for their client at the same time (was 16).
 - A receipt whose text is in the `message_payload` parameter goes north with the gateway's message
   id; it kept the SMSC's.
 - Refused submits of two senders to one handset: the SMSC's failure receipt goes to the sender it

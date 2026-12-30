@@ -435,12 +435,17 @@ func (s *Server) DeliverToConn(connID string, body []byte) (uint32, error) {
 		if status == smpp.StatusOK {
 			return seqNum, nil
 		}
-		return seqNum, fmt.Errorf("deliver_sm NACKed: %s", FormatError(status))
+		return seqNum, &deliverNack{status}
 	case <-time.After(10 * time.Second):
 		c.pendingDelivers.Delete(seqNum)
 		return seqNum, fmt.Errorf("deliver_sm_resp timeout")
 	}
 }
+
+// deliverNack is a negative deliver_sm_resp.
+type deliverNack struct{ status uint32 }
+
+func (e *deliverNack) Error() string { return "deliver_sm NACKed: " + FormatError(e.status) }
 
 // RoundRobinConnID returns the connID of a client that can receive, "" if none
 // can.
