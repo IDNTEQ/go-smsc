@@ -403,6 +403,22 @@ srv.Start()
 defer srv.Stop()
 ```
 
+`cmd/mock-smsc` is the same server as a program, for load tests and local stacks
+(`go run ./cmd/mock-smsc -h` lists the options; `cmd/mock-smsc/Dockerfile` builds an image). By default it
+answers a submit after the delivery, as an SMSC in front of an SS7 network does.
+This one answers at once, then sends a receipt and an MO:
+
+```bash
+go run ./cmd/mock-smsc -response-after-delivery=false -delay 50ms -mo-payload 000B0A01020300000000000000
+```
+
+`tools/smpp-loadgen` submits messages at a set rate and window and measures the time to the
+response and to the receipt. `LOADGEN_*` variables configure it (`loadConfig` in its `main.go`):
+
+```bash
+LOADGEN_TARGET_HOST=127.0.0.1 LOADGEN_RATE_TPS=500 LOADGEN_MESSAGES=10000 go run ./tools/smpp-loadgen
+```
+
 ## Architecture
 
 ```
