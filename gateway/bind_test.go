@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -155,16 +156,63 @@ func TestServer_SeveralSessionsOfOneClient(t *testing.T) {
 	}
 }
 
-// max_tps of an account is for all its sessions together.
+// max_tps of an account is for all its sessions together, also when they
+// submit at the same moment.
 func TestServer_ClientTPSOverSessions(t *testing.T) {
 	srv := NewServer(Config{}, nil, newTestMetrics(), zaptest.NewLogger(t))
-	a, b := NewConnection("engine", nil, srv.logger), NewConnection("engine", nil, srv.logger)
-	srv.conns["engine"] = []*Connection{a, b}
-	waitUntil(t, "the start of a second", func() bool { return time.Now().Nanosecond() < 5e8 })
-	a.RecordSubmit()
-	a.RecordSubmit()
-	b.RecordSubmit()
-	if n := srv.clientTPS("engine"); n != 3 {
-		t.Errorf("%d submits this second, want 3", n)
+	now := time.Unix(1000, 0)
+	var taken atomic.Int32
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			for range 10 {
+				if srv.takeTPS("engine", 3, now) {
+					taken.Add(1)
+				}
+			}
+		})
 	}
+	wg.Wait()
+	if n := taken.Load(); n != 3 {
+		t.Errorf("%d submits in one second, want 3", n)
+	}
+	if !srv.takeTPS("other", 3, now) || !srv.takeTPS("engine", 3, now.Add(time.Second)) {
+		t.Error("the limit holds for another client or the next second")
+	}
+}
+
+// A second bind on a bound connection is refused and does not count as
+// another session.
+func TestServer_BindTwiceOnOneConnection(t *testing.T) {
+	store := openTestStore(t)
+	cfg := Config{ListenAddr: fmt.Sprintf("127.0.0.1:%d", freePort(t))}
+	srv := NewServer(cfg, testAccounts(t, store, "engine:secret"), newTestMetrics(), zaptest.NewLogger(t))
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(srv.Stop)
+	conn, err := net.DialTimeout("tcp", cfg.ListenAddr, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	for i, want := range []uint32{smpp.StatusOK, smpp.StatusAlyBnd} {
+		if _, err := conn.Write(smpp.EncodePDU(&smpp.PDU{CommandID: smpp.CmdBindTransceiver, SequenceNumber: uint32(i + 1),
+			Body: smpp.EncodeBind(smpp.BindTransceiver, "engine", "secret", "", 0x34)})); err != nil {
+			t.Fatal(err)
+		}
+		buf := make([]byte, 256)
+		n, err := conn.Read(buf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if pdu, err := smpp.DecodePDU(buf[:n]); err != nil || pdu.CommandStatus != want {
+			t.Fatalf("bind %d: %+v %v, want status %#x", i+1, pdu, err, want)
+		}
+	}
+	if n := srv.ConnectionCount(); n != 1 {
+		t.Errorf("%d sessions, want 1", n)
+	}
+	_ = conn.Close()
+	waitUntil(t, "the client gone", func() bool { _, gone := srv.DisconnectedAt("engine"); return gone && srv.ConnectionCount() == 0 })
 }

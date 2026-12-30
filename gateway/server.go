@@ -33,6 +33,10 @@ type Server struct {
 	connMu      sync.RWMutex
 	conns       map[string][]*Connection // connID (=system_id) → its sessions
 	nextSession atomic.Uint64
+
+	rateMu sync.Mutex
+	rates  map[string]clientRate // by connID, of clients with a limit
+
 	disconnects map[string]time.Time // connID → time of last disconnect
 
 	router   *Router
@@ -56,6 +60,7 @@ func NewServer(cfg Config, accounts *ConnectionConfigStore, metrics *Metrics, lo
 		cfg:         cfg,
 		accounts:    accounts,
 		conns:       make(map[string][]*Connection),
+		rates:       make(map[string]clientRate),
 		disconnects: make(map[string]time.Time),
 		metrics:     metrics,
 		logger:      logger,
@@ -348,15 +353,27 @@ func (s *Server) receiver(connID string) *Connection {
 	return nil
 }
 
-// clientTPS is what a client submits in this second, over its sessions.
-func (s *Server) clientTPS(connID string) uint64 {
-	s.connMu.RLock()
-	defer s.connMu.RUnlock()
-	var n uint64
-	for _, c := range s.conns[connID] {
-		n += c.CurrentTPS()
+// clientRate counts the submits of a client in one second.
+type clientRate struct {
+	second int64
+	count  int
+}
+
+// takeTPS counts a submit of a client, over all its sessions, unless it has
+// made limit of them in this second already; then it returns false.
+func (s *Server) takeTPS(connID string, limit int, now time.Time) bool {
+	s.rateMu.Lock()
+	defer s.rateMu.Unlock()
+	r := s.rates[connID]
+	if r.second != now.Unix() {
+		r = clientRate{second: now.Unix()}
 	}
-	return n
+	if r.count >= limit {
+		return false
+	}
+	r.count++
+	s.rates[connID] = r
+	return true
 }
 
 // DisconnectedAt returns when a connection was last disconnected, and

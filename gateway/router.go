@@ -407,10 +407,9 @@ func (r *Router) handleSubmit(c *Connection, connID string, seqNum uint32, body 
 		effectiveTPS = c.ConnConfig().MaxTPS
 	}
 	if c != nil && effectiveTPS > 0 {
-		if tps := r.server.clientTPS(connID); tps >= uint64(effectiveTPS) {
+		if !r.server.takeTPS(connID, effectiveTPS, time.Now()) {
 			r.logger.Debug("submit throttled",
 				zap.String("conn_id", connID),
-				zap.Uint64("current_tps", tps),
 				zap.Int("limit", effectiveTPS),
 			)
 			r.metrics.ThrottledTotal.Inc()

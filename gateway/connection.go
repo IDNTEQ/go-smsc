@@ -218,6 +218,10 @@ func (c *Connection) handleBind(pdu *smpp.PDU, cfg BindConfig) bool {
 	}
 
 	respCmdID := bindRespCommandID(pdu.CommandID)
+	if c.bound.Load() {
+		_ = c.sendResponse(respCmdID, smpp.StatusAlyBnd, pdu.SequenceNumber, []byte{0x00})
+		return false
+	}
 	ip := net.ParseIP(extractIP(c.conn.RemoteAddr().String()))
 	if cfg.limiter != nil && cfg.limiter.blocked(ip, time.Now()) {
 		c.logger.Debug("bind refused: too many failed binds from the address", zap.String("system_id", systemID))
