@@ -131,7 +131,8 @@ another 4 for Postgres. Other work ran on it, so figures vary by a fifth and mor
 | 1 s | 895 | 4,270 | 6,910 |
 | 5 s | 191 | 766 | 1,490 |
 
-It used 1 to 3 cores and 120 to 460 MB. The runs for 5 s last two answer times, so their start and end weigh on them.
+With a window of 5,000 and answers at once or after 100 ms it reached 8,000 to 9,200 per second: there the gateway
+itself is the limit. It used 1 to 3 cores and 120 to 460 MB. The runs for 5 s last two answer times, so their start and end weigh on them.
 
 **Application to go-smsc.** With 20 ms round trip a window of 10 gave 460 per second and 100 gave 2,800 to 3,500. A window
 of 500 or 1,000 was not faster. On the same machine 50 were enough for 5,800 per second.
