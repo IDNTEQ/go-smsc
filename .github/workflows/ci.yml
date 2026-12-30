@@ -75,3 +75,8 @@ jobs:
       # and release tiers.
       - name: Docker image builds (amd64)
         run: docker build -f cmd/smsc-gateway/Dockerfile -t smsc-gateway:ci .
+      - name: mock-smsc image builds and starts
+        run: |
+          docker build -f cmd/mock-smsc/Dockerfile -t mock-smsc:ci .
+          docker run -d --name mock -p 127.0.0.1:8090:8090 mock-smsc:ci -delay 10ms
+          curl -fsS --retry 10 --retry-connrefused --retry-all-errors --retry-delay 1 http://127.0.0.1:8090/
