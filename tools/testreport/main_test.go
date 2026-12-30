@@ -41,6 +41,9 @@ func TestReportFailures(t *testing.T) {
 		"pkg":   passLine + `{"Action":"fail","Package":"p"}` + "\n",
 		"build": passLine + `{"Action":"build-fail","ImportPath":"p","Package":"p"}` + "\n",
 		"empty": "",
+		// go test was killed while a test, or a package, still ran.
+		"unfinished test":    `{"Action":"start","Package":"p"}` + "\n" + passLine + `{"Action":"run","Package":"p","Test":"TestD"}` + "\n",
+		"unfinished package": passLine + `{"Action":"start","Package":"q"}` + "\n",
 	} {
 		if ok, out := run(t, in, nil); ok {
 			t.Errorf("%s: want failure, got ok:\n%s", name, out)

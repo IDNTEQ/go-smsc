@@ -40,8 +40,13 @@ jobs:
         run: go vet ./...
       - name: Test with coverage (a skipped test fails the job)
         run: |
-          go test ./... -race -count=1 -timeout 300s -coverprofile=coverage.out -covermode=atomic -json > test-report.json || true
+          # The report explains failures and refuses skips. The step also fails
+          # when go test itself did: a run that was killed reports no failure.
+          status=0
+          go test ./... -race -count=1 -timeout 300s -coverprofile=coverage.out -covermode=atomic -json > test-report.json || status=$?
           go run ./tools/testreport -allow .github/test-skips.txt test-report.json
+          if [ "$status" -ne 0 ]; then echo "go test exited with status $status"; fi
+          exit "$status"
       - name: Upload coverage
         uses: codecov/codecov-action@v7
         with:
