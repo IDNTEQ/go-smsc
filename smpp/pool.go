@@ -12,12 +12,13 @@ import (
 
 // PoolConfig configures the SMPP connection pool.
 type PoolConfig struct {
-	Connections      int           // number of SMPP connections (default 5)
+	Connections      int           // number of SMPP connections (default 1)
 	WindowSize       int           // max outstanding submits per connection (default 10)
+	MaxTPS           int           // max submits per second over all connections, evenly spaced (default 0: no limit)
 	DeliverWorkers   int           // goroutines per connection for DLR/MO handling (default 8)
 	DeliverQueueSize int           // per-connection deliver queue buffer (default 25000)
 	ReconnectDelay   time.Duration // delay between reconnect attempts (default 5s)
-	SubmitTimeout    time.Duration // deadline for finding a connection with window capacity (default 60s)
+	SubmitTimeout    time.Duration // how long a submit waits for a connection with room in its window (default 60s)
 }
 
 // Pool manages multiple SMPP connections with windowed submits.
@@ -31,7 +32,10 @@ type Pool struct {
 	handler    DeliverHandler
 	logger     *zap.Logger
 	conns      []*poolConn
-	nextConn   uint64 // round-robin counter
+	nextConn   uint64        // round-robin counter
+	freed      chan struct{} // a token per place that became free, for Reserve
+	pace       pacer
+	stats      poolStats
 	mu         sync.RWMutex
 
 	ctx    context.Context // cancelled by Close
@@ -45,11 +49,14 @@ type poolConn struct {
 	index  int
 }
 
-// DefaultPoolConfig returns a PoolConfig with sensible defaults.
+// DefaultPoolConfig returns the defaults of PoolConfig. One connection with a
+// window of 10 is what operators and aggregators allow without asking. The
+// rate is part of every agreement and has no default that suits all of them:
+// set MaxTPS to it.
 func DefaultPoolConfig() PoolConfig {
 	return PoolConfig{
-		Connections:    5,
-		WindowSize:     1000,
+		Connections:    1,
+		WindowSize:     10,
 		DeliverWorkers: 8,
 		ReconnectDelay: 5 * time.Second,
 		SubmitTimeout:  60 * time.Second,
@@ -81,6 +88,10 @@ func NewPool(smppConfig Config, poolConfig PoolConfig, handler DeliverHandler, l
 		poolConfig: poolConfig,
 		handler:    handler,
 		logger:     logger,
+		freed:      make(chan struct{}, poolConfig.Connections*poolConfig.WindowSize),
+	}
+	if poolConfig.MaxTPS > 0 {
+		p.pace.gap = time.Second / time.Duration(poolConfig.MaxTPS)
 	}
 	p.ctx, p.cancel = context.WithCancel(context.Background())
 	return p
@@ -149,94 +160,182 @@ func (p *Pool) Connect(ctx context.Context) error {
 	return nil
 }
 
-// Submit sends an SMS via a pool connection using round-robin selection with
-// windowed back-pressure. If all windows are full, sleeps briefly and retries
-// until the submit timeout expires.
+// Submit sends an SMS on the next connection with room in its window and waits
+// for the response. If every window is full it waits up to SubmitTimeout.
 func (p *Pool) Submit(req *SubmitRequest) (*SubmitResponse, error) {
-	p.mu.RLock()
-	conns := p.conns
-	p.mu.RUnlock()
-
-	if len(conns) == 0 {
-		return nil, fmt.Errorf("pool not connected")
+	s, err := p.Reserve()
+	if err != nil {
+		return nil, err
 	}
-
-	numConns := uint64(len(conns))
-	deadline := time.Now().Add(p.poolConfig.SubmitTimeout)
-
-	for {
-		// Try each connection starting from the round-robin position.
-		start := atomic.AddUint64(&p.nextConn, 1)
-		for i := uint64(0); i < numConns; i++ {
-			idx := (start + i) % numConns
-			conn := conns[idx]
-
-			if !conn.client.IsBound() {
-				continue
-			}
-
-			select {
-			case conn.window <- struct{}{}:
-				resp, err := conn.client.Submit(req)
-				<-conn.window
-				return resp, err
-			default:
-			}
-		}
-
-		if time.Now().After(deadline) {
-			break
-		}
-
-		// All windows full — sleep briefly and retry. No goroutine overhead.
-		time.Sleep(5 * time.Millisecond)
-	}
-
-	return nil, fmt.Errorf("no bound connections with available window capacity")
+	return s.send(func(c *Client) (*SubmitResponse, error) { return c.Submit(req) })
 }
 
-// SubmitRaw sends a pre-built submit_sm body as-is via a pool connection.
-// Uses the same round-robin windowed selection as Submit.
+// SubmitRaw sends a pre-built submit_sm body as it is, like Submit.
 func (p *Pool) SubmitRaw(body []byte) (*SubmitResponse, error) {
+	s, err := p.Reserve()
+	if err != nil {
+		return nil, err
+	}
+	return s.SubmitRaw(body)
+}
+
+// Slot is the right to send one submit_sm now: a place in the window of a
+// connection, and its turn under MaxTPS. Use it at once, or Release it.
+type Slot struct {
+	p    *Pool
+	conn *poolConn
+}
+
+// Reserve waits for a place in the window of a bound connection, at most
+// SubmitTimeout, and then for the message's turn under MaxTPS. A caller that
+// records what it sends does so between Reserve and SubmitRaw: until then
+// nothing is on its way.
+func (p *Pool) Reserve() (*Slot, error) {
 	p.mu.RLock()
 	conns := p.conns
 	p.mu.RUnlock()
-
 	if len(conns) == 0 {
 		return nil, fmt.Errorf("pool not connected")
 	}
-
-	numConns := uint64(len(conns))
-	deadline := time.Now().Add(p.poolConfig.SubmitTimeout)
-
-	for {
-		start := atomic.AddUint64(&p.nextConn, 1)
-		for i := uint64(0); i < numConns; i++ {
-			idx := (start + i) % numConns
-			conn := conns[idx]
-
-			if !conn.client.IsBound() {
-				continue
-			}
-
-			select {
-			case conn.window <- struct{}{}:
-				resp, err := conn.client.SubmitRaw(body)
-				<-conn.window
-				return resp, err
-			default:
-			}
+	s := p.tryReserve(conns)
+	if s == nil {
+		p.stats.windowWaits.Add(1)
+		p.stats.waitingWindow.Add(1)
+		s = p.awaitSlot(conns)
+		p.stats.waitingWindow.Add(-1)
+		if s == nil {
+			return nil, fmt.Errorf("no bound connections with available window capacity")
 		}
-
-		if time.Now().After(deadline) {
-			break
-		}
-
-		// All windows full — sleep briefly and retry. No goroutine overhead.
-		time.Sleep(5 * time.Millisecond)
 	}
+	if d := p.pace.next(time.Now()); d > 0 {
+		p.stats.rateWaits.Add(1)
+		p.stats.waitingRate.Add(1)
+		t := time.NewTimer(d)
+		select {
+		case <-t.C:
+		case <-p.ctx.Done():
+		}
+		t.Stop()
+		p.stats.waitingRate.Add(-1)
+		if p.ctx.Err() != nil {
+			s.Release()
+			return nil, fmt.Errorf("pool closed")
+		}
+	}
+	return s, nil
+}
 
-	return nil, fmt.Errorf("no bound connections with available window capacity")
+// tryReserve takes a place on the next bound connection that has one, round
+// robin; nil if none has.
+func (p *Pool) tryReserve(conns []*poolConn) *Slot {
+	n := uint64(len(conns))
+	start := atomic.AddUint64(&p.nextConn, 1)
+	for i := range n {
+		conn := conns[(start+i)%n]
+		if !conn.client.IsBound() {
+			continue
+		}
+		select {
+		case conn.window <- struct{}{}:
+			return &Slot{p: p, conn: conn}
+		default:
+		}
+	}
+	return nil
+}
+
+// rebindCheck is how often a waiting submit looks for a connection that bound
+// again; a place that becomes free wakes it at once.
+const rebindCheck = 50 * time.Millisecond
+
+func (p *Pool) awaitSlot(conns []*poolConn) *Slot {
+	deadline := time.NewTimer(p.poolConfig.SubmitTimeout)
+	defer deadline.Stop()
+	check := time.NewTicker(rebindCheck)
+	defer check.Stop()
+	for {
+		select {
+		case <-p.freed:
+		case <-check.C:
+		case <-p.ctx.Done():
+			return nil
+		case <-deadline.C:
+			return nil
+		}
+		if s := p.tryReserve(conns); s != nil {
+			return s
+		}
+	}
+}
+
+// SubmitRaw sends the message the slot was reserved for and waits for the
+// response. The slot is free again afterwards.
+func (s *Slot) SubmitRaw(body []byte) (*SubmitResponse, error) {
+	return s.send(func(c *Client) (*SubmitResponse, error) { return c.SubmitRaw(body) })
+}
+
+func (s *Slot) send(f func(*Client) (*SubmitResponse, error)) (*SubmitResponse, error) {
+	defer s.Release()
+	s.p.stats.inFlight.Add(1)
+	defer s.p.stats.inFlight.Add(-1)
+	return f(s.conn.client)
+}
+
+// Release gives the slot back unused.
+func (s *Slot) Release() {
+	<-s.conn.window
+	select {
+	case s.p.freed <- struct{}{}:
+	default: // as many tokens as places: whoever waits finds one
+	}
+}
+
+// pacer spaces submits evenly: gap apart, no bursts after a pause. An SMSC
+// that counts per second then never counts more than the agreed rate.
+type pacer struct {
+	mu   sync.Mutex
+	gap  time.Duration // 0: no limit
+	free time.Time     // when the next submit may go
+}
+
+// next takes the next turn and returns how long it is away.
+func (l *pacer) next(now time.Time) time.Duration {
+	if l.gap == 0 {
+		return 0
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.free.Before(now) {
+		l.free = now
+	}
+	d := l.free.Sub(now)
+	l.free = l.free.Add(l.gap)
+	return d
+}
+
+type poolStats struct {
+	inFlight, waitingWindow, waitingRate atomic.Int64
+	windowWaits, rateWaits               atomic.Uint64
+}
+
+// PoolStats says how full a pool is and which limit holds submits back.
+type PoolStats struct {
+	Connections   int    // connections of the pool
+	Bound         int    // of these, bound now
+	InFlight      int    // submits sent and not answered yet
+	Window        int    // window size times connections, bound or not
+	WaitingWindow int    // submits waiting for a place in a window now
+	WaitingRate   int    // submits waiting for their turn under MaxTPS now
+	WindowWaits   uint64 // submits that had to wait for a place, since the start
+	RateWaits     uint64 // submits that had to wait for their turn, since the start
+}
+
+// Stats returns the state of the pool.
+func (p *Pool) Stats() PoolStats {
+	used, size := p.Window()
+	return PoolStats{Connections: p.poolConfig.Connections, Bound: p.ActiveConnections(), InFlight: used, Window: size,
+		WaitingWindow: int(p.stats.waitingWindow.Load()), WaitingRate: int(p.stats.waitingRate.Load()),
+		WindowWaits: p.stats.windowWaits.Load(), RateWaits: p.stats.rateWaits.Load()}
 }
 
 // Close shuts down the pool: stops the reconnect loops (an attempt in progress
@@ -323,14 +422,11 @@ func (p *Pool) ActiveConnections() int {
 // both summed over all connections of the pool, bound or not.
 func (p *Pool) Window() (used, size int) {
 	p.mu.RLock()
-	conns := p.conns
-	p.mu.RUnlock()
-
-	for _, conn := range conns {
+	defer p.mu.RUnlock()
+	for _, conn := range p.conns {
 		size += cap(conn.window)
-		used += len(conn.window)
 	}
-	return used, size
+	return int(p.stats.inFlight.Load()), size
 }
 
 // WindowUtilization returns the ratio of used window slots to total window

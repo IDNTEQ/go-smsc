@@ -1,0 +1,105 @@
+package smpp
+
+import (
+	"context"
+	"sync"
+	"testing"
+	"time"
+
+	"go.uber.org/zap"
+)
+
+// testPool connects a pool to a fake SMSC that answers a submit_sm after delay.
+func testPool(t *testing.T, cfg PoolConfig, delay time.Duration) *Pool {
+	t.Helper()
+	f := startFakeSMSC(t, func(c *fakeConn, p *PDU) {
+		if p.CommandID == CmdSubmitSM {
+			time.AfterFunc(delay, func() { c.answer(p, StatusOK, []byte("1\x00")) })
+			return
+		}
+		c.answer(p, StatusOK, []byte("smsc\x00"))
+	})
+	p := NewPool(f.config(), cfg, nil, zap.NewNop())
+	if err := p.Connect(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = p.Close() })
+	return p
+}
+
+// submitAll sends n messages at once and returns how long they took.
+func submitAll(t *testing.T, p *Pool, n int) time.Duration {
+	t.Helper()
+	start := time.Now()
+	var wg sync.WaitGroup
+	for range n {
+		wg.Go(func() {
+			if resp, err := p.SubmitRaw([]byte("x")); err != nil || resp.Error != nil {
+				t.Errorf("submit: %v %+v", err, resp)
+			}
+		})
+	}
+	wg.Wait()
+	return time.Since(start)
+}
+
+// MaxTPS spaces the submits of all connections evenly, without a burst at the
+// start or after a pause, and a submit that waits for its turn is not counted
+// as sent.
+func TestPoolMaxTPS(t *testing.T) {
+	p := testPool(t, PoolConfig{Connections: 2, WindowSize: 50, MaxTPS: 100}, 0)
+	for range 2 {
+		if d := submitAll(t, p, 51); d < 490*time.Millisecond {
+			t.Errorf("51 messages at 100 per second took %s, want 500 ms or more", d)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if st := p.Stats(); st.RateWaits < 90 || st.InFlight != 0 || st.WaitingRate != 0 || st.WindowWaits != 0 {
+		t.Errorf("stats %+v", st)
+	}
+}
+
+// A submit beyond the window waits, and goes as soon as an answer frees a place.
+func TestPoolWindowWait(t *testing.T) {
+	const delay = 60 * time.Millisecond
+	p := testPool(t, PoolConfig{Connections: 1, WindowSize: 5}, delay)
+	d := submitAll(t, p, 25)
+	if d < 5*delay {
+		t.Errorf("25 messages with a window of 5 took %s: more than 5 were on their way", d)
+	}
+	if st := p.Stats(); st.WindowWaits != 20 || st.WaitingWindow != 0 || st.InFlight != 0 || st.Window != 5 {
+		t.Errorf("stats %+v", st)
+	}
+}
+
+func TestPoolSubmitTimeoutWithFullWindow(t *testing.T) {
+	p := testPool(t, PoolConfig{Connections: 1, WindowSize: 1, SubmitTimeout: 30 * time.Millisecond}, 0)
+	s, err := p.Reserve()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if used, size := p.Window(); used != 0 || size != 1 {
+		t.Errorf("window %d of %d with a reserved place, want 0 of 1: nothing was sent", used, size)
+	}
+	if _, err := p.SubmitRaw([]byte("x")); err == nil {
+		t.Error("a submit without room in the window went out")
+	}
+	s.Release()
+	submitAll(t, p, 1)
+}
+
+// Close ends the wait for a turn under MaxTPS.
+func TestPoolCloseEndsRateWait(t *testing.T) {
+	p := testPool(t, PoolConfig{Connections: 1, WindowSize: 10, MaxTPS: 1}, 0)
+	submitAll(t, p, 1)
+	done := make(chan error, 1)
+	go func() {
+		_, err := p.SubmitRaw([]byte("x"))
+		done <- err
+	}()
+	waitFor(t, "the submit to wait for its turn", func() bool { return p.Stats().WaitingRate == 1 })
+	_ = p.Close()
+	if err := <-done; err == nil {
+		t.Error("the submit went out after Close")
+	}
+}

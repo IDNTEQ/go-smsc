@@ -46,6 +46,13 @@
 - Dashboard with the session orbit, queue tower, session events and throttling, served as custom
   elements at `/ui/widgets.js`.
 
+### Limits towards the next hops
+
+- SMPP library: `PoolConfig.MaxTPS` limits the messages per second over all connections of a pool,
+  evenly spaced; `Pool.Reserve` waits for the turn of a message without sending it, and `Pool.Stats`
+  says which limit holds submits back. The defaults of `DefaultPoolConfig` are one connection with a
+  window of 10, what operators allow without asking (were 5 and 1,000).
+
 ### Several sessions of one client
 
 - A client can hold several sessions under one `system_id`: more connections, or a transmitter and
