@@ -11,6 +11,8 @@ type SMPPSubmitter struct {
 	pool *smpp.Pool
 	sent atomic.Uint64
 	path string // delivery path of the pool (stage metrics)
+
+	fallbackOn []string // SouthboundPoolConfig.FallbackOn
 }
 
 // NewSMPPSubmitter creates a Submitter backed by an SMPP connection pool.
@@ -21,7 +23,8 @@ func NewSMPPSubmitter(pool *smpp.Pool) *SMPPSubmitter {
 // SubmitRaw forwards the raw submit_sm body byte-for-byte to the SMPP pool.
 func (s *SMPPSubmitter) SubmitRaw(body []byte) (*smpp.SubmitResponse, error) {
 	s.sent.Add(1)
-	return s.pool.SubmitRaw(body)
+	resp, err := s.pool.SubmitRaw(body)
+	return s.notServed(resp), err
 }
 
 // Path returns the delivery path of the pool: smpp, or map or diameter for a

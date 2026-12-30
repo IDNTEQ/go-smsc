@@ -35,6 +35,7 @@ settings as `GW_5G_*` variables.
 | `alert_fallback_min` | `60` | Try again after this time when an alert was promised but did not come |
 | `password_env` | | Environment variable with the password (any pool) |
 | `path` | `smpp` | What is behind the pool, for the stage metrics and the dashboard: `smpp` (an SMSC), `map` (ss7-gateway) or `diameter` (the Diameter gateway). `map` and `diameter` need `response_after_delivery` |
+| `fallback_on` | | Results of the subscriber lookup on which the message goes to the route's next pool, see [Next pool of the route](#next-pool-of-the-route). Only for `path` `map` and `diameter`; empty: never |
 
 ## Results
 
@@ -66,6 +67,42 @@ the decision to the application.
 Receipts that the gateway creates for a failed message carry the network error in `err` and
 `network_error_code`, and any vendor parameters (0x1400 to 0x3FFF) of the response. The text of the
 error is in the message log, in `reason` of `GET /api/v1/sms/{id}`, and in the log file.
+
+## Next pool of the route
+
+A route's `failover` strategy skips a pool that is down. A network gateway that is up can still be the
+wrong one for a subscriber: diameter-gateway cannot reach a handset whose HSS entry names only an MSC.
+`fallback_on` of the pool lists when such a message goes to the route's next pool in the same attempt, as
+`GW_5G_FALLBACK_ON` does for the 5G module ([5g.md](5g.md#paths-per-subscriber)). It is routing policy,
+so it is empty unless you set it: the message then fails with that result, or is tried again on the
+same route.
+
+| Condition | Meaning | Causes in `0x1401` |
+|---|---|---|
+| `not_diameter` | the HSS names only nodes without a Diameter identity: they need MAP (`path` `diameter` only) | code 315 |
+| `unknown_user` | the HLR or HSS does not know the subscriber | MAP 1, Diameter 5001 |
+| `absent` | the HLR or HSS says that the subscriber is absent | MAP 6 and 27, Diameter 5550 |
+| `no_lookup` | the HLR or HSS could not be asked or did not answer | codes 301 and 302, temporary failures of TCAP, SCCP or Diameter |
+
+Only failures of the lookup, before anything was sent to the handset, count. A failed delivery, an answer
+of the handset and an unknown outcome (a timeout, a broken connection, `command_status` 0x00000400)
+never move a message to another pool: the handset could get it twice. Without a next pool that is up the
+result stays what it was. `smscgw_path_fallback_total{from, to, reason}` counts the hand-overs, and a
+later attempt starts with the first pool again.
+
+Example: 4G over Diameter, MAP for subscribers that are only on 2G or 3G.
+
+```json
+{
+  "pools": [
+    {"name": "sgd", "path": "diameter", "host": "127.0.0.1", "port": 2776, "system_id": "smsc",
+     "password_env": "SGD_PASSWORD", "response_after_delivery": true, "fallback_on": ["not_diameter", "unknown_user"]},
+    {"name": "ss7", "path": "map", "host": "127.0.0.1", "port": 2775, "system_id": "smsc",
+     "password_env": "SS7_PASSWORD", "response_after_delivery": true}
+  ],
+  "mt_routes": [{"prefix": "*", "strategy": "failover", "pools": [{"name": "sgd"}, {"name": "ss7"}]}]
+}
+```
 
 ## Reason of a failure
 
