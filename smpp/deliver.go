@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -132,8 +133,9 @@ func ParseDeliver(body []byte) (*Deliver, error) {
 }
 
 // RewriteReceiptID returns a copy of a delivery receipt body in which the
-// message id oldID is replaced by newID: in the receipt text ("id:<oldID>")
-// and in the receipted_message_id TLV. Every other field and TLV, and the
+// message id oldID is replaced by newID: in the receipt text ("id:<oldID>"; in
+// short_message, or in the message_payload TLV when short_message is empty) and
+// in the receipted_message_id TLV. Every other field and TLV, and the
 // order of the TLVs, is kept byte for byte.
 func RewriteReceiptID(body []byte, oldID, newID string) ([]byte, error) {
 	l, err := parseDeliverLayout(body)
@@ -163,14 +165,16 @@ func RewriteReceiptID(body []byte, oldID, newID string) ([]byte, error) {
 			return nil, fmt.Errorf("truncated TLV 0x%04X", uint16(tag))
 		}
 		val := tlvs[off+tlvHeaderLen : off+tlvHeaderLen+n]
-		if tag == TagReceiptedMessageID && strings.TrimRight(string(val), "\x00") == oldID {
-			v := append([]byte(newID), 0) // C-octet string
-			var hdr [tlvHeaderLen]byte
-			binary.BigEndian.PutUint16(hdr[0:], uint16(tag))
-			binary.BigEndian.PutUint16(hdr[2:], uint16(len(v)))
-			out = append(out, hdr[:]...)
-			out = append(out, v...)
-		} else {
+		switch {
+		case tag == TagReceiptedMessageID && strings.TrimRight(string(val), "\x00") == oldID:
+			out = AppendTLV(out, tag, append([]byte(newID), 0)) // C-octet string
+		case tag == TagMessagePayload && smLen == 0:
+			v := bytes.Replace(val, []byte("id:"+oldID), []byte("id:"+newID), 1)
+			if len(v) > math.MaxUint16 {
+				return nil, fmt.Errorf("receipt text too long after rewrite (%d bytes)", len(v))
+			}
+			out = AppendTLV(out, tag, v)
+		default:
 			out = append(out, tlvs[off:off+tlvHeaderLen+n]...)
 		}
 		off += tlvHeaderLen + n

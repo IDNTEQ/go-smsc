@@ -5,6 +5,8 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"sync"
 	"testing"
 	"time"
@@ -432,5 +434,101 @@ func TestExpiryDoesNotTakeInflightReceipt(t *testing.T) {
 	}
 	if got["GW-R"] != nil {
 		t.Fatal("the refused submit took the accepted submit's receipt")
+	}
+}
+
+// TestReleasedReceiptDoesNotHoldTheForwardWorker: a client that is slow to take
+// a receipt released by its submit does not keep the forward worker from
+// sending the next message; with all release slots taken the receipt waits in
+// the store.
+func TestReleasedReceiptDoesNotHoldTheForwardWorker(t *testing.T) {
+	calls, unblock := make(chan string, 10), make(chan struct{})
+	hook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		calls <- req.URL.Path
+		<-unblock
+	}))
+	defer hook.Close()
+	defer close(unblock)
+	r := NewRouter(openTestStore(t), newTestMetrics(), Config{ForwardQueueSize: 10, CallbackAllow: []string{"127.0.0.1"}}, zaptest.NewLogger(t))
+	r.SetServer(NewServer(Config{}, nil, newTestMetrics(), zap.NewNop()))
+	t.Cleanup(r.StopDeliveries) // before the store closes
+	south := &overtakingSubmitter{router: r, status: "DELIVRD"}
+	routeAllTo(t, r, south)
+	sent := func() int { south.mu.Lock(); defer south.mu.Unlock(); return south.n }
+	send := func(id, conn string) {
+		if err := r.store.SetJSON("callback:"+id, &CallbackRecord{GwMsgID: id, CallbackURL: hook.URL + "/" + id}); err != nil {
+			t.Fatal(err)
+		}
+		r.enqueueForward(forwardTask{msg: &PendingSubmit{GwMsgID: id, ConnID: conn, MSISDN: "4917", SourceAddr: "1",
+			RawBody: BuildSubmitSMBody("1", "4917", []byte("hi")), EnqueuedAt: time.Now()}})
+	}
+	r.StartForwardWorkers(1)
+	send("GW-1", "rest-api")
+	if got := <-calls; got != "/GW-1" {
+		t.Fatalf("callback %s", got)
+	}
+	for range maxReleasing - 1 {
+		r.releasing <- struct{}{}
+	}
+	send("GW-2", "rest-api")
+	send("GW-3", "engine")
+	waitUntil(t, "messages behind the slow receipt sent", func() bool { return sent() == 3 })
+	waitUntil(t, "receipt for the engine in the store", func() bool { return r.store.PendingRetryCount() == 1 })
+	var cb CallbackRecord
+	if err := r.store.GetJSON("callback:GW-2", &cb); err != nil || cb.Payload == nil || cb.Payload.Status != "DELIVRD" || cb.Retries != 0 {
+		t.Errorf("stored callback %+v, %v", cb, err)
+	}
+	go r.drainCallbackRetries()
+	select {
+	case got := <-calls:
+		if got != "/GW-2" {
+			t.Errorf("callback %s", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("the stored callback is not sent")
+	}
+}
+
+// TestRefusalsOfTwoSenders: refused submits of two senders to one handset. The
+// failure receipt of the second sender, which comes first, goes to the second.
+func TestRefusalsOfTwoSenders(t *testing.T) {
+	const dst = "99910000090"
+	setup := func(t *testing.T) (*Router, *rejectedSubmit) {
+		r := NewRouter(openTestStore(t), newTestMetrics(),
+			Config{ForwardQueueSize: 10, RejectReceiptWaitMs: 60000, EarlyReceiptWaitMs: 60000}, zaptest.NewLogger(t))
+		r.SetServer(NewServer(Config{}, nil, newTestMetrics(), zap.NewNop()))
+		r.awaitRejectReceipt("GW-A", "shop", dst, "1111", 0x45)
+		r.awaitRejectReceipt("GW-B", "bank", dst, "2222", 0x45)
+		return r, r.rejected.byDest[dst][0]
+	}
+	for name, addrs := range map[string][2]string{"swapped": {dst, "2222"}, "not swapped": {"2222", dst}} {
+		r, _ := setup(t)
+		if rs := r.takeRejected(addrs[0], addrs[1]); rs == nil || rs.gwMsgID != "GW-B" {
+			t.Errorf("%s: %+v", name, rs)
+		}
+		// Only A is left, and only one sender: the SMSC may have changed it.
+		if rs := r.takeRejected(dst, "3333"); rs == nil || rs.gwMsgID != "GW-A" {
+			t.Errorf("%s: %+v", name, rs)
+		}
+	}
+	r, a := setup(t)
+	if rs := r.takeRejected(dst, "3333"); rs != nil {
+		t.Errorf("a receipt for neither sender went to %s", rs.gwMsgID)
+	}
+	// A's wait ends while B's receipt is held.
+	d, err := smpp.ParseDeliver(receipt(dst, "2222", "SMSC-B", "UNDELIV", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.HandleDeliver(d); err != nil {
+		t.Fatal(err)
+	}
+	if m := r.refusalExpired(a); len(m) != 1 || m[0].rs != a || m[0].held != nil {
+		t.Errorf("A took B's receipt: %+v", m)
+	}
+	r.early.mu.Lock()
+	defer r.early.mu.Unlock()
+	if r.early.byID["SMSC-B"] == nil {
+		t.Error("B's receipt is gone")
 	}
 }

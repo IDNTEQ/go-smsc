@@ -257,3 +257,29 @@ func activeIDs(t *testing.T, store *MessageStore) []string {
 	}
 	return ids
 }
+
+// Messages that already wait for a forward worker, or were read from the store
+// for their next attempt, when an operator pauses their account go back into
+// the store and follow after the resume.
+func TestPauseHoldsMessagesInTheForwardQueue(t *testing.T) {
+	south := &countingSubmitter{}
+	r := forwardQueueRouter(t, south, Config{ForwardQueueSize: 100, MaxSubmitRetries: 1, SubmitRetryInterval: time.Hour})
+	for n := range 5 {
+		forward(r, n)
+	}
+	held := testMessage(5)
+	held.NextAttempt, held.Deadline = time.Now(), time.Now().Add(time.Hour)
+	if err := r.store.SetPaused("engine", true); err != nil {
+		t.Fatal(err)
+	}
+	r.StartForwardWorkers(2)
+	r.retryHeld([]*PendingSubmit{held})
+	waitUntil(t, "all messages back in the store", func() bool { return r.SubmitRetryCount() == 6 })
+	if n := south.total(); n != 0 {
+		t.Errorf("%d messages of the paused account sent", n)
+	}
+	if err := r.store.SetPaused("engine", false); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, "all messages sent after the resume", func() bool { return south.total() == 6 })
+}

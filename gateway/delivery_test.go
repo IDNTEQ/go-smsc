@@ -658,3 +658,20 @@ func TestRetriesToOneHandsetDoNotOverlap(t *testing.T) {
 		t.Errorf("left over: %v %d", r.handsets, r.retrying)
 	}
 }
+
+// A relative validity_period runs from when the message was accepted, not from
+// its first attempt: here the message waited longer than that.
+func TestValidityRunsFromTheAcceptance(t *testing.T) {
+	body := smpp.EncodeSubmitSM("1", 1, 1, testDest, 1, 1, 0, 0, 0, 1, []byte("hi"))
+	at := strings.Index(string(body), testDest) + len(testDest) + 1 + 3 + 1
+	body = []byte(string(body[:at]) + "000000010000000R" + string(body[at:]))
+	now := time.Now()
+	if _, ok := smpp.ValidityEnd(body, now); !ok {
+		t.Fatalf("no validity_period in % x", body)
+	}
+	p := &PendingSubmit{RawBody: body, EnqueuedAt: now.Add(-2 * time.Hour)}
+	p.setDeadline(&DeliveryPolicy{MaxAge: 24 * time.Hour})
+	if want := now.Add(-time.Hour); p.Deadline.Sub(want).Abs() > time.Minute {
+		t.Errorf("deadline %s, want %s", p.Deadline, want)
+	}
+}

@@ -52,8 +52,9 @@ type MOCallbackPayload struct {
 	Timestamp time.Time `json:"timestamp"`
 }
 
-// deliverDLRCallback sends a DLR notification to the registered callback URL.
-func (r *Router) deliverDLRCallback(gwMsgID, status, destAddr, sourceAddr string) {
+// deliverDLRCallback sends a DLR notification to the registered callback URL,
+// or with later leaves the first attempt to RunCallbackRetryLoop.
+func (r *Router) deliverDLRCallback(gwMsgID, status, destAddr, sourceAddr string, later bool) {
 	if r.store == nil {
 		return
 	}
@@ -73,6 +74,11 @@ func (r *Router) deliverDLRCallback(gwMsgID, status, destAddr, sourceAddr string
 		Timestamp: time.Now(),
 	}
 
+	if later {
+		cb.Payload = &payload
+		r.scheduleCallback(&cb, 0)
+		return
+	}
 	if err := r.postCallback(cb.CallbackURL, payload); err != nil {
 		r.logger.Warn("DLR callback failed, enqueueing retry",
 			zap.String("gw_msg_id", gwMsgID),
@@ -226,12 +232,15 @@ func (r *Router) enqueueCallbackRetry(gwMsgID string, cb *CallbackRecord) {
 	delay := delays[cb.Retries]
 
 	cb.Retries++
-	cb.NextAttempt = time.Now().Add(delay)
+	r.scheduleCallback(cb, delay)
+}
 
-	retryKey := fmt.Sprintf("callback-retry:%d:%s", cb.NextAttempt.UnixNano(), gwMsgID)
-	_ = r.store.SetJSON(retryKey, cb)
-	// Keep the callback: record for DLR info lookup
-	_ = r.store.SetJSON("callback:"+gwMsgID, cb)
+// scheduleCallback stores a callback for its next attempt after delay.
+func (r *Router) scheduleCallback(cb *CallbackRecord, delay time.Duration) {
+	cb.NextAttempt = time.Now().Add(delay)
+	// The callback: record first: the retry reads it.
+	_ = r.store.SetJSON("callback:"+cb.GwMsgID, cb)
+	_ = r.store.SetJSON(fmt.Sprintf("callback-retry:%d:%s", cb.NextAttempt.UnixNano(), cb.GwMsgID), cb)
 }
 
 // RunCallbackRetryLoop sends due callbacks again. An MO that its target has not

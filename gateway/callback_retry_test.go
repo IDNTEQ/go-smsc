@@ -132,7 +132,7 @@ func TestDLRCallback_RetryKeepsTheStatus(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	r.deliverDLRCallback("GW-new", "UNDELIV", "491700000001", "SHOP")
+	r.deliverDLRCallback("GW-new", "UNDELIV", "491700000001", "SHOP", false)
 	if err := store.SetMessageStatus(&MessageStatus{GwMsgID: "GW-old", To: "491700000002", From: "SHOP", Status: "failed", DLRStatus: "EXPIRED"}); err != nil {
 		t.Fatal(err)
 	}

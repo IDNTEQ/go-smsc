@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -15,7 +16,9 @@ import (
 // a vendor TLV. That receipt carries a fresh message id, because the ESME
 // never got one. The router keeps the refused submit for a short while and
 // matches such a receipt to it by address; without a receipt in time, the
-// engine gets a synthetic UNDELIV receipt.
+// engine gets a synthetic UNDELIV receipt. Refused submits to one handset from
+// different senders are told apart by the receipt's other address
+// (pickRefused).
 
 type rejectedSubmit struct {
 	gwMsgID    string
@@ -75,22 +78,47 @@ func (r *Router) awaitRejectReceipt(gwMsgID, connID, destAddr, sourceAddr string
 	r.rejected.byDest[destAddr] = append(r.rejected.byDest[destAddr], rs)
 }
 
-// takeRejected returns and forgets the oldest refused submit to this
-// receipt's handset address (a receipt's source_addr is the original
-// destination; destAddr is checked too for SMSCs that do not swap them).
+// pickRefused returns the index of the refused submit in list (all to one
+// handset, oldest first) that a receipt belongs to, whose address besides the
+// handset's is sender; -1 for none. An SMSC can write another sender than the
+// submit had, so without an exact match the oldest one takes the receipt, but
+// only when all have the same sender: with several senders the receipt could go
+// to the wrong client.
+func pickRefused(list []*rejectedSubmit, sender string) int {
+	if len(list) == 0 {
+		return -1
+	}
+	oneSender := true
+	for i, rs := range list {
+		if waitKeyDigits(rs.sourceAddr) == waitKeyDigits(sender) {
+			return i
+		}
+		oneSender = oneSender && rs.sourceAddr == list[0].sourceAddr
+	}
+	if oneSender {
+		return 0
+	}
+	return -1
+}
+
+// takeRejected returns and forgets the refused submit a receipt belongs to
+// (a receipt's source_addr is the original destination; destAddr is checked
+// too for SMSCs that do not swap them).
 func (r *Router) takeRejected(sourceAddr, destAddr string) *rejectedSubmit {
 	r.rejected.mu.Lock()
 	defer r.rejected.mu.Unlock()
-	for _, addr := range []string{sourceAddr, destAddr} {
+	for _, a := range [][2]string{{sourceAddr, destAddr}, {destAddr, sourceAddr}} {
+		addr, sender := a[0], a[1]
 		list := r.rejected.byDest[addr]
-		if len(list) == 0 {
+		i := pickRefused(list, sender)
+		if i < 0 {
 			continue
 		}
-		rs := list[0]
+		rs := list[i]
 		if len(list) == 1 {
 			delete(r.rejected.byDest, addr)
 		} else {
-			r.rejected.byDest[addr] = list[1:]
+			r.rejected.byDest[addr] = slices.Concat(list[:i], list[i+1:])
 		}
 		if rs.timer != nil {
 			rs.timer.Stop()
@@ -102,8 +130,8 @@ func (r *Router) takeRejected(sourceAddr, destAddr string) *rejectedSubmit {
 
 // takeRejectedThrough removes and returns the refused submits to rs's
 // address up to and including rs, oldest first (none if rs is gone), and
-// stops their timers.
-func (r *Router) takeRejectedThrough(rs *rejectedSubmit) []*rejectedSubmit {
+// stops their timers. rest are the newer ones, which wait on.
+func (r *Router) takeRejectedThrough(rs *rejectedSubmit) (due, rest []*rejectedSubmit) {
 	r.rejected.mu.Lock()
 	defer r.rejected.mu.Unlock()
 	list := r.rejected.byDest[rs.destAddr]
@@ -111,8 +139,8 @@ func (r *Router) takeRejectedThrough(rs *rejectedSubmit) []*rejectedSubmit {
 		if x != rs {
 			continue
 		}
-		due := append([]*rejectedSubmit(nil), list[:i+1]...)
-		if rest := list[i+1:]; len(rest) == 0 {
+		due, rest = slices.Clone(list[:i+1]), slices.Clone(list[i+1:])
+		if len(rest) == 0 {
 			delete(r.rejected.byDest, rs.destAddr)
 		} else {
 			r.rejected.byDest[rs.destAddr] = rest
@@ -122,7 +150,7 @@ func (r *Router) takeRejectedThrough(rs *rejectedSubmit) []*rejectedSubmit {
 				d.timer.Stop()
 			}
 		}
-		return due
+		return due, rest
 	}
-	return nil
+	return nil, nil
 }

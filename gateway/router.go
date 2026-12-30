@@ -80,6 +80,7 @@ type Router struct {
 	// Receipts that came before their submit's SMSC id was stored.
 	early            *earlyReceipts
 	earlyReceiptWait time.Duration
+	releasing        chan struct{} // a slot per released receipt on its way north
 
 	// Bounded worker pool for southbound forwarding.
 	forwardCh chan forwardTask
@@ -136,6 +137,7 @@ func NewRouter(store *MessageStore, metrics *Metrics, cfg Config, logger *zap.Lo
 		rejectReceiptWait: time.Duration(cfg.RejectReceiptWaitMs) * time.Millisecond,
 		rejected:          newRejectedSubmits(),
 		early:             newEarlyReceipts(),
+		releasing:         make(chan struct{}, maxReleasing),
 		earlyReceiptWait:  time.Duration(cfg.EarlyReceiptWaitMs) * time.Millisecond,
 		rateLimitTPS:      cfg.RateLimitTPS,
 		maxSubmitRetries:  cfg.MaxSubmitRetries,
@@ -269,9 +271,11 @@ func (r *Router) forwardWorker() {
 		// When the gateway stops, what is left in the queue stays recorded as
 		// active and RecoverDeliveries takes it up.
 		if r.beginDelivery() {
-			if task.msg.RetryCount == 0 {
+			switch {
+			case r.parkPaused(task.msg):
+			case task.msg.RetryCount == 0:
 				r.forwardSubmitRaw(task.msg)
-			} else {
+			default:
 				r.retrySubmit(task.msg)
 			}
 			r.deliveries.Done()
@@ -280,6 +284,19 @@ func (r *Router) forwardWorker() {
 			task.conn.InFlightAdd(-1)
 		}
 	}
+}
+
+// parkPaused puts a message back into the store when its account was paused
+// after the message left it or the client; it returns whether it did.
+func (r *Router) parkPaused(p *PendingSubmit) bool {
+	if r.store == nil || !r.store.Paused(p.ConnID) {
+		return false
+	}
+	if err := r.store.EnqueueSubmitRetry(p); err != nil {
+		// Still recorded as active: RecoverDeliveries takes it up.
+		r.logger.Error("cannot put a message of a paused account back", zap.String("gw_msg_id", p.GwMsgID), zap.Error(err))
+	}
+	return true
 }
 
 // nextMsgID generates a unique gateway message ID.
@@ -650,7 +667,7 @@ func (r *Router) handleDLR(d *smpp.Deliver, start time.Time) {
 	if corr == nil {
 		return // held until its submit is correlated, or dropped
 	}
-	_ = r.routeReceipt(d, start, smscID, receipt.Status, corr)
+	_ = r.routeReceipt(d, start, smscID, receipt.Status, corr, false)
 }
 
 // receiptCorrelation finds the submit a receipt belongs to. A receipt with
@@ -664,8 +681,9 @@ func (r *Router) receiptCorrelation(d *smpp.Deliver, smscID, status string, star
 }
 
 // routeReceipt sends a receipt to the engine that submitted its message,
-// with the SMSC id replaced by the gateway id.
-func (r *Router) routeReceipt(d *smpp.Deliver, start time.Time, smscID, status string, corr *correlation) error {
+// with the SMSC id replaced by the gateway id. later: it does not go out now
+// but waits in the store for the retry loops.
+func (r *Router) routeReceipt(d *smpp.Deliver, start time.Time, smscID, status string, corr *correlation, later bool) error {
 	sourceAddr, destAddr, esmClass := d.SourceAddr, d.DestAddr, d.ESMClass
 
 	// Translate the message ID in the receipt from SMSC ID to gateway ID.
@@ -693,7 +711,7 @@ func (r *Router) routeReceipt(d *smpp.Deliver, start time.Time, smscID, status s
 	// REST-originated submissions: there is no SMPP connection to deliver to.
 	// The DLR callback IS the terminal delivery path.
 	if connID == "rest-api" {
-		r.deliverDLRCallback(corr.GwMsgID, status, destAddr, sourceAddr)
+		r.deliverDLRCallback(corr.GwMsgID, status, destAddr, sourceAddr, later)
 
 		// Update durable status for REST query.
 		if r.store != nil {
@@ -716,7 +734,15 @@ func (r *Router) routeReceipt(d *smpp.Deliver, start time.Time, smscID, status s
 	}
 
 	// SMPP-originated submissions: deliver DLR back to engine via SMPP.
-	delivered, _ := r.deliverWithGrace(connID, body, corr.MSISDN, esmClass, sourceAddr, destAddr, corr.GwMsgID, true)
+	delivered := false
+	if later && r.store != nil {
+		if err := r.store.EnqueueRetry(corr.GwMsgID, &PendingDeliver{TargetConnID: connID, MSISDN: corr.MSISDN, PDUBody: body,
+			ESMClass: esmClass, SourceAddr: sourceAddr, DestAddr: destAddr, EnqueuedAt: time.Now()}); err != nil {
+			r.logger.Error("cannot store a receipt", zap.String("gw_msg_id", corr.GwMsgID), zap.Error(err))
+		}
+	} else {
+		delivered, _ = r.deliverWithGrace(connID, body, corr.MSISDN, esmClass, sourceAddr, destAddr, corr.GwMsgID, true)
+	}
 
 	if delivered {
 		// Clean up correlation after DLR delivered.
@@ -731,7 +757,7 @@ func (r *Router) routeReceipt(d *smpp.Deliver, start time.Time, smscID, status s
 
 		// Also deliver DLR via REST callback if registered (SMPP submit
 		// with callback_url set via a future hybrid path).
-		r.deliverDLRCallback(corr.GwMsgID, status, destAddr, sourceAddr)
+		r.deliverDLRCallback(corr.GwMsgID, status, destAddr, sourceAddr, false)
 	} else {
 		r.metrics.DLRTotal.WithLabelValues(status, "buffered").Inc()
 		r.logReceipt(smscID, status, corr, "buffered")
@@ -1147,7 +1173,7 @@ func (r *Router) sendFinalReceipt(connID, gwMsgID, destAddr, sourceAddr string, 
 				st.Reason = f.Reason
 			})
 		}
-		r.deliverDLRCallback(gwMsgID, f.Stat, destAddr, sourceAddr)
+		r.deliverDLRCallback(gwMsgID, f.Stat, destAddr, sourceAddr, false)
 		r.gwCorrelation.Delete(gwMsgID)
 		r.logger.Info("synthetic failure DLR for REST submission",
 			zap.String("gw_msg_id", gwMsgID),
