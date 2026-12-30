@@ -18,7 +18,9 @@ updates:
         patterns: ["*"]
         update-types: [major]
   - package-ecosystem: docker
-    directory: /cmd/smsc-gateway
+    directories:
+      - /cmd/smsc-gateway
+      - /cmd/mock-smsc
     schedule:
       interval: monthly
     open-pull-requests-limit: 2
