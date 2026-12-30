@@ -257,7 +257,7 @@ type storedDeliver struct {
 // StoredDelivers returns the receipts and MO that take accepts, oldest first,
 // and removes those older than maxAge. The entries stay in the store until
 // DropDeliver.
-func (s *MessageStore) StoredDelivers(maxAge time.Duration, take func(*PendingDeliver) bool) ([]*storedDeliver, error) {
+func (s *MessageStore) StoredDelivers(maxAge time.Duration, take func(*storedDeliver) bool) ([]*storedDeliver, error) {
 	stale := time.Now().Add(-maxAge)
 	var out, old []*storedDeliver
 	err := s.ScanPrefix("retry:", func(key string, data []byte) error {
@@ -268,7 +268,7 @@ func (s *MessageStore) StoredDelivers(maxAge time.Duration, take func(*PendingDe
 		switch {
 		case d.EnqueuedAt.Before(stale):
 			old = append(old, d)
-		case take(&d.PendingDeliver):
+		case take(d):
 			out = append(out, d)
 		}
 		return nil
