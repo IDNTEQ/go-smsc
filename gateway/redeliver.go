@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"errors"
+	"maps"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -76,16 +77,16 @@ func (r *Router) redeliverStored(maxAge time.Duration) {
 	}
 	defer r.deliveries.Done()
 	q := &r.redelivery
+	// The clients with a pass running, as of now: the scan sees the store as it
+	// is when it starts, also what such a pass delivers and removes meanwhile.
+	q.mu.Lock()
+	busy := maps.Clone(q.busy)
+	q.mu.Unlock()
 	due := map[string]int{}
 	target := map[*PendingDeliver]string{}
 	list, err := r.store.StoredDelivers(maxAge, func(p *PendingDeliver) bool {
 		to := r.deliverTarget(p)
-		if to == "" || due[to] >= q.batch {
-			return false
-		}
-		q.mu.Lock()
-		defer q.mu.Unlock()
-		if q.busy[to] {
+		if to == "" || busy[to] || due[to] >= q.batch {
 			return false
 		}
 		due[to]++

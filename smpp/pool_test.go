@@ -103,3 +103,29 @@ func TestPoolCloseEndsRateWait(t *testing.T) {
 		t.Error("the submit went out after Close")
 	}
 }
+
+// After the process stood still, waiting submits do not go all at once: at most
+// what fits into timerSlack is made up for.
+func TestPacerAfterAStall(t *testing.T) {
+	now := time.Unix(1000, 0)
+	l := pacer{gap: time.Millisecond}
+	for range 10 {
+		if d := l.next(now); d > 0 {
+			now = now.Add(d)
+		}
+	}
+	now = now.Add(3 * time.Second) // nothing ran
+	burst := 0
+	for l.next(now) <= 0 {
+		burst++
+	}
+	if most := int(timerSlack/l.gap) + 1; burst > most {
+		t.Errorf("%d submits at once after a stall, want at most %d", burst, most)
+	}
+	slow := pacer{gap: 10 * time.Millisecond}
+	slow.next(now)
+	now = now.Add(time.Second)
+	if slow.next(now) > 0 || slow.next(now) != 10*time.Millisecond {
+		t.Error("a slow rate caught up after a pause")
+	}
+}
