@@ -28,13 +28,15 @@ type redelivery struct {
 
 	mu   sync.Mutex
 	busy map[string]bool // clients with a pass running
+	sent map[string]bool // store keys of the entries in those passes
 }
 
 func (q *redelivery) init(batch int) {
 	if batch <= 0 {
 		batch = 200
 	}
-	q.batch, q.again, q.busy = batch, make(chan struct{}, 1), map[string]bool{}
+	q.batch, q.again = batch, make(chan struct{}, 1)
+	q.busy, q.sent = map[string]bool{}, map[string]bool{}
 }
 
 // poke starts the next pass now instead of at the next interval.
@@ -88,17 +90,20 @@ func (r *Router) redeliverStored(maxAge time.Duration) {
 	// The clients with a pass running, as of now: the scan sees the store as it
 	// is when it starts, also what such a pass delivers and removes meanwhile.
 	q.mu.Lock()
-	busy := maps.Clone(q.busy)
+	busy, sent := maps.Clone(q.busy), maps.Clone(q.sent)
 	q.mu.Unlock()
 	due := map[string]int{}
-	target := map[*PendingDeliver]string{}
-	list, err := r.store.StoredDelivers(maxAge, func(p *PendingDeliver) bool {
-		to := r.deliverTarget(p)
+	target := map[*storedDeliver]string{}
+	list, err := r.store.StoredDelivers(maxAge, func(d *storedDeliver) bool {
+		if sent[d.key] { // an MO on its way to one client must not go to another
+			return false
+		}
+		to := r.deliverTarget(&d.PendingDeliver)
 		if to == "" || busy[to] || due[to] >= q.batch {
 			return false
 		}
 		due[to]++
-		target[p] = to
+		target[d] = to
 		return true
 	})
 	if err != nil {
@@ -106,7 +111,7 @@ func (r *Router) redeliverStored(maxAge time.Duration) {
 	}
 	byClient := map[string][]*storedDeliver{}
 	for _, d := range list {
-		to := target[&d.PendingDeliver]
+		to := target[d]
 		byClient[to] = append(byClient[to], d)
 	}
 	for to, batch := range byClient {
@@ -115,12 +120,18 @@ func (r *Router) redeliverStored(maxAge time.Duration) {
 		}
 		q.mu.Lock()
 		q.busy[to] = true
+		for _, d := range batch {
+			q.sent[d.key] = true
+		}
 		q.mu.Unlock()
 		go func() {
 			defer r.deliveries.Done()
 			more := r.redeliver(to, batch)
 			q.mu.Lock()
 			delete(q.busy, to)
+			for _, d := range batch {
+				delete(q.sent, d.key)
+			}
 			q.mu.Unlock()
 			if more && len(batch) == q.batch {
 				q.poke()
