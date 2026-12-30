@@ -431,7 +431,11 @@ func (a *Authenticator) Principal(r *http.Request) (*Principal, error) {
 	if err != nil {
 		return nil, fmt.Errorf("invalid or expired token")
 	}
-	return &Principal{User: user.Username, Role: user.Role, Via: via, Scope: claims.Scope, Local: user}, nil
+	scope := claims.Scope
+	if user.MustChange {
+		scope = scopePassword // also when an admin asked for it after the sign-in
+	}
+	return &Principal{User: user.Username, Role: user.Role, Via: via, Scope: scope, Local: user}, nil
 }
 
 // Middleware puts the principal in the request context, or answers 401.

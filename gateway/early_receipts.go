@@ -163,29 +163,34 @@ func (r *Router) correlate(smscID string, corr *correlation) {
 }
 
 // maxReleasing bounds the released receipts that are on their way north at the
-// same time.
-const maxReleasing = 64
+// same time; one more waits up to releaseWait for its turn.
+const (
+	maxReleasing = 64
+	releaseWait  = time.Second
+)
 
 // releaseReceipt routes a receipt that was held for its submit. The caller is
 // the forward worker of the submit, and a client can take 10 seconds to answer
-// a receipt, so the receipt goes north in the background. When maxReleasing
-// are on their way already, or the gateway stops, it waits in the store like
-// one whose client is away.
+// a receipt, so the receipt goes north in the background. When its turn does
+// not come within releaseWait (slow clients), or the gateway stops, it waits in
+// the store like one whose client is away.
 func (r *Router) releaseReceipt(e *earlyReceipt, smscID string, corr *correlation) {
-	select {
-	case r.releasing <- struct{}{}:
-		if r.beginDelivery() {
-			go func() {
-				defer r.deliveries.Done()
-				defer func() { <-r.releasing }()
-				_ = r.routeReceipt(e.d, e.start, smscID, e.status, corr, false)
-			}()
-			return
-		}
-		<-r.releasing
-	default:
+	if !r.beginDelivery() {
+		_ = r.routeReceipt(e.d, e.start, smscID, e.status, corr, true)
+		return
 	}
-	_ = r.routeReceipt(e.d, e.start, smscID, e.status, corr, true)
+	go func() {
+		defer r.deliveries.Done()
+		turn := time.NewTimer(releaseWait)
+		defer turn.Stop()
+		select {
+		case r.releasing <- struct{}{}:
+			defer func() { <-r.releasing }()
+			_ = r.routeReceipt(e.d, e.start, smscID, e.status, corr, false)
+		case <-turn.C:
+			_ = r.routeReceipt(e.d, e.start, smscID, e.status, corr, true)
+		}
+	}()
 }
 
 // expireEarlyReceipt ends the wait of a held receipt: it goes to a refused

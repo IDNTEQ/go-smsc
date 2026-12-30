@@ -29,6 +29,10 @@
 
 ### Admin UI
 
+- Admin kit 1.1.1: an address with an invalid percent-encoding shows "not found", and names with a
+  percent sign open.
+- The device gateway with handsets connected is shown as up, with their number, and counts in "Next
+  hops up"; it said that no device was connected.
 - New admin UI on the IDNTEQ admin kit, embedded in the binary: no CDN and no JavaScript build.
   It replaces the earlier UI.
 - Every object has its own page and address: ESME accounts, sessions, next-hop pools, routes,
@@ -48,6 +52,7 @@
 - Audit log of every change and sign-in (`GW_AUDIT_RETENTION_DAYS`).
 - Sessions in an HttpOnly SameSite=Strict cookie; a first password must be changed; tokens
   issued before a password change stop working; sign-in attempts are limited per address.
+- A password change that an admin asks for also applies to the user's open sessions.
 - Request bodies limited to 1 MiB. REST message reads are scoped to the API key that sent them.
 
 ### Security
@@ -60,7 +65,8 @@
 - HTTP callbacks (MO routes with an http target, the REST `callback_url`) cannot reach loopback,
   private, link-local, unspecified or other internal addresses unless `GW_CALLBACK_ALLOW` lists
   them. The URL is checked when it is set (the request is refused) and the address at every
-  connection, so DNS rebinding does not get around it. Redirects are not followed, and a proxy
+  connection, so DNS rebinding does not get around it. A batch whose callback hosts cannot be
+  looked up within 10 seconds is answered with 503, and none of its messages is accepted. Redirects are not followed, and a proxy
   from the environment is not used.
 - Failed SMPP binds are limited per source address: after `GW_BIND_FAIL_LIMIT` (10) within
   `GW_BIND_FAIL_WINDOW` (1 minute), binds from that address get `ESME_RBINDFAIL` and are closed

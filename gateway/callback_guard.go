@@ -27,7 +27,8 @@ type CallbackPolicy struct {
 	nets  []netip.Prefix
 	hosts map[string]bool
 
-	resolver *net.Resolver
+	lookup func(ctx context.Context, network, host string) ([]netip.Addr, error)
+	limit  time.Duration // for the lookups of one CheckURLs
 }
 
 // internalNets are the reserved networks refused besides those the netip
@@ -62,7 +63,7 @@ func internalAddr(ip netip.Addr) bool {
 // NewCallbackPolicy reads the GW_CALLBACK_ALLOW entries: addresses
 // (127.0.0.1), networks (10.1.0.0/16) or host names (hooks.internal).
 func NewCallbackPolicy(allow []string) (*CallbackPolicy, error) {
-	p := &CallbackPolicy{hosts: map[string]bool{}, resolver: net.DefaultResolver}
+	p := &CallbackPolicy{hosts: map[string]bool{}, lookup: net.DefaultResolver.LookupNetIP, limit: 10 * time.Second}
 	for _, e := range allow {
 		e = strings.TrimSpace(e)
 		if e == "" {
@@ -132,23 +133,85 @@ func refused(target string, ip netip.Addr) error {
 // allowed now. A name that does not resolve now is accepted; the connection
 // is checked again when the callback is sent.
 func (p *CallbackPolicy) CheckURL(ctx context.Context, raw string) error {
+	host, err := p.checkForm(raw)
+	if err != nil || host == "" {
+		return err
+	}
+	return p.checkHost(ctx, host)
+}
+
+// errCallbackLookup: the hosts of a request's callback URLs took too long.
+var errCallbackLookup = errors.New("the callback hosts could not be looked up in time")
+
+// lookupsAtOnce is how many hosts CheckURLs looks up at the same time.
+const lookupsAtOnce = 16
+
+// CheckURLs is CheckURL for all callback URLs of one request. Each host is
+// looked up once, and all lookups together are limited, so that the client
+// gets its answer before the HTTP server gives up: errCallbackLookup when the
+// time was not enough.
+func (p *CallbackPolicy) CheckURLs(ctx context.Context, urls []string) error {
+	hosts := map[string]bool{}
+	for _, raw := range urls {
+		host, err := p.checkForm(raw)
+		if err != nil {
+			return err
+		}
+		if host != "" {
+			hosts[strings.ToLower(host)] = true // a final dot stays: it skips the DNS search list
+		}
+	}
+	ctx, cancel := context.WithTimeout(ctx, p.limit)
+	defer cancel()
+	slots, errs := make(chan struct{}, lookupsAtOnce), make(chan error, len(hosts))
+	for host := range hosts {
+		go func() {
+			select {
+			case slots <- struct{}{}:
+			case <-ctx.Done():
+				errs <- nil
+				return
+			}
+			defer func() { <-slots }()
+			errs <- p.checkHost(ctx, host)
+		}()
+	}
+	for range len(hosts) {
+		if err := <-errs; err != nil {
+			return err // the others end with ctx
+		}
+	}
+	if ctx.Err() != nil {
+		return errCallbackLookup
+	}
+	return nil
+}
+
+// checkForm checks what needs no lookup. It returns the host to look up, ""
+// when there is nothing left to check.
+func (p *CallbackPolicy) checkForm(raw string) (string, error) {
 	u, err := url.Parse(raw)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
-		return errors.New("a callback URL must be http or https with a host")
+		return "", errors.New("a callback URL must be http or https with a host")
 	}
 	host := u.Hostname()
 	if p.hosts[normHost(host)] {
-		return nil
+		return "", nil
 	}
 	if ip, err := netip.ParseAddr(host); err == nil {
 		if !p.allowedIP(ip) {
-			return refused(host, ip)
+			return "", refused(host, ip)
 		}
-		return nil
+		return "", nil
 	}
+	return host, nil
+}
+
+// checkHost looks a host up. One without an answer is accepted.
+func (p *CallbackPolicy) checkHost(ctx context.Context, host string) error {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	addrs, err := p.resolver.LookupNetIP(ctx, "ip", host)
+	addrs, err := p.lookup(ctx, "ip", host)
 	if err != nil {
 		return nil
 	}

@@ -611,6 +611,10 @@ func (pm *PoolManager) ListWithHealth() []PoolListEntry {
 			entry.BindMode = cfg.BindMode
 			entry.InterfaceVersion = cfg.InterfaceVersion
 			entry.Path = cfg.Path
+		} else {
+			// A built-in next hop has the connections that are there, e.g. the
+			// handsets of the device gateway.
+			entry.Connections = entry.ActiveConnections
 		}
 		result = append(result, entry)
 	}

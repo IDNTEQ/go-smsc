@@ -1,7 +1,9 @@
 package gateway
 
 import (
+	"cmp"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"time"
@@ -177,21 +179,20 @@ func (r *Router) HandleHTTPBatchSubmit(w http.ResponseWriter, req *http.Request)
 	}
 
 	// Every callback URL is checked before any message is accepted.
-	checked := map[string]bool{}
+	var urls []string
 	for i := range batch.Messages {
-		u := batch.Messages[i].CallbackURL
-		if u == "" {
-			u = batch.CallbackURL
+		if u := cmp.Or(batch.Messages[i].CallbackURL, batch.CallbackURL); u != "" {
+			urls = append(urls, u)
 		}
-		if u == "" || checked[u] {
-			continue
+	}
+	if err := r.callbacks.CheckURLs(req.Context(), urls); err != nil {
+		status := http.StatusBadRequest
+		if errors.Is(err, errCallbackLookup) {
+			status = http.StatusServiceUnavailable
 		}
-		if err := r.callbacks.CheckURL(req.Context(), u); err != nil {
-			r.metrics.Stage.count(stageRejected)
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "callback_url: " + err.Error()})
-			return
-		}
-		checked[u] = true
+		r.metrics.Stage.count(stageRejected)
+		writeJSON(w, status, map[string]string{"error": "callback_url: " + err.Error() + "; no message was accepted"})
+		return
 	}
 
 	results := make([]SMSSubmitResponse, 0, len(batch.Messages))

@@ -1,4 +1,4 @@
-/* IDNTEQ admin kit 1.1.0. Apache License 2.0 (LICENSE). Built from the kit of the IDNTEQ console. */
+/* IDNTEQ admin kit 1.1.1. Apache License 2.0 (LICENSE). Built from the kit of the IDNTEQ console. */
 // ../ui/src/widgets/fmt.ts
 /** Escapes text for HTML and SVG markup. */
 function esc(v) {
@@ -299,10 +299,9 @@ function attributeClashes(cls) {
 		const prop = a.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
 		for (let p = cls.prototype; p && p !== HTMLElement.prototype; p = Object.getPrototypeOf(p)) {
 			const d = Object.getOwnPropertyDescriptor(p, prop);
-			if (d && !d.set) {
-				out.push(prop);
-				break;
-			}
+			if (!d) continue;
+			if (!d.set) out.push(prop);
+			break;
 		}
 	}
 	return out;
