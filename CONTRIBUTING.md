@@ -42,7 +42,8 @@ go test ./... -race        # with race detector
 smpp/       — SMPP 3.4 protocol library (client, pool, PDU codec)
 gateway/    — Embeddable SMSC gateway
 mocksmsc/   — Mock SMSC server for testing
-cmd/        — Standalone binaries
+cmd/        — Standalone binaries (gateway, mock SMSC)
+tools/      — SMPP load generator, CI test report
 ```
 
 ## Guidelines
