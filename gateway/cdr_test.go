@@ -2,8 +2,10 @@ package gateway
 
 import (
 	"encoding/csv"
+	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -225,4 +227,97 @@ func TestManifest_NewPages(t *testing.T) {
 	if _, ok := pages["/admin/filters"]; !ok {
 		t.Error("no filters page")
 	}
+}
+
+// Two receipts for one message that arrive at the same time make one delivery
+// record and one charge. The updates sleep between the read and the write of
+// the log entry, so without a lock both see the status before.
+func TestCDR_ConcurrentReceiptsChargeOnce(t *testing.T) {
+	l, store, _ := newTestCDRs(t, Settings{CDRRetentionDays: 30, CDRChargeOn: CDRDelivery})
+	const messages, receipts = 20, 4
+	var wg sync.WaitGroup
+	for i := range messages {
+		id := fmt.Sprintf("GW-%d", i)
+		_ = store.LogMessage(&MessageLogEntry{GwMsgID: id, ConnID: "shop", Status: "accepted"})
+		_ = store.UpdateMessageLog(id, func(e *MessageLogEntry) { e.Status = "forwarded" })
+		for range receipts {
+			wg.Go(func() {
+				_ = store.UpdateMessageLog(id, func(e *MessageLogEntry) {
+					time.Sleep(time.Millisecond)
+					e.Status, e.DLRStatus = "delivered", "DELIVRD"
+				})
+			})
+		}
+	}
+	wg.Wait()
+	recs, _, err := l.List(CDRQuery{Event: CDRDelivery, Limit: 500})
+	if err != nil || len(recs) != messages {
+		t.Errorf("%d delivery records for %d messages, %v", len(recs), messages, err)
+	}
+}
+
+// A delivered message stays delivered: a contradicting second receipt, or the
+// submit's own result that comes late, changes nothing and charges nothing.
+func TestCDR_DeliveredIsFinal(t *testing.T) {
+	l, store, _ := newTestCDRs(t, Settings{CDRRetentionDays: 30, CDRChargeOn: CDRDelivery})
+	_ = store.LogMessage(&MessageLogEntry{GwMsgID: "GW-1", ConnID: "shop", Status: "accepted"})
+	_ = store.SetMessageStatus(&MessageStatus{GwMsgID: "GW-1", Status: "accepted"})
+	for _, s := range []struct{ status, dlr string }{
+		{"forwarded", ""}, {"delivered", "DELIVRD"}, {"failed", "UNDELIV"}, {"forwarded", ""}, {"delivered", "DELIVRD"},
+	} {
+		_ = store.UpdateMessageLog("GW-1", func(e *MessageLogEntry) { e.Status, e.DLRStatus = s.status, s.dlr })
+		_ = store.UpdateMessageStatus("GW-1", func(st *MessageStatus) { st.Status, st.DLRStatus = s.status, s.dlr })
+	}
+	recs, _, _ := l.List(CDRQuery{})
+	if len(recs) != 2 || recs[0].Outcome != CDRDelivered || recs[1].Outcome != CDRAccepted {
+		t.Errorf("records: %+v", recs)
+	}
+	if e := logEntry(t, store, "GW-1"); e.Status != "delivered" || e.DLRStatus != "DELIVRD" {
+		t.Errorf("log: %+v", e)
+	}
+	if st, _ := store.GetMessageStatus("GW-1"); st.Status != "delivered" || st.DLRStatus != "DELIVRD" {
+		t.Errorf("status: %+v", st)
+	}
+}
+
+// The records keep their order and their ids when the clock stands still, as
+// it does for some milliseconds on Windows, and Prune with retention 0 also
+// deletes those of this very moment.
+func TestCDR_OrderWithACoarseClock(t *testing.T) {
+	l, _, ss := newTestCDRs(t, Settings{CDRRetentionDays: 30, CDRChargeOn: CDRSubmit})
+	at := time.Now()
+	l.now = func() time.Time { return at }
+	for _, id := range []string{"GW-9", "GW-1", "GW-5", "GW-5"} {
+		_ = l.Add(&CDR{Event: CDRSubmit, MsgID: id, Account: "shop", Outcome: CDRRejected})
+	}
+	recs, _, _ := l.List(CDRQuery{})
+	got := []string{}
+	for _, r := range recs {
+		got = append(got, r.MsgID)
+	}
+	if strings.Join(got, " ") != "GW-5 GW-5 GW-1 GW-9" {
+		t.Errorf("newest first: %v", got)
+	}
+	_ = ss.Put(Settings{CDRRetentionDays: 0, CDRChargeOn: CDRSubmit})
+	if err := l.Prune(); err != nil {
+		t.Fatal(err)
+	}
+	if recs, _, _ := l.List(CDRQuery{}); len(recs) != 0 {
+		t.Errorf("after prune: %+v", recs)
+	}
+}
+
+func logEntry(t *testing.T, store *MessageStore, id string) *MessageLogEntry {
+	t.Helper()
+	list, err := store.QueryMessages(MessageFilter{Limit: 200})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range list {
+		if e.GwMsgID == id {
+			return e
+		}
+	}
+	t.Fatalf("no log entry %s", id)
+	return nil
 }

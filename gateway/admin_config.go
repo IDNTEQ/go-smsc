@@ -153,13 +153,36 @@ func (a *AdminAPI) currentConfig(seal bool) (*ConfigFile, error) {
 
 func moKey(r *MORoute) string { return r.DestPattern + ":" + r.SourcePrefix }
 
-// fingerprint identifies the running configuration (secrets left out).
+// fingerprint identifies the running configuration. The passwords count as
+// they are stored (an account's hash, a pool's sealed password), so that a
+// change of only a password makes a preview out of date too; the fingerprint
+// does not show them.
 func (a *AdminAPI) fingerprint() (string, error) {
 	cf, err := a.currentConfig(false)
 	if err != nil {
 		return "", err
 	}
-	b, err := json.Marshal(cf)
+	secrets := map[string]string{}
+	for _, acc := range cf.Accounts {
+		stored, err := a.connConfigStore.Get(acc.SystemID)
+		if err != nil {
+			return "", err
+		}
+		if stored != nil {
+			secrets[accountSecretContext(acc.SystemID)] = stored.Password
+		}
+	}
+	pools, err := a.routeConfig.storedPools()
+	if err != nil {
+		return "", err
+	}
+	for _, p := range pools {
+		secrets[poolSecretContext(p.Name)] = p.PasswordSealed
+	}
+	b, err := json.Marshal(struct {
+		*ConfigFile
+		Secrets map[string]string
+	}{cf, secrets})
 	if err != nil {
 		return "", err
 	}
