@@ -128,7 +128,7 @@ func TestDropDeliverTwice(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	list, err := store.StoredDelivers(time.Hour, func(*PendingDeliver) bool { return true })
+	list, err := store.StoredDelivers(time.Hour, func(*storedDeliver) bool { return true })
 	if err != nil || len(list) != 2 {
 		t.Fatalf("%d entries, %v", len(list), err)
 	}
@@ -139,5 +139,46 @@ func TestDropDeliverTwice(t *testing.T) {
 	}
 	if n := store.PendingRetryCount(); n != 1 {
 		t.Errorf("%d entries counted, want 1", n)
+	}
+}
+
+// An MO that waits for one client's answer does not go to another client in a
+// later pass.
+func TestStoredMOGoesToOneClient(t *testing.T) {
+	logger := zaptest.NewLogger(t)
+	store := openTestStore(t)
+	port := freePort(t)
+	cfg := Config{ListenAddr: fmt.Sprintf("127.0.0.1:%d", port)}
+	srv := NewServer(cfg, testAccounts(t, store, "a:pw", "b:pw", "c:pw", "d:pw"), newTestMetrics(), logger)
+	r := NewRouter(store, newTestMetrics(), cfg, logger)
+	srv.SetRouter(r)
+	r.SetServer(srv)
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(srv.Stop)
+	release := make(chan struct{})
+	var got atomic.Int32
+	for _, id := range []string{"a", "b", "c", "d"} {
+		c := smpp.NewClient(smpp.Config{Host: "127.0.0.1", Port: port, SystemID: id, Password: "pw"},
+			func(*smpp.Deliver) error { got.Add(1); <-release; return nil }, logger)
+		if err := c.Connect(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = c.Close() })
+	}
+	if err := store.EnqueueRetry("mo", &PendingDeliver{PDUBody: BuildDeliverSMBody("1", "2", 0, []byte("x")), EnqueuedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(r.StopDeliveries)
+	for range 40 {
+		r.redeliverStored(time.Hour)
+	}
+	waitUntil(t, "the MO at a client", func() bool { return got.Load() > 0 })
+	time.Sleep(200 * time.Millisecond)
+	close(release)
+	waitUntil(t, "the store empty", func() bool { return store.PendingRetryCount() == 0 })
+	if n := got.Load(); n != 1 {
+		t.Errorf("%d clients got the MO, want 1", n)
 	}
 }
