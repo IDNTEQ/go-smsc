@@ -352,7 +352,7 @@ version is set; the error names all of them at once, without their values.
 | `GW_SUBMIT_RETRY_INTERVAL_SEC` | `10` | Wait before a failed submit is sent again |
 | `GW_RETRY_INTERVAL_SEC` | `5` | How often receipts and MO waiting for a client are tried again |
 | `GW_RETRY_DRAIN_LIMIT` | `200` | How many of them per try |
-| `GW_MAX_RETRY_AGE_MIN` | `60` | How long they are kept |
+| `GW_MAX_RETRY_AGE_MIN` | `60` | How long they are kept. Also how long an MO is sent again to an HTTP target that does not take it |
 | `GW_RECONNECT_GRACE_SEC` | `60` | How long an MO waits for its client to bind again before another client gets it |
 | `GW_REJECT_RECEIPT_WAIT_MS` | `3000` | After a permanent refusal: wait for the SMSC's failure receipt before the gateway makes one |
 | `GW_EARLY_RECEIPT_WAIT_MS` | `5000` | How long a receipt that overtook its `submit_sm_resp` is held |
