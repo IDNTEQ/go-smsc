@@ -37,6 +37,14 @@ func (q *redelivery) init(batch int) {
 	q.batch, q.again, q.busy = batch, make(chan struct{}, 1), map[string]bool{}
 }
 
+// poke starts the next pass now instead of at the next interval.
+func (q *redelivery) poke() {
+	select {
+	case q.again <- struct{}{}:
+	default:
+	}
+}
+
 // RunRetryLoop tries the stored receipts and MO again every interval, and at
 // once while a client takes them.
 func (r *Router) RunRetryLoop(ctx context.Context, interval, maxAge time.Duration) {
@@ -115,10 +123,7 @@ func (r *Router) redeliverStored(maxAge time.Duration) {
 			delete(q.busy, to)
 			q.mu.Unlock()
 			if more && len(batch) == q.batch {
-				select {
-				case q.again <- struct{}{}:
-				default:
-				}
+				q.poke()
 			}
 		}()
 	}
