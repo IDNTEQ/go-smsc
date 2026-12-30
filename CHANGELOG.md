@@ -48,6 +48,9 @@
 
 ### Limits towards the next hops
 
+- `GW_5G_WINDOW` is 5,000 (was 1,000). Requests to a peer of the 5G core share HTTP/2 connections, 100
+  at a time on each. When more were in progress than the peer allowed on one connection, nearly
+  every request opened a new one: 12,000 connections for 5,000 messages at a time, now 50.
 - SMPP library: `PoolConfig.MaxTPS` limits the messages per second over all connections of a pool,
   evenly spaced; `Pool.Reserve` waits for the turn of a message without sending it, and `Pool.Stats`
   says which limit holds submits back. The defaults of `DefaultPoolConfig` are one connection with a

@@ -43,6 +43,7 @@ type smsfAnswer struct {
 	cause  string // its application error
 	rpdu   string // hex RPDU of the delivery report
 	hang   bool   // no answer
+	delay  time.Duration
 }
 
 // udmAnswer is how the UDM answers one SendRoutingInfoForSM.
@@ -232,6 +233,7 @@ func newFakeCore(t *testing.T) *fakeCore {
 			c.mts = append(c.mts, fakeMT{node: node, id: id, rp: rp})
 			c.mu.Unlock()
 			a := c.nextMT(node + "|" + id)
+			time.Sleep(a.delay)
 			switch {
 			case a.hang:
 				<-r.Context().Done()

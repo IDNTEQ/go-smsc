@@ -122,7 +122,7 @@ func loadFiveGConfig(e *envReader) FiveGConfig {
 		MTPayload:       e.str("GW_5G_MT_PAYLOAD", "rp"),
 		Timeout:         e.duration("GW_5G_TIMEOUT", 10*time.Second),
 		MTTimeout:       e.duration("GW_5G_MT_TIMEOUT", 60*time.Second),
-		Window:          e.integer("GW_5G_WINDOW", 1000, 1),
+		Window:          e.integer("GW_5G_WINDOW", 5000, 1),
 		ReportStatus:    e.str("GW_5G_REPORT_DELIVERY_STATUS", "never"),
 		AlertTTL:        e.duration("GW_5G_ALERT_TTL", 24*time.Hour),
 		MOReport:        e.boolean("GW_5G_MO_STATUS_REPORT", true),
