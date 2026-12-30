@@ -206,11 +206,10 @@ func (r *Router) deliverSouth(sub Submitter, pol *DeliveryPolicy, p *PendingSubm
 			if p.inLane && !alerted && r.handOver(p) {
 				return
 			}
-			if npol != nil {
-				r.deliverSouth(next, npol, p)
-			} else {
-				r.forwardPlain(next, p)
+			if npol == nil {
+				npol = heldPolicy // it keeps its deadline
 			}
+			r.deliverSouth(next, npol, p)
 			if alerted {
 				// The handset came back during the first leg: what the next
 				// pool held for it is due.

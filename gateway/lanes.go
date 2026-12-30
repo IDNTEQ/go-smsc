@@ -259,7 +259,11 @@ func (r *Router) laneWorker(l *lane) {
 					return r.route(t) // the pool or the route changed while the message waited
 				}
 				t.msg.inLane = true
-				r.send(l.sub, l.pol, t.msg)
+				pol := l.pol
+				if pol == nil && !t.msg.Deadline.IsZero() {
+					pol = heldPolicy // as resolve chose it (keepHeld)
+				}
+				r.send(l.sub, pol, t.msg)
 				return true
 			})
 		}

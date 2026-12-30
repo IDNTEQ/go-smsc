@@ -248,3 +248,66 @@ func TestMaxTPSIsPartOfTheSetup(t *testing.T) {
 		}
 	}
 }
+
+// The count of a lane is right when messages come and go at the same time.
+func TestLaneCountUnderLoad(t *testing.T) {
+	store := openTestStore(t)
+	const writers, each = 8, 400
+	var wg sync.WaitGroup
+	for w := range writers {
+		wg.Go(func() {
+			for n := range each {
+				m := testMessage(w*each + n)
+				m.Lane = "south"
+				if err := store.EnqueueSubmitRetry(m); err != nil {
+					t.Error(err)
+				}
+			}
+		})
+	}
+	for taken := 0; taken < writers*each; {
+		list, err := store.DrainLane("south", 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		taken += len(list)
+	}
+	wg.Wait()
+	if n := store.LaneWaiting("south"); n != 0 {
+		t.Errorf("%d counted in an empty lane", n)
+	}
+	if n := store.PendingSubmitRetryCount(); n != 0 {
+		t.Errorf("%d counted in an empty queue", n)
+	}
+}
+
+// silentSubmitter gets no answer to a submit.
+type silentSubmitter struct{ countingSubmitter }
+
+func (s *silentSubmitter) SubmitRaw(body []byte) (*smpp.SubmitResponse, error) {
+	_, _ = s.countingSubmitter.SubmitRaw(body)
+	return nil, smpp.ErrResponseTimeout
+}
+
+// A message with a deadline that passes through the lane of a pool without a
+// delivery policy keeps its deadline, and an unknown outcome does not lead to
+// a second copy.
+func TestHeldMessageKeepsItsPolicyInALane(t *testing.T) {
+	south := &silentSubmitter{countingSubmitter{sent: map[uint32][]time.Time{}}}
+	r := NewRouter(openTestStore(t), newTestMetrics(), Config{MaxSubmitRetries: 3}, zaptest.NewLogger(t))
+	r.SetServer(NewServer(Config{}, nil, newTestMetrics(), r.logger))
+	routeAllTo(t, r, south)
+	t.Cleanup(r.StopDeliveries)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go r.RunSubmitRetryLoop(ctx, 20*time.Millisecond)
+	r.StartForwardWorkers(1)
+	m := testMessage(1)
+	m.Deadline = time.Now().Add(time.Hour)
+	r.enqueueForward(forwardTask{msg: m})
+	waitUntil(t, "the message given up", func() bool { return testutil.ToFloat64(r.metrics.SyntheticDLRTotal) == 1 })
+	time.Sleep(100 * time.Millisecond)
+	if n := south.total(); n != 1 {
+		t.Errorf("sent %d times, want once", n)
+	}
+}
