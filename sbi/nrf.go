@@ -2,6 +2,7 @@ package sbi
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
@@ -246,9 +247,11 @@ func (n *NRF) Register(ctx context.Context, p *NFProfile) (*NFProfile, error) {
 }
 
 // Heartbeat tells the NRF the instance is alive (TS 29.510 5.2.2.3.2: PATCH
-// with nfStatus REGISTERED).
-func (n *NRF) Heartbeat(ctx context.Context, c Consumer) error {
-	_, err := n.Client.Do(ctx, &Request{
+// with nfStatus REGISTERED). It returns the heart-beat timer when the NRF
+// answers with a profile that has one, else 0: the timer stays.
+func (n *NRF) Heartbeat(ctx context.Context, c Consumer) (int, error) {
+	var out NFProfile
+	resp, err := n.Client.Do(ctx, &Request{
 		Op:          "Nnrf_NFManagement_NFUpdate",
 		Method:      http.MethodPatch,
 		URL:         n.instanceURL(c.NFInstanceID),
@@ -256,7 +259,13 @@ func (n *NRF) Heartbeat(ctx context.Context, c Consumer) error {
 		ContentType: ContentTypePatch,
 		Body:        []byte(`[{"op":"replace","path":"/nfStatus","value":"REGISTERED"}]`),
 	})
-	return err
+	if err != nil {
+		return 0, err
+	}
+	if resp.Status == http.StatusOK && json.Unmarshal(resp.Body, &out) != nil {
+		return 0, nil // the NRF knows the instance; its body is optional
+	}
+	return out.HeartBeatTimer, nil
 }
 
 // Deregister removes the NF instance (TS 29.510 5.2.2.4).

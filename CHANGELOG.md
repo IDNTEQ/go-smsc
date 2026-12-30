@@ -23,6 +23,9 @@
   and OAuth2 tokens, over HTTP/2 with TLS or h2c. Configured with `GW_5G_*` ([docs/5g.md](docs/5g.md)).
 - Results map to ss7-gateway's SMPP 5.0 codes, with the UE's SMS-DELIVER-REPORT (the OTA proof of
   receipt) in `0x1400`, the failure details in `0x1401` and the node in `0x1403`.
+- After a restart of the NRF go-smsc registers again within 10 seconds, or at once when a discovery or token request
+  shows that the NRF lost its data. It took up to 60. The time is the heart-beat timer that go-smsc proposes, `GW_5G_HEARTBEAT`; the
+  NRF's answer still decides.
 - A pool that does not serve a subscriber (the 5G module for one the UDM does not know, or one
   without SBI support) hands the message to the route's next pool in the same attempt
   (`smscgw_path_fallback_total`).

@@ -303,6 +303,9 @@ type TokenSource struct {
 	nrf    func() string // NRF apiRoot
 	client *Client
 
+	// OnError is called when the NRF gave no token (nil: not).
+	OnError func(error)
+
 	mu     sync.Mutex
 	tokens map[string]token
 }
@@ -354,6 +357,9 @@ func (ts *TokenSource) Token(ctx context.Context, c Consumer, targetNFType, scop
 		Body:        []byte(form.Encode()),
 	}, nil, &rsp)
 	if err != nil {
+		if ts.OnError != nil {
+			ts.OnError(err)
+		}
 		return "", err
 	}
 	if rsp.AccessToken == "" || !strings.EqualFold(rsp.TokenType, "bearer") {
