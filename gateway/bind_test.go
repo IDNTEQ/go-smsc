@@ -180,6 +180,9 @@ func TestServer_SessionsInTurnPerClient(t *testing.T) {
 	}
 	seen := map[*Connection]int{}
 	for range 10 {
+		if !srv.canReceive("a") {
+			t.Fatal("a cannot receive")
+		}
 		seen[srv.receiver("a")]++
 		seen[srv.receiver("b")]++
 	}
