@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -56,6 +57,7 @@ type udmAnswer struct {
 type fakeCore struct {
 	t                   *testing.T
 	nrf, udm, smsf, ips *httptest.Server
+	smsfConns           atomic.Int64 // HTTP/2 connections to the SMSF
 
 	mu          sync.Mutex
 	registered  map[string]*sbi.NFProfile
@@ -77,11 +79,17 @@ type fakeMT struct {
 	rp   *sbi.RPMessage
 }
 
-func h2cServer(t *testing.T, h http.Handler) *httptest.Server {
+// smsfStreams is what RFC 9113 6.5.2 recommends as the least.
+const smsfStreams = 100
+
+func h2cServer(t *testing.T, h http.Handler, edit ...func(*http.Server)) *httptest.Server {
 	srv := httptest.NewUnstartedServer(h)
 	var p http.Protocols
 	p.SetUnencryptedHTTP2(true)
 	srv.Config.Protocols = &p
+	for _, f := range edit {
+		f(srv.Config)
+	}
 	srv.Start()
 	t.Cleanup(srv.Close)
 	return srv
@@ -251,7 +259,14 @@ func newFakeCore(t *testing.T) *fakeCore {
 	}
 	smsf := http.NewServeMux()
 	smsf.HandleFunc("POST /nsmsf-sms/v2/ue-contexts/{supi}/send-mt-sms", mt("smsf"))
-	c.smsf = h2cServer(t, smsf)
+	c.smsf = h2cServer(t, smsf, func(s *http.Server) {
+		s.HTTP2 = &http.HTTP2Config{MaxConcurrentStreams: smsfStreams}
+		s.ConnState = func(_ net.Conn, st http.ConnState) {
+			if st == http.StateNew {
+				c.smsfConns.Add(1)
+			}
+		}
+	})
 	ips := http.NewServeMux()
 	ips.HandleFunc("POST /nipsmgw-smservice/v1/mt-sm-infos/{gpsi}/sendsms", mt("ipsmgw"))
 	c.ips = h2cServer(t, ips)
