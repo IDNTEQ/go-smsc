@@ -267,7 +267,7 @@ func TestOTAReceiptPassthrough(t *testing.T) {
 func TestRefusedSubmitWithoutReceipt(t *testing.T) {
 	logger := zaptest.NewLogger(t)
 	r := NewRouter(openTestStore(t), newTestMetrics(), Config{ForwardQueueSize: 10, RejectReceiptWaitMs: 100}, logger)
-	r.awaitRejectReceipt("gw-1", "conn-x", "99910000098", "99900050", 0x45)
+	r.awaitRejectReceipt(refusedMessage("gw-1", "conn-x", "99910000098", "99900050"), 0x45)
 	if rs := r.takeRejected("99910000098", "99900050"); rs == nil || rs.gwMsgID != "gw-1" {
 		t.Fatalf("refused submit not found by address")
 	}
@@ -297,7 +297,7 @@ func TestRefusedSubmitAlwaysEnds(t *testing.T) {
 			if err := store.SetMessageStatus(&MessageStatus{GwMsgID: "gw-1", Status: "accepted"}); err != nil {
 				t.Fatal(err)
 			}
-			r.awaitRejectReceipt("gw-1", "rest-api", "99910000098", "99900050", 0x45)
+			r.awaitRejectReceipt(refusedMessage("gw-1", "rest-api", "99910000098", "99900050"), 0x45)
 			end(r)
 			if st, err := store.GetMessageStatus("gw-1"); err != nil || st.Status != "failed" || st.DLRStatus != "UNDELIV" {
 				t.Errorf("status %+v, %v", st, err)
@@ -306,5 +306,41 @@ func TestRefusedSubmitAlwaysEnds(t *testing.T) {
 				t.Errorf("left in the store: %v", left)
 			}
 		})
+	}
+}
+
+// refusedMessage is a message that an SMSC refused.
+func refusedMessage(gwMsgID, connID, dest, source string) *PendingSubmit {
+	return &PendingSubmit{GwMsgID: gwMsgID, ConnID: connID, MSISDN: dest, SourceAddr: source, RawBody: BuildSubmitSMBody(source, dest, []byte("hi"))}
+}
+
+// A receipt that the gateway makes itself has the addresses of the message
+// swapped, each with its TON and NPI, like the receipt of an SMSC.
+func TestOwnReceiptAddresses(t *testing.T) {
+	p := refusedMessage("GW-1", "engine", "99910000098", "IDNTEQ")
+	p.RawBody = []byte("\x00\x05\x00IDNTEQ\x00\x02\x0899910000098\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x02hi")
+	d, err := smpp.ParseDeliver(receiptBody(p, []byte("id:GW-1 stat:UNKNOWN")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.SourceAddr != "99910000098" || d.DestAddr != "IDNTEQ" || string(d.Payload) != "id:GW-1 stat:UNKNOWN" {
+		t.Errorf("receipt %+v", d)
+	}
+	want := "\x00\x02\x0899910000098\x00\x05\x00IDNTEQ\x00\x04"
+	if got := string(d.Body[:len(want)]); got != want {
+		t.Errorf("addresses %q, want %q", got, want)
+	}
+
+	// All the way to the client, after an unknown outcome.
+	store := openTestStore(t)
+	r := NewRouter(store, newTestMetrics(), Config{ReconnectGraceSec: 60}, zaptest.NewLogger(t))
+	r.SetServer(NewServer(Config{}, nil, newTestMetrics(), r.logger))
+	r.giveUp(p, "UNKNOWN", nil, "test")
+	stored, err := store.StoredDelivers(time.Hour, func(*storedDeliver) bool { return true })
+	if err != nil || len(stored) != 1 {
+		t.Fatalf("stored %v, %v", stored, err)
+	}
+	if got := string(stored[0].PDUBody[:len(want)]); got != want {
+		t.Errorf("addresses %q, want %q", got, want)
 	}
 }

@@ -197,7 +197,7 @@ func (r *Router) PurgeQueue(account string) (int, error) {
 	go func() {
 		defer r.deliveries.Done()
 		for _, p := range list {
-			r.sendFinalReceipt(p.ConnID, p.GwMsgID, p.MSISDN, p.SourceAddr, f)
+			r.sendFinalReceipt(p, f)
 		}
 	}()
 	return len(list), nil
