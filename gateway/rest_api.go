@@ -81,6 +81,10 @@ func (m *SMSSubmitRequest) submitBody() []byte {
 
 // HandleHTTPSubmit handles POST /api/v1/sms
 func (r *Router) HandleHTTPSubmit(w http.ResponseWriter, req *http.Request) {
+	if r.Stopping() {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "the gateway is stopping"})
+		return
+	}
 	var body SMSSubmitRequest
 	if !decodeJSON(w, req, &body) {
 		return
@@ -165,6 +169,10 @@ func (r *Router) HandleHTTPSubmit(w http.ResponseWriter, req *http.Request) {
 
 // HandleHTTPBatchSubmit handles POST /api/v1/sms/batch
 func (r *Router) HandleHTTPBatchSubmit(w http.ResponseWriter, req *http.Request) {
+	if r.Stopping() {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "the gateway is stopping"})
+		return
+	}
 	var batch SMSBatchRequest
 	if !decodeJSON(w, req, &batch) {
 		return

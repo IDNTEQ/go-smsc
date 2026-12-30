@@ -311,3 +311,21 @@ func TestHeldMessageKeepsItsPolicyInALane(t *testing.T) {
 		t.Errorf("sent %d times, want once", n)
 	}
 }
+
+// fullSubmitter is a pool whose window is full.
+type fullSubmitter struct{ countingSubmitter }
+
+func (s *fullSubmitter) Stats() smpp.PoolStats {
+	return smpp.PoolStats{Connections: 1, Bound: 1, Window: 1, InFlight: 1, WaitingWindow: 9}
+}
+
+// The messages that lane workers hold while they wait for a place in the
+// window are part of the backlog.
+func TestHeldBackCountsWaitingWorkers(t *testing.T) {
+	r := NewRouter(openTestStore(t), newTestMetrics(), Config{}, zaptest.NewLogger(t))
+	routeAllTo(t, r, &fullSubmitter{countingSubmitter{sent: map[uint32][]time.Time{}}})
+	t.Cleanup(r.StopDeliveries)
+	if n, limit := r.heldBack("south"); n != 9 || limit != limitWindow {
+		t.Errorf("held back %d by %q, want 9 by %q", n, limit, limitWindow)
+	}
+}

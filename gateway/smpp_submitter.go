@@ -73,6 +73,9 @@ func (s *SMPPSubmitter) Window() (used, size int) {
 	return s.pool.Window()
 }
 
+// StopSending makes submits fail that are not on the wire yet.
+func (s *SMPPSubmitter) StopSending() { s.pool.StopSending() }
+
 // Close shuts down the underlying SMPP pool.
 func (s *SMPPSubmitter) Close() error {
 	return s.pool.Close()
