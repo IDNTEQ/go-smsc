@@ -24,9 +24,9 @@ const (
 // rpUserDataIEI is the IEI of RP-User-Data in RP-ACK and RP-ERROR (8.2.5.3).
 const rpUserDataIEI = 0x41
 
-// maxRPUserData is the largest RP-User-Data (TPDU) of an RP-DATA, in octets
-// (TS 24.011 8.2.5.3: 233).
-const maxRPUserData = 233
+// maxRPUserData is the largest TPDU in RP-User-Data, in octets (TS 24.011
+// 8.2.5.3, figure 8.7: 232; the element with its length octet is 233).
+const maxRPUserData = 232
 
 // ErrRPDU marks a relay or control layer message that does not decode.
 var ErrRPDU = errors.New("malformed RPDU")

@@ -148,7 +148,18 @@ func (p *NFProfile) APIRoot(service, defaultScheme string) string {
 			scheme = defaultScheme
 		}
 		host, port := "", 0
+		fqdn := s.FQDN
+		if fqdn == "" {
+			fqdn = p.FQDN
+		}
 		switch {
+		case scheme == "https" && fqdn != "":
+			// TLS needs the FQDN in the URI for the certificate check (TS
+			// 29.510 6.1.6.2.5); the endpoint only gives the port.
+			host = fqdn
+			if len(s.IPEndPoints) > 0 {
+				port = s.IPEndPoints[0].Port
+			}
 		case len(s.IPEndPoints) > 0 && s.IPEndPoints[0].IPv4Address != "":
 			host, port = s.IPEndPoints[0].IPv4Address, s.IPEndPoints[0].Port
 		case len(s.IPEndPoints) > 0 && s.IPEndPoints[0].IPv6Address != "":

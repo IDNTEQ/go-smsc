@@ -47,6 +47,7 @@ type FiveGConfig struct {
 	TLSCAFile      string   // GW_5G_TLS_CA: roots for https peers (system roots when empty)
 	ClientCertFile string   // GW_5G_TLS_CLIENT_CERT: client certificate towards https peers
 	ClientKeyFile  string   // GW_5G_TLS_CLIENT_KEY
+	ClientCAFile   string   // GW_5G_TLS_CLIENT_CA: with it the server requires peer certificates signed by these CAs (mutual TLS)
 	PlaintextCIDRs []string // GW_5G_PLAINTEXT_CIDRS: where h2c may listen besides loopback
 
 	GMSCInstanceID  string // GW_5G_GMSC_INSTANCE_ID (UUID; generated and stored when empty)
@@ -142,6 +143,7 @@ func loadFiveGConfig() (FiveGConfig, error) {
 		TLSCAFile:       os.Getenv("GW_5G_TLS_CA"),
 		ClientCertFile:  os.Getenv("GW_5G_TLS_CLIENT_CERT"),
 		ClientKeyFile:   os.Getenv("GW_5G_TLS_CLIENT_KEY"),
+		ClientCAFile:    os.Getenv("GW_5G_TLS_CLIENT_CA"),
 		PlaintextCIDRs:  splitTrim(os.Getenv("GW_5G_PLAINTEXT_CIDRS")),
 		GMSCInstanceID:  strings.TrimSpace(os.Getenv("GW_5G_GMSC_INSTANCE_ID")),
 		IWMSCInstanceID: strings.TrimSpace(os.Getenv("GW_5G_IWMSC_INSTANCE_ID")),
@@ -186,7 +188,8 @@ func loadFiveGConfig() (FiveGConfig, error) {
 	return c, errors.Join(errs...)
 }
 
-var peerTypes = []string{sbi.NFTypeUDM, sbi.NFTypeSMSF, sbi.NFTypeIPSMGW, sbi.NFTypeSMSRtr}
+// peerTypes may be static peers; the UDM is GW_5G_UDM_URI.
+var peerTypes = []string{sbi.NFTypeSMSF, sbi.NFTypeIPSMGW, sbi.NFTypeSMSRtr}
 
 func parseStaticPeer(s string) (StaticPeer, error) {
 	k, root, ok := strings.Cut(s, "=")
@@ -235,6 +238,9 @@ func (c *FiveGConfig) Validate() error {
 	if (c.TLSCertFile == "") != (c.TLSKeyFile == "") {
 		bad("GW_5G_TLS_CERT and GW_5G_TLS_KEY go together")
 	}
+	if c.ClientCAFile != "" && c.TLSCertFile == "" {
+		bad("GW_5G_TLS_CLIENT_CA needs GW_5G_TLS_CERT: client certificates are checked in TLS")
+	}
 	if (c.ClientCertFile == "") != (c.ClientKeyFile == "") {
 		bad("GW_5G_TLS_CLIENT_CERT and GW_5G_TLS_CLIENT_KEY go together")
 	}
@@ -256,8 +262,8 @@ func (c *FiveGConfig) Validate() error {
 			bad("GW_5G_PLMN: %v", err)
 		}
 	}
-	if c.SCAddress == "" || len(c.SCAddress) > 20 || !allDigits(c.SCAddress) {
-		bad("GW_5G_SC_ADDRESS is required: the service centre's E.164 number in digits (RP-OA of MT, SC address of MO)")
+	if len(c.SCAddress) < 5 || len(c.SCAddress) > 15 || !allDigits(c.SCAddress) {
+		bad("GW_5G_SC_ADDRESS is required: the service centre's E.164 number, 5 to 15 digits (RP-OA of MT, SC address of MO, iwmscInfo.scNumber)")
 	}
 	if c.NRFURI != "" {
 		if err := checkRoot(c.NRFURI); err != nil {
@@ -366,6 +372,18 @@ func (c *FiveGConfig) serverTLS() (*tls.Config, error) {
 		return t, err
 	}
 	t.NextProtos = []string{"h2"}
+	if c.ClientCAFile != "" {
+		pem, err := os.ReadFile(c.ClientCAFile)
+		if err != nil {
+			return nil, fmt.Errorf("GW_5G_TLS_CLIENT_CA: %w", err)
+		}
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(pem) {
+			return nil, errors.New("GW_5G_TLS_CLIENT_CA: no certificate in the file")
+		}
+		t.ClientCAs = pool
+		t.ClientAuth = tls.RequireAndVerifyClientCert
+	}
 	return t, nil
 }
 

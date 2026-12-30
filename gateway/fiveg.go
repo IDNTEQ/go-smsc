@@ -211,6 +211,8 @@ func (g *FiveG) Start() error {
 		Protocols:         &p,
 		TLSConfig:         tlsCfg,
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second, // the whole request, body included
+		IdleTimeout:       5 * time.Minute,
 		ErrorLog:          zap.NewStdLog(g.logger),
 	}
 	g.listener = ln
@@ -274,14 +276,23 @@ func (g *FiveG) Stop() {
 	if !g.running.Swap(false) {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	g.unsubscribeAll(ctx)
-	g.stopNRF(ctx)
-	g.cancel()
-	if g.server != nil {
-		_ = g.server.Shutdown(ctx)
+	step := func(d time.Duration, f func(context.Context)) {
+		ctx, cancel := context.WithTimeout(context.Background(), d)
+		defer cancel()
+		f(ctx)
 	}
+	// No new requests first; those in progress may finish (an MO goes to the
+	// router, which is still there), else they are cut.
+	if g.server != nil {
+		step(5*time.Second, func(ctx context.Context) {
+			if err := g.server.Shutdown(ctx); err != nil {
+				_ = g.server.Close()
+			}
+		})
+	}
+	step(3*time.Second, g.unsubscribeAll)
+	step(3*time.Second, g.stopNRF)
+	g.cancel()
 	g.wg.Wait()
 	g.client.CloseIdle()
 }
@@ -355,15 +366,15 @@ var errNoPeer = errors.New("no address for the peer")
 
 // discover asks the NRF for an NF of type t offering service, by instance
 // id or by GPSI, and caches the answer.
-func (g *FiveG) discover(ctx context.Context, c sbi.Consumer, t, service, instanceID, gpsi string) (string, string, error) {
+func (g *FiveG) discover(ctx context.Context, c sbi.Consumer, t, service, instanceID, gpsi, supi string) (string, string, error) {
 	if g.nrf == nil {
 		return "", "", errNoPeer
 	}
-	key := strings.Join([]string{t, service, instanceID, gpsi}, "|")
+	key := strings.Join([]string{t, service, instanceID, gpsi, supi}, "|")
 	if e, ok := g.disc.get(key); ok {
 		return e.root, e.id, nil
 	}
-	q := sbi.DiscoveryQuery{TargetNFType: t, RequesterNFType: c.NFType, ServiceNames: []string{service}, TargetInstanceID: instanceID, GPSI: gpsi}
+	q := sbi.DiscoveryQuery{TargetNFType: t, RequesterNFType: c.NFType, ServiceNames: []string{service}, TargetInstanceID: instanceID, GPSI: gpsi, SUPI: supi}
 	start := time.Now()
 	res, err := g.nrf.Discover(ctx, c, q)
 	g.peers.seen(sbi.NFTypeNRF, "", g.nrf.Root, "config", time.Since(start), err)
@@ -383,12 +394,13 @@ func (g *FiveG) discover(ctx context.Context, c sbi.Consumer, t, service, instan
 	return root, id, nil
 }
 
-// udmRoot is the apiRoot of the UDM serving gpsi for service.
-func (g *FiveG) udmRoot(ctx context.Context, c sbi.Consumer, service, gpsi string) (string, string, error) {
+// udmRoot is the apiRoot of the UDM serving the subscriber (gpsi or supi)
+// for service.
+func (g *FiveG) udmRoot(ctx context.Context, c sbi.Consumer, service, gpsi, supi string) (string, string, error) {
 	if g.cfg.UDMURI != "" {
 		return strings.TrimSuffix(g.cfg.UDMURI, "/"), "config", nil
 	}
-	root, _, err := g.discover(ctx, c, sbi.NFTypeUDM, service, "", gpsi)
+	root, _, err := g.discover(ctx, c, sbi.NFTypeUDM, service, "", gpsi, supi)
 	return root, "nrf", err
 }
 
@@ -427,7 +439,7 @@ func (g *FiveG) peerRoot(ctx context.Context, t target) (root, source string, er
 			}
 		}
 		if g.nrf != nil {
-			root, _, err := g.discover(ctx, g.gmsc, nfType, service, t.instanceID, "")
+			root, _, err := g.discover(ctx, g.gmsc, nfType, service, t.instanceID, "", "")
 			if err == nil {
 				return root, "nrf", nil
 			}

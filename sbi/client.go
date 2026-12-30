@@ -73,6 +73,9 @@ func NewClient(o ClientOptions) *Client {
 				if len(via) >= 3 {
 					return errors.New("more than 3 redirections")
 				}
+				if via[0].URL.Scheme == "https" && req.URL.Scheme != "https" {
+					return errors.New("redirection from https to " + req.URL.Scheme + " refused")
+				}
 				return nil
 			},
 		},
@@ -152,6 +155,15 @@ func (c *Client) do(ctx context.Context, r *Request, fresh bool) (*Response, err
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
+	// The token first: its request must not count as this one being sent.
+	var bearer string
+	if ts := c.tokens.Load(); ts != nil && r.Scope != "" {
+		tok, err := ts.Token(ctx, r.Consumer, r.TargetNFType, r.Scope, fresh)
+		if err != nil {
+			return nil, &TransportError{Op: r.Op, Err: fmt.Errorf("access token: %w", err)}
+		}
+		bearer = tok
+	}
 	var sent atomic.Bool
 	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
 		WroteHeaders: func() { sent.Store(true) },
@@ -177,12 +189,8 @@ func (c *Client) do(ctx context.Context, r *Request, fresh bool) (*Response, err
 	}
 	req.Header.Set("Accept", accept)
 	req.Header.Set("User-Agent", r.Consumer.UserAgent())
-	if ts := c.tokens.Load(); ts != nil && r.Scope != "" {
-		tok, err := ts.Token(ctx, r.Consumer, r.TargetNFType, r.Scope, fresh)
-		if err != nil {
-			return nil, &TransportError{Op: r.Op, Err: fmt.Errorf("access token: %w", err)}
-		}
-		req.Header.Set("Authorization", "Bearer "+tok)
+	if bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+bearer)
 	}
 	hr, err := c.hc.Do(req)
 	if err != nil {

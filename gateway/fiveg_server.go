@@ -93,21 +93,21 @@ func (g *FiveG) handleMO(w http.ResponseWriter, r *http.Request) {
 		fail(http.StatusBadRequest, sbi.CauseSMSPayloadError, "malformed", err.Error())
 		return
 	}
-	msisdn := rp.OA
-	if msisdn == "" {
-		ctx, cancel := context.WithTimeout(r.Context(), g.cfg.Timeout)
-		msisdn, err = g.msisdnOf(ctx, supi)
-		cancel()
-		if err != nil {
-			fail(http.StatusForbidden, sbi.CauseUserNotServiceCenter, "unknown_user", "no MSISDN for "+supi+": "+err.Error())
-			return
-		}
+	// The sender is the subscriber of the resource's SUPI. RP-OA of an
+	// RP-DATA from the UE is empty (TS 24.011 7.3.1.2) and is not trusted.
+	ctx, cancel := context.WithTimeout(r.Context(), g.cfg.Timeout)
+	msisdn, err := g.msisdnOf(ctx, supi)
+	cancel()
+	if err != nil {
+		fail(http.StatusForbidden, sbi.CauseUserNotServiceCenter, "unknown_user", "no MSISDN for "+supi+": "+err.Error())
+		return
 	}
 	d, err := smpp.ParseDeliver(buildMODeliverSM(msisdn, sub))
 	if err != nil || g.mo == nil {
 		fail(http.StatusForbidden, sbi.CauseFacilityNotSupported, "refused", "cannot build the MO deliver_sm")
 		return
 	}
+	// Answered with RP-ACK only when a client took the MO or it is stored.
 	delivered, err := g.mo(d)
 	if err != nil {
 		fail(http.StatusForbidden, sbi.CauseSCCongestion, "congestion", err.Error())
@@ -210,15 +210,32 @@ func (s *eeSubscriptions) remove(e *eeSub) {
 // memory again (TS 23.540 5.1.5 step 11, 5.1.8), unless a subscription for it
 // is open. It reports whether one is open now.
 func (g *FiveG) subscribe(ctx context.Context, gpsi string) bool {
-	if g.subs.has(gpsi) {
-		return true
-	}
 	b := make([]byte, 16)
 	if _, err := rand.Read(b); err != nil {
 		return false
 	}
 	token := hex.EncodeToString(b)
 	expires := time.Now().Add(g.cfg.AlertTTL)
+	// One subscription per subscriber; its token is known before the UDM
+	// can use it, so an early notification finds it.
+	e := &eeSub{gpsi: gpsi, token: token, expires: expires}
+	g.subs.mu.Lock()
+	if old, ok := g.subs.byGPSI[gpsi]; ok && time.Now().Before(old.expires) {
+		g.subs.mu.Unlock()
+		return true
+	} else if ok {
+		g.subs.remove(old)
+	}
+	g.subs.byGPSI[gpsi] = e
+	g.subs.byToken[token] = e
+	g.subs.mu.Unlock()
+	drop := func() {
+		g.subs.mu.Lock()
+		if g.subs.byToken[token] == e {
+			g.subs.remove(e)
+		}
+		g.subs.mu.Unlock()
+	}
 	sub := &sbi.EeSubscription{
 		CallbackReference: g.cfg.sbiRoot() + eeCallbackPath + token,
 		MonitoringConfigurations: map[string]sbi.MonitoringConfiguration{
@@ -227,8 +244,9 @@ func (g *FiveG) subscribe(ctx context.Context, gpsi string) bool {
 		},
 		ReportingOptions: &sbi.ReportingOptions{MaxNumOfReports: 1, Expiry: expires.UTC().Format(time.RFC3339)},
 	}
-	root, source, err := g.udmRoot(ctx, g.gmsc, sbi.ServiceNudmEE, gpsi)
+	root, source, err := g.udmRoot(ctx, g.gmsc, sbi.ServiceNudmEE, gpsi, "")
 	if err != nil {
+		drop()
 		g.logger.Info("no UDM for the alert subscription", zap.String("gpsi", gpsi), zap.Error(err))
 		return false
 	}
@@ -237,16 +255,12 @@ func (g *FiveG) subscribe(ctx context.Context, gpsi string) bool {
 	g.peers.seen(sbi.NFTypeUDM, "", root, source, time.Since(start), err)
 	g.m.request("Nudm_EventExposure_Subscribe", err)
 	if err != nil {
+		drop()
 		g.logger.Info("alert subscription refused", zap.String("gpsi", gpsi), zap.Error(err))
 		return false
 	}
-	e := &eeSub{gpsi: gpsi, id: id, token: token, root: root, expires: expires}
 	g.subs.mu.Lock()
-	if old := g.subs.byGPSI[gpsi]; old != nil {
-		g.subs.remove(old)
-	}
-	g.subs.byGPSI[gpsi] = e
-	g.subs.byToken[token] = e
+	e.id, e.root = id, root
 	n := len(g.subs.byGPSI)
 	g.subs.mu.Unlock()
 	g.m.subscriptions.Set(float64(n))
@@ -319,9 +333,9 @@ func (g *FiveG) sweepLoop() {
 // callbacks would find no one).
 func (g *FiveG) unsubscribeAll(ctx context.Context) {
 	g.subs.mu.Lock()
-	all := make([]*eeSub, 0, len(g.subs.byGPSI))
+	all := make([]eeSub, 0, len(g.subs.byGPSI))
 	for _, e := range g.subs.byGPSI {
-		all = append(all, e)
+		all = append(all, *e)
 	}
 	clear(g.subs.byGPSI)
 	clear(g.subs.byToken)
@@ -329,6 +343,9 @@ func (g *FiveG) unsubscribeAll(ctx context.Context) {
 	for _, e := range all {
 		if ctx.Err() != nil {
 			return
+		}
+		if e.id == "" {
+			continue // still being created; it expires at the UDM
 		}
 		err := (&sbi.UDM{Root: e.root, Client: g.client}).DeleteEeSubscription(ctx, g.gmsc, e.gpsi, e.id)
 		g.m.request("Nudm_EventExposure_Unsubscribe", err)

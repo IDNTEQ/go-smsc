@@ -510,15 +510,18 @@ func TestFiveG_Errors(t *testing.T) {
 		h.core.mtPlans["smsf|"+testSupi(dest)] = a
 	}
 	const refused, silent, away, simErr = "99910000210", "99910000211", "99910000212", "99910000213"
+	const gwTimeout, otherMR = "99910000214", "99910000215"
 	plan(refused, smsfAnswer{status: 400, cause: sbi.CauseSMSPayloadError})
 	plan(silent, smsfAnswer{hang: true})
 	plan(away, smsfAnswer{status: 504, cause: sbi.CauseUENotReachable}, smsfAnswer{rpdu: "02MR"})
 	plan(simErr, smsfAnswer{rpdu: "04MR016f" + "4103" + "00d5aa"})
+	plan(gwTimeout, smsfAnswer{status: 504, cause: sbi.CauseTimedOutRequest}, smsfAnswer{rpdu: "02MR"})
+	plan(otherMR, smsfAnswer{rpdu: "02ff"}, smsfAnswer{rpdu: "02MR"})
 	ids := map[string]string{}
-	for _, d := range []string{refused, silent, away, simErr} {
+	for _, d := range []string{refused, silent, away, simErr, gwTimeout, otherMR} {
 		ids[d] = h.submit(t, d)
 	}
-	got := h.collect(4, 20*time.Second)
+	got := h.collect(6, 20*time.Second)
 	check := func(dest, want string) *smpp.Deliver {
 		d := got[ids[dest]]
 		if d == nil || stat(d) != want {
@@ -537,6 +540,14 @@ func TestFiveG_Errors(t *testing.T) {
 		t.Errorf("an unknown outcome was sent %d times", n)
 	}
 	check(away, "DELIVRD")
+	// A gateway timeout without a UE cause and an RP-ACK for another
+	// RP-DATA may come after the UE got the message: unknown, never again.
+	for _, d := range []string{gwTimeout, otherMR} {
+		check(d, "UNKNOWN")
+		if n := len(h.core.received("smsf", testSupi(d))); n != 1 {
+			t.Errorf("%s sent %d times", d, n)
+		}
+	}
 	if n := len(h.core.received("smsf", testSupi(away))); n != 2 {
 		t.Errorf("absent: %d attempts, want 2", n)
 	}
@@ -559,9 +570,10 @@ func TestFiveG_MO(t *testing.T) {
 	supi := testSupi(ue)
 	h.core.udmPlans["msisdn-"+ue] = []udmAnswer{{ri: smsfOnly(ue)}}
 	h.core.mtPlans["smsf|"+supi] = []smsfAnswer{{rpdu: "02MR"}}
-	// SMS-SUBMIT, TP-SRR, MR 0x2a, to 1234, 7-bit "hi"
+	// SMS-SUBMIT, TP-SRR, MR 0x2a, to 1234, 7-bit "hi". RP-OA names another
+	// number, which must not become the sender.
 	submit, _ := hex.DecodeString("21" + "2a" + "048121430000" + "02" + "e834")
-	rpdu, _ := sbi.EncodeRPData(sbi.RPDataMSToNet, 5, "", 0, 0, testSC, 1, 1, submit)
+	rpdu, _ := sbi.EncodeRPData(sbi.RPDataMSToNet, 5, "99911112222", 1, 1, testSC, 1, 1, submit)
 	cp, _ := sbi.EncodeCPData(0, rpdu)
 	mo := func(supi string, payload []byte) (*sbi.Response, error) {
 		jb, _ := json.Marshal(sbi.SmsData{SmsPayload: sbi.RefToBinaryData{ContentID: "mo"}})
@@ -738,5 +750,40 @@ func TestFiveG_SelectTargets(t *testing.T) {
 	ri = &sbi.RoutingInfoSmResponse{Smsf3Gpp: &sbi.SmsfRegistration{SmsfInstanceID: "a", SmsfSbiSupInd: true}, SMSRouter: &sbi.SMSRouterInfo{RouterFqdn: "router.example"}}
 	if ts, _ = g.selectTargets(ri); len(ts) != 1 || ts[0].kind != sbi.TargetSMSRouter {
 		t.Fatalf("SMS Router: %v", ts)
+	}
+}
+
+// Parallel failures for one subscriber make one subscription at the UDM.
+func TestFiveG_OneSubscriptionPerSubscriber(t *testing.T) {
+	h := startFiveG(t, nil)
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			h.g.subscribe(ctx, "msisdn-99910000230")
+		}()
+	}
+	wg.Wait()
+	h.core.mu.Lock()
+	n := h.core.subscribed
+	h.core.mu.Unlock()
+	if n != 1 || h.g.subs.count() != 1 {
+		t.Fatalf("%d subscriptions at the UDM, %d here", n, h.g.subs.count())
+	}
+}
+
+// An MO that no client takes and that cannot be stored is not acknowledged.
+func TestRouteMO_NotKeptIsAnError(t *testing.T) {
+	r := NewRouter(nil, newTestMetrics(), Config{}, zaptest.NewLogger(t))
+	r.SetServer(NewServer(Config{}, newTestMetrics(), zaptest.NewLogger(t)))
+	d, err := smpp.ParseDeliver(buildMODeliverSM("99910000231", &smsSubmit{DestAddr: "1234", DestTON: 1, DestNPI: 1, UserData: []byte("hi")}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if delivered, err := r.RouteMO(d); delivered || err == nil {
+		t.Fatalf("delivered %v err %v", delivered, err)
 	}
 }

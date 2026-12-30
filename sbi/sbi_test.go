@@ -206,6 +206,11 @@ func TestNRF_ProfileRoots(t *testing.T) {
 	if root := r.NFInstances[0].APIRoot(ServiceNsmsfSMS, "http"); root != "https://smsf-a.example" {
 		t.Fatalf("FQDN root %q", root)
 	}
+	https := NFProfile{NFInstanceID: "d", FQDN: "smsf-d.example", NFServices: []NFService{{ServiceName: ServiceNsmsfSMS, Scheme: "https",
+		IPEndPoints: []IPEndPoint{{IPv4Address: "10.0.0.4", Port: 8443}}}}}
+	if root := https.APIRoot(ServiceNsmsfSMS, "https"); root != "https://smsf-d.example:8443" {
+		t.Fatalf("https root %q, want the FQDN with the endpoint's port", root)
+	}
 	if HostRoot("http", "fd00::1", 0) != "http://[fd00::1]" || HostRoot("https", "fd00::1", 8443) != "https://[fd00::1]:8443" {
 		t.Fatal("IPv6 roots")
 	}
@@ -244,4 +249,41 @@ func newH2C(h http.Handler) *httptest.Server {
 	srv.Config.Protocols = &p
 	srv.Start()
 	return srv
+}
+
+// The token request does not make the request itself "sent": a refused
+// connection after a token is still certainly not sent.
+func TestOAuth2_TokenDoesNotMarkSent(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /oauth2/token", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(AccessTokenRsp{AccessToken: "t", TokenType: "Bearer", ExpiresIn: 60})
+	})
+	nrf := newH2C(mux)
+	defer nrf.Close()
+	c := NewClient(ClientOptions{})
+	c.SetTokens(NewTokenSource(func() string { return nrf.URL }, NewClient(ClientOptions{})))
+	_, err := c.Do(context.Background(), &Request{Op: "t", Method: http.MethodPost, URL: "http://127.0.0.1:1/x", Body: []byte("x"),
+		Consumer: Consumer{NFType: NFTypeSMSGMSC}, TargetNFType: NFTypeSMSF, Scope: ServiceNsmsfSMS})
+	te, ok := err.(*TransportError)
+	if !ok || te.Sent {
+		t.Fatalf("got %v", err)
+	}
+}
+
+// A redirection from https to http is refused.
+func TestClient_NoTLSDowngradeOnRedirect(t *testing.T) {
+	plain := newH2C(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) }))
+	defer plain.Close()
+	tlsSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, plain.URL+"/x", http.StatusTemporaryRedirect)
+	}))
+	tlsSrv.EnableHTTP2 = true
+	tlsSrv.StartTLS()
+	defer tlsSrv.Close()
+	tc := tlsSrv.Client().Transport.(*http.Transport).TLSClientConfig
+	c := NewClient(ClientOptions{TLS: tc})
+	if _, err := c.Do(context.Background(), &Request{Op: "t", Method: http.MethodPost, URL: tlsSrv.URL + "/x", Body: []byte("x")}); err == nil || !strings.Contains(err.Error(), "refused") {
+		t.Fatalf("redirect to http: %v", err)
+	}
 }

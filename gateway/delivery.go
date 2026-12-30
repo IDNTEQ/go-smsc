@@ -173,7 +173,9 @@ func deliveryOutcome(resp *smpp.SubmitResponse, err error) (outcome, *smpp.Statu
 // deliverSouth sends a message to a pool with a delivery policy and handles
 // the result.
 func (r *Router) deliverSouth(sub Submitter, pol *DeliveryPolicy, p *PendingSubmit) {
-	p.RawBody = r.withAlertRequest(p, pol)
+	// The alert request is this pool's (or the message's, or the account's):
+	// p keeps the body as submitted, so another pool decides anew.
+	body := r.withAlertRequest(p, pol)
 	p.setDeadline(pol)
 	if time.Now().After(p.Deadline) {
 		r.metrics.Stage.count(stageFailed)
@@ -184,16 +186,21 @@ func (r *Router) deliverSouth(sub Submitter, pol *DeliveryPolicy, p *PendingSubm
 	sent := *p
 	sent.Sent = true
 	_ = r.recordDelivery(&sent)
-	resp, path, release, err := r.submitSouth(sub, p.MSISDN, p.RawBody)
+	resp, path, release, err := r.submitSouth(sub, p.MSISDN, body)
 	var ns *notServedError
 	if err == nil && resp.Error != nil && errors.As(resp.Error, &ns) {
 		if next, npol, ok := r.nextSouth(p, ns.Reason); ok {
 			release()
-			r.endAttempt(p.MSISDN, start)
+			alerted := r.endAttempt(p.MSISDN, start)
 			if npol != nil {
 				r.deliverSouth(next, npol, p)
 			} else {
 				r.forwardPlain(next, p)
+			}
+			if alerted {
+				// The handset came back during the first leg: what the next
+				// pool held for it is due.
+				r.releaseHeld(p.MSISDN)
 			}
 			return
 		}

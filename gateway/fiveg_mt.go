@@ -188,7 +188,8 @@ func (g *FiveG) deliverMT(ctx context.Context, msisdn string, sm *submitSM, tpdu
 		return &mtResult{path: PathFiveG, fail: f}
 	}
 
-	rpdu, err := sbi.EncodeRPData(sbi.RPDataNetToMS, byte(g.mr.Add(1)), g.cfg.SCAddress, 1, 1, "", 0, 0, tpdu)
+	mr := byte(g.mr.Add(1))
+	rpdu, err := sbi.EncodeRPData(sbi.RPDataNetToMS, mr, g.cfg.SCAddress, 1, 1, "", 0, 0, tpdu)
 	if err != nil {
 		return &mtResult{path: PathFiveG, fail: permanent(smpp.StatusSubmitFail, stageGateway, layerGateway, gwDoesNotFit, 0xFFFF, failurePermanentDFR, err.Error())}
 	}
@@ -201,7 +202,7 @@ func (g *FiveG) deliverMT(ctx context.Context, msisdn string, sm *submitSM, tpdu
 
 	var last *mtResult
 	for _, t := range targets {
-		res, next := g.forward(ctx, t, ri.SUPI, gpsi, payload)
+		res, next := g.forward(ctx, t, ri.SUPI, gpsi, payload, mr)
 		last = res
 		if !next {
 			break
@@ -235,7 +236,7 @@ func absent(stage, layer byte, code, detail uint16, text string) *mtFailure {
 // routingInfo asks the UDM which nodes serve gpsi
 // (Nudm_UECM_SendRoutingInfoForSM).
 func (g *FiveG) routingInfo(ctx context.Context, gpsi string) (*sbi.RoutingInfoSmResponse, *mtFailure) {
-	root, source, err := g.udmRoot(ctx, g.gmsc, sbi.ServiceNudmUECM, gpsi)
+	root, source, err := g.udmRoot(ctx, g.gmsc, sbi.ServiceNudmUECM, gpsi, "")
 	if err != nil {
 		g.m.mtOutcome("udm", "no_udm")
 		f := temporary(stageLookup, layerGateway, gwNotAvailable, 0xFFFF, int(failureTemporary), "no UDM: "+err.Error())
@@ -265,8 +266,7 @@ func (g *FiveG) routingInfo(ctx context.Context, gpsi string) (*sbi.RoutingInfoS
 		f.mapErr = mapUnknownSubscriber
 		f.notServed = g.condition(FallbackUnknownUser)
 		return nil, f
-	case e.Status == http.StatusNotFound:
-		// ABSENT_SUBSCRIBER_SM, or a 404 without a cause: no node for SMS.
+	case e.Status == http.StatusNotFound && e.Cause() == sbi.CauseAbsentSubscriberSM:
 		g.m.mtOutcome("udm", "absent")
 		f := absent(stageLookup, layerSBI, code, detail, err.Error())
 		f.notServed = g.condition(FallbackAbsent)
@@ -289,7 +289,10 @@ func (g *FiveG) routingInfo(ctx context.Context, gpsi string) (*sbi.RoutingInfoS
 		f.notServed = g.condition(FallbackNoUDM)
 		return nil, f
 	}
+	// Another 4xx, e.g. a 404 without an application error: the request did
+	// not reach a UDM's resource (wrong apiRoot?). Not a subscriber state.
 	g.m.mtOutcome("udm", "error")
+	g.logger.Warn("UDM refused the routing request", zap.String("udm", root), zap.Error(err))
 	f := temporary(stageLookup, layerSBI, code, detail, int(failureTemporary), err.Error())
 	f.mapErr = mapSystemFailure
 	return nil, f
@@ -384,7 +387,7 @@ func pathOf(k sbi.MTTarget) string {
 
 // forward sends the payload to one target. next: the failure was in the
 // network, not at the handset, so the next target may be tried.
-func (g *FiveG) forward(ctx context.Context, t target, supi, gpsi string, payload []byte) (*mtResult, bool) {
+func (g *FiveG) forward(ctx context.Context, t target, supi, gpsi string, payload []byte, mr byte) (*mtResult, bool) {
 	res := &mtResult{path: pathOf(t.kind), node: t}
 	kind := t.kind.String()
 	if t.kind == sbi.TargetSMSF && supi == "" {
@@ -405,36 +408,49 @@ func (g *FiveG) forward(ctx context.Context, t target, supi, gpsi string, payloa
 	g.peers.seen(t.kind.NFType(), t.instanceID, root, source, time.Since(start), err)
 	g.m.request(t.kind.Op(), err)
 	if err == nil {
-		return g.deliveryReport(res, report)
+		return g.deliveryReport(res, report, mr)
 	}
 	if e := sbi.AsError(err); e != nil {
+		// Only answers that say the message did not go to the UE allow the
+		// next node or a later attempt. A gateway error (500, 502, 504 without
+		// a UE cause) may come after the UE got it: the outcome is unknown.
 		code, detail := uint16(e.Status), causeCode(e.Cause())
-		switch e.Status {
-		case http.StatusBadRequest:
+		switch {
+		case e.Status == http.StatusBadRequest:
 			g.m.mtOutcome(kind, "refused")
 			res.fail = permanent(smpp.StatusSubmitFail, stageDelivery, layerSBI, code, detail, failurePermanentDFR, err.Error())
 			return res, false
-		case http.StatusNotFound:
+		case e.Status == http.StatusNotFound:
 			// CONTEXT_NOT_FOUND, USER_NOT_FOUND, ROUTING_INFO_NOT_FOUND: the
 			// node does not have the UE (any more).
 			g.m.mtOutcome(kind, "absent")
 			res.fail = absent(stageDelivery, layerSBI, code, detail, err.Error())
 			return res, true
-		case http.StatusForbidden:
+		case e.Status == http.StatusForbidden:
 			g.m.mtOutcome(kind, "barred")
 			res.fail = temporary(stageDelivery, layerSBI, code, detail, int(failureDestUnavailable), err.Error())
 			res.fail.mapErr = mapCallBarred
 			return res, true
-		case http.StatusGatewayTimeout:
+		case e.Status == http.StatusGatewayTimeout && ueNotReached(e.Cause()):
 			// The AMF could not reach the UE (paging failed).
 			g.m.mtOutcome(kind, "absent")
 			res.fail = absent(stageDelivery, layerSBI, code, detail, err.Error())
 			return res, true
+		case e.Status == http.StatusServiceUnavailable, e.Status == http.StatusTooManyRequests:
+			// Overload: refused before it was processed.
+			g.m.mtOutcome(kind, "overload")
+			res.fail = temporary(stageDelivery, layerSBI, code, detail, int(failureTemporary), err.Error())
+			res.fail.mapErr = mapSystemFailure
+			return res, true
+		case e.Status < 500:
+			g.m.mtOutcome(kind, "error")
+			res.fail = temporary(stageDelivery, layerSBI, code, detail, int(failureTemporary), err.Error())
+			res.fail.mapErr = mapSystemFailure
+			return res, true
 		}
-		g.m.mtOutcome(kind, "error")
-		res.fail = temporary(stageDelivery, layerSBI, code, detail, int(failureTemporary), err.Error())
-		res.fail.mapErr = mapSystemFailure
-		return res, true
+		g.m.mtOutcome(kind, "unknown")
+		res.fail = &mtFailure{class: classUnknown, status: statusOutcomeUnknown, dfr: -1, stage: stageDelivery, layer: layerSBI, code: code, detail: detail, text: err.Error()}
+		return res, false
 	}
 	var te *sbi.TransportError
 	if errors.As(err, &te) && !te.Sent {
@@ -451,17 +467,22 @@ func (g *FiveG) forward(ctx context.Context, t target, supi, gpsi string, payloa
 // deliveryReport reads the handset's answer: RP-ACK, or RP-ERROR with its
 // cause; either may carry the SMS-DELIVER-REPORT (the proof of receipt of an
 // OTA command).
-func (g *FiveG) deliveryReport(res *mtResult, payload []byte) (*mtResult, bool) {
+func (g *FiveG) deliveryReport(res *mtResult, payload []byte, mr byte) (*mtResult, bool) {
 	kind := res.node.kind.String()
 	rpdu, _, _, err := sbi.UnwrapRPDU(payload)
 	var rp *sbi.RPMessage
 	if err == nil {
 		rp, err = sbi.DecodeRP(rpdu)
 	}
-	if err != nil || (!rp.IsAck() && !rp.IsError()) {
-		if err == nil {
-			err = fmt.Errorf("RP-MTI %d is neither RP-ACK nor RP-ERROR", rp.MTI)
-		}
+	switch {
+	case err != nil:
+	case !rp.IsAck() && !rp.IsError():
+		err = fmt.Errorf("RP-MTI %d is neither RP-ACK nor RP-ERROR", rp.MTI)
+	case rp.MR != mr:
+		// TS 24.011 8.2.3: the reference ties the answer to the RP-DATA.
+		err = fmt.Errorf("RP-MR %d answers another message than %d", rp.MR, mr)
+	}
+	if err != nil {
 		g.m.mtOutcome(kind, "unknown")
 		res.fail = &mtFailure{class: classUnknown, status: statusOutcomeUnknown, dfr: -1, stage: stageDelivery, layer: layerGateway, code: gwInternalError, detail: 0xFFFF, text: "delivery report does not decode: " + err.Error()}
 		return res, false
@@ -499,6 +520,12 @@ func (g *FiveG) deliveryReport(res *mtResult, payload []byte) (*mtResult, bool) 
 	res.fail = f
 	// The handset answered: another node would reach the same handset.
 	return res, false
+}
+
+// ueNotReached reports whether a 504's application error says that the UE
+// was not reached (paging failed), so the message did not get there.
+func ueNotReached(cause string) bool {
+	return cause == sbi.CauseUENotReachable || cause == "UE_NOT_RESPONDING"
 }
 
 // RP-Cause "memory capacity exceeded" (TS 24.011 8.2.5.4).
@@ -628,7 +655,7 @@ func (g *FiveG) afterAbsence(gpsi string, f *mtFailure, alert bool) {
 			defer g.wg.Done()
 			ctx, cancel := context.WithTimeout(g.ctx, g.cfg.Timeout)
 			defer cancel()
-			root, _, err := g.udmRoot(ctx, g.gmsc, sbi.ServiceNudmRSDS, gpsi)
+			root, _, err := g.udmRoot(ctx, g.gmsc, sbi.ServiceNudmRSDS, gpsi, "")
 			if err == nil {
 				err = (&sbi.UDM{Root: root, Client: g.client}).ReportSMDeliveryStatus(ctx, g.gmsc, gpsi, report)
 			}
@@ -646,7 +673,7 @@ func (g *FiveG) msisdnOf(ctx context.Context, supi string) (string, error) {
 	if m, ok := g.ids.get(supi); ok {
 		return m, nil
 	}
-	root, source, err := g.udmRoot(ctx, g.iwmsc, sbi.ServiceNudmSDM, "")
+	root, source, err := g.udmRoot(ctx, g.iwmsc, sbi.ServiceNudmSDM, "", supi)
 	if err != nil {
 		return "", err
 	}
