@@ -153,7 +153,7 @@ function detail(ctx, name) {
       { label: "Connections up", value: `${e.active} of ${e.connections}` },
       { label: "Window in use", value: e.window_size ? `${k.num(e.window_used)} of ${k.num(e.window_size)}` : "–" },
       { label: "Sent", value: rate(e.tps), unit: "per s" },
-    ]) : k.empty("This pool is not running. It may have failed to connect at start; edit it to try again."));
+    ]) : k.empty("This pool is not running."));
   });
   section(ctx, used, (s) => k.get("api/routes/mt", s), (routes) => k.table({
     label: "MT routes",

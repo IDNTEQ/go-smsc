@@ -132,6 +132,16 @@
 - Pausing an account also holds its messages that already waited for a forward worker.
 - A relative `validity_period` runs from when the message was accepted, not from its first attempt.
 
+### Connections
+
+- A pool made in the admin UI whose SMSC is down when the gateway starts is tried again every 5
+  seconds, like one from the bootstrap file; it stayed away until the next restart. Such a pool is
+  listed as down, routes can name it, and it can be edited or deleted.
+- A pool that connects or closes no longer keeps messages for the other pools waiting.
+- `smpp`: each connection of a `Pool` reconnects on its own, and `Client.Connect` waits for a deliver
+  handler of the last session only until its context ends.
+- An SMPP client that does not read what the gateway sends loses its session after 10 seconds.
+
 ### Routing
 
 - A message goes south only by an MT route. One that no route matches, or whose pools are down, ends

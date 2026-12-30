@@ -197,7 +197,9 @@ func (c *Client) nextSeq() uint32 {
 }
 
 // Connect dials the SMSC and binds. On any failure everything the attempt
-// started is stopped before Connect returns.
+// started is stopped before Connect returns. While a deliver handler of the
+// last session runs there is no new session: Connect waits for it until ctx
+// ends, and can be called again.
 func (c *Client) Connect(ctx context.Context) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -206,7 +208,11 @@ func (c *Client) Connect(ctx context.Context) error {
 		if !old.isEnded() {
 			return fmt.Errorf("already bound")
 		}
-		old.wg.Wait() // the session ended by itself: reap its goroutines
+		// The session ended by itself: its goroutines are gone before the next
+		// one starts. A deliver handler can still be running.
+		if err := old.stopped(ctx); err != nil {
+			return fmt.Errorf("a deliver handler of the last session is still running: %w", err)
+		}
 		c.sess.Store(nil)
 	}
 
@@ -249,7 +255,8 @@ func (c *Client) Connect(ctx context.Context) error {
 }
 
 // Close unbinds from the SMSC, ends the session and waits for its goroutines.
-// Requests still waiting for a response get a ConnectionLost error.
+// Requests still waiting for a response get a ConnectionLost error. A deliver
+// handler that is running finishes first, so that none runs after Close.
 func (c *Client) Close() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -461,6 +468,7 @@ type session struct {
 	done    chan struct{} // closed by end
 	endOnce sync.Once
 	wg      sync.WaitGroup
+	gone    chan struct{} // closed when wg is done; made by stopped
 
 	pendingMu sync.Mutex
 	pending   map[uint32]chan *PDU
@@ -561,6 +569,24 @@ func (s *session) unregister(seq uint32) chan *PDU {
 	ch := s.pending[seq]
 	delete(s.pending, seq)
 	return ch
+}
+
+// stopped waits until the goroutines of an ended session have returned, or
+// for ctx. The caller holds the client's mu.
+func (s *session) stopped(ctx context.Context) error {
+	if s.gone == nil {
+		s.gone = make(chan struct{})
+		go func() {
+			s.wg.Wait()
+			close(s.gone)
+		}()
+	}
+	select {
+	case <-s.gone:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // isEnded reports whether end was called.

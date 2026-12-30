@@ -207,12 +207,53 @@ func startMock(t *testing.T) int {
 	t.Helper()
 	_, port, _ := net.SplitHostPort(freeAddr(t))
 	p, _ := strconv.Atoi(port)
+	startMockOn(t, p)
+	return p
+}
+
+func startMockOn(t *testing.T, p int) {
+	t.Helper()
 	m := mocksmsc.NewServer(mocksmsc.Config{Host: "127.0.0.1", Port: p, DLRDelayMs: 10, DLRSuccessRate: 1}, zap.NewNop())
 	if err := m.Start(); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(m.Stop)
-	return p
+}
+
+// A stored pool (made in the admin UI, not in a bootstrap file) whose SMSC is
+// down when the gateway starts is shown as down and connects once the SMSC is
+// up, without another restart.
+func TestStoredPoolConnectsAfterTheStart(t *testing.T) {
+	cfg := testConfig(t)
+	store, err := gateway.NewMessageStore(cfg.DataDir, zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	addAdmin(t, store)
+	_, port, _ := net.SplitHostPort(freeAddr(t))
+	p, _ := strconv.Atoi(port)
+	if err := store.SetJSON("pool:smsc", json.RawMessage(fmt.Sprintf(`{"name":"smsc","host":"127.0.0.1","port":%d,"system_id":"gw","connections":1}`, p))); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	startGateway(t, cfg, zap.NewNop())
+	a := signIn(t, cfg)
+	var pools []gateway.PoolListEntry
+	a.do("GET", "pools", "", &pools)
+	if len(pools) != 1 || pools[0].Name != "smsc" || pools[0].Healthy || pools[0].Port != p {
+		t.Fatalf("pools while the SMSC is down: %+v", pools)
+	}
+	startMockOn(t, p)
+	deadline := time.Now().Add(20 * time.Second)
+	for !pools[0].Healthy {
+		if time.Now().After(deadline) {
+			t.Fatal("the pool did not connect after the SMSC came up")
+		}
+		time.Sleep(100 * time.Millisecond)
+		a.do("GET", "pools", "", &pools)
+	}
 }
 
 // Without pools the gateway starts, connects to nothing and says so (log and

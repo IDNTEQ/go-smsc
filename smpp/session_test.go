@@ -460,3 +460,85 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 		time.Sleep(5 * time.Millisecond)
 	}
 }
+
+// TestStuckHandlerDoesNotBlockReconnects: a deliver handler that hangs when its
+// session ends keeps only its own connection down. Connect gives up when its
+// context ends, the other members reconnect, and once the handler returned the
+// connection comes back.
+func TestStuckHandlerDoesNotBlockReconnects(t *testing.T) {
+	verifyNoLeaks(t)
+	var mu sync.Mutex
+	var conns []*fakeConn
+	f := startFakeSMSC(t, func(c *fakeConn, p *PDU) {
+		if p.CommandID == CmdBindTransceiver {
+			mu.Lock()
+			conns = append(conns, c)
+			mu.Unlock()
+		}
+		smscBehaviour{}.handle(c, p)
+	})
+	running, release := make(chan struct{}, 1), make(chan struct{})
+	p := NewPool(f.config(), PoolConfig{Connections: 2, DeliverWorkers: 1, ReconnectDelay: 20 * time.Millisecond},
+		func(*Deliver) error { running <- struct{}{}; <-release; return nil }, zap.NewNop())
+	if err := p.Connect(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	closed := false
+	defer func() {
+		if !closed {
+			close(release)
+		}
+		_ = p.Close()
+	}()
+	mu.Lock()
+	conns[0].send(&PDU{CommandID: CmdDeliverSM, SequenceNumber: 7, Body: receiptBody("A1", nil)})
+	mu.Unlock()
+	<-running
+	f.dropConns()
+	waitFor(t, "both sessions to end or come back", func() bool { return !p.conns[0].client.IsBound() })
+	waitFor(t, "the other member to reconnect", func() bool { return p.conns[1].client.IsBound() })
+	if p.conns[0].client.IsBound() {
+		t.Error("a new session while the handler of the last one runs")
+	}
+	closed = true
+	close(release)
+	waitFor(t, "the member to reconnect after its handler returned", func() bool { return p.ActiveConnections() == 2 })
+}
+
+// TestConnectWaitsForAHandlerUntilItsContextEnds is the same for one client.
+func TestConnectWaitsForAHandlerUntilItsContextEnds(t *testing.T) {
+	verifyNoLeaks(t)
+	f := startFakeSMSC(t, func(c *fakeConn, p *PDU) {
+		smscBehaviour{}.handle(c, p)
+		if p.CommandID == CmdBindTransceiver {
+			c.send(&PDU{CommandID: CmdDeliverSM, SequenceNumber: 7, Body: receiptBody("A1", nil)})
+		}
+	})
+	running, release := make(chan struct{}, 10), make(chan struct{})
+	c := NewClient(f.config(), func(*Deliver) error { running <- struct{}{}; <-release; return nil }, zap.NewNop())
+	if err := c.Connect(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	<-running
+	f.dropConns()
+	waitFor(t, "the session to end", func() bool { return !c.IsBound() })
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- c.Connect(ctx) }()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("Connect: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("Connect ignores its context")
+	}
+	close(release)
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel2()
+	if err := c.Connect(ctx2); err != nil && !c.IsBound() {
+		t.Errorf("Connect after the handler returned: %v", err)
+	}
+	_ = c.Close()
+}

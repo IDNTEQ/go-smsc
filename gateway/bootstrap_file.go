@@ -8,7 +8,6 @@ import (
 	"io"
 	"os"
 	"slices"
-	"time"
 
 	"go.uber.org/zap"
 )
@@ -97,7 +96,7 @@ func LoadBootstrapFile(path string, known []string) (*BootstrapFile, error) {
 }
 
 // ApplyBootstrapFile creates the file's pools that do not exist yet (and
-// persists them), saves its MT routes (replacing a route with the same
+// persists them once they connect), saves its MT routes (replacing a route with the same
 // prefix) and its devices (idempotent: a device with the same token hash is
 // updated, another device holding the MSISDN is replaced).
 func ApplyBootstrapFile(ctx context.Context, path string, pm *PoolManager, rc *RouteConfigStore, ds *DeviceStore) (*BootstrapResult, error) {
@@ -124,17 +123,18 @@ func ApplyBootstrapFile(ctx context.Context, path string, pm *PoolManager, rc *R
 		if slices.Contains(existing, p.Name) {
 			continue
 		}
-		if err := pm.Add(ctx, p); err != nil {
-			// The SMSC is not reachable yet: keep trying in the background,
-			// so that one SMSC that is down does not stop the others.
-			pm.logger.Warn("bootstrap pool not connected, retrying every 5 s", zap.String("pool", p.Name), zap.Error(err))
-			go retryAddPool(ctx, pm, rc, p)
-			continue
+		// An SMSC that is not reachable yet does not stop the others.
+		up, err := pm.AddRetrying(ctx, p, func() {
+			if err := rc.SavePoolConfig(p); err != nil {
+				pm.logger.Error("cannot store a bootstrap pool", zap.String("pool", p.Name), zap.Error(err))
+			}
+		})
+		if err != nil {
+			return res, fmt.Errorf("pool %s: %w", p.Name, err)
 		}
-		if err := rc.SavePoolConfig(p); err != nil {
-			return res, fmt.Errorf("persist pool %s: %w", p.Name, err)
+		if up {
+			res.PoolsCreated = append(res.PoolsCreated, p.Name)
 		}
-		res.PoolsCreated = append(res.PoolsCreated, p.Name)
 	}
 	for _, r := range bf.MTRoutes {
 		if err := rc.SaveMTRoute(r); err != nil {
@@ -143,24 +143,4 @@ func ApplyBootstrapFile(ctx context.Context, path string, pm *PoolManager, rc *R
 		res.MTRoutes = append(res.MTRoutes, r.Prefix)
 	}
 	return res, nil
-}
-
-func retryAddPool(ctx context.Context, pm *PoolManager, rc *RouteConfigStore, p *SouthboundPoolConfig) {
-	t := time.NewTicker(5 * time.Second)
-	defer t.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-t.C:
-			if err := pm.Add(ctx, p); err != nil {
-				continue
-			}
-			if err := rc.SavePoolConfig(p); err != nil {
-				pm.logger.Warn("persist bootstrap pool", zap.String("pool", p.Name), zap.Error(err))
-			}
-			pm.logger.Info("bootstrap pool connected", zap.String("pool", p.Name))
-			return
-		}
-	}
 }
