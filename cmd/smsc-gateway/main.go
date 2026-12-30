@@ -366,8 +366,15 @@ func run(stop context.Context, cfg gateway.Config, logger *zap.Logger) error {
 	cancel()
 
 	exit := func() {
-		if err := store.Sync(); err != nil {
-			logger.Error("cannot sync the store", zap.Error(err))
+		synced := make(chan error, 1)
+		go func() { synced <- store.Sync() }()
+		select {
+		case err := <-synced:
+			if err != nil {
+				logger.Error("cannot sync the store", zap.Error(err))
+			}
+		case <-time.After(time.Second): // the disk hangs: that must not hold up the exit
+			logger.Error("the store does not sync: exiting without it")
 		}
 		_ = logger.Sync()
 		os.Exit(0)
