@@ -121,6 +121,17 @@
 - Unknown fields and invalid pool settings in the bootstrap file are errors.
 - SMPP 5.0 is negotiated per client: one that binds with 5.0 gets `sc_interface_version`.
 
+### Receipts and queues
+
+- A receipt whose text is in the `message_payload` parameter goes north with the gateway's message
+  id; it kept the SMSC's.
+- Refused submits of two senders to one handset: the SMSC's failure receipt goes to the sender it
+  names, not to the older one.
+- A receipt that came before its submit's response no longer keeps a forward worker busy until the
+  client has taken it.
+- Pausing an account also holds its messages that already waited for a forward worker.
+- A relative `validity_period` runs from when the message was accepted, not from its first attempt.
+
 ### Routing
 
 - A message goes south only by an MT route. One that no route matches, or whose pools are down, ends

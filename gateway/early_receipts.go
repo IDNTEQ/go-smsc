@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -158,7 +159,33 @@ func (r *Router) correlate(smscID string, corr *correlation) {
 		zap.String("smsc_msg_id", smscID),
 		zap.Duration("held", time.Since(e.start)),
 	)
-	_ = r.routeReceipt(e.d, e.start, smscID, e.status, corr)
+	r.releaseReceipt(e, smscID, corr)
+}
+
+// maxReleasing bounds the released receipts that are on their way north at the
+// same time.
+const maxReleasing = 64
+
+// releaseReceipt routes a receipt that was held for its submit. The caller is
+// the forward worker of the submit, and a client can take 10 seconds to answer
+// a receipt, so the receipt goes north in the background. When maxReleasing
+// are on their way already, or the gateway stops, it waits in the store like
+// one whose client is away.
+func (r *Router) releaseReceipt(e *earlyReceipt, smscID string, corr *correlation) {
+	select {
+	case r.releasing <- struct{}{}:
+		if r.beginDelivery() {
+			go func() {
+				defer r.deliveries.Done()
+				defer func() { <-r.releasing }()
+				_ = r.routeReceipt(e.d, e.start, smscID, e.status, corr, false)
+			}()
+			return
+		}
+		<-r.releasing
+	default:
+	}
+	_ = r.routeReceipt(e.d, e.start, smscID, e.status, corr, true)
 }
 
 // expireEarlyReceipt ends the wait of a held receipt: it goes to a refused
@@ -243,14 +270,15 @@ type refusalMatch struct {
 // refusalExpired ends the wait of a refused submit (its timer fired). Timer
 // callbacks may run out of order, so the refused submits to the same handset
 // up to and including rs end together, oldest first, and take the held
-// failure receipts (not DELIVRD; a refused submit was not delivered) for that
-// address oldest first, except receipts that may still belong to a submit
-// in progress. Nothing is returned if a held receipt's timer or an earlier
+// failure receipts (not DELIVRD; a refused submit was not delivered) that
+// belong to them (pickRefused), oldest first, except receipts that may still
+// belong to a submit in progress. A receipt of a newer refused submit is left
+// for it. Nothing is returned if a held receipt's timer or an earlier
 // refusal's timer took rs already.
 func (r *Router) refusalExpired(rs *rejectedSubmit) []refusalMatch {
 	r.early.mu.Lock()
 	defer r.early.mu.Unlock()
-	due := r.takeRejectedThrough(rs)
+	due, rest := r.takeRejectedThrough(rs)
 	if len(due) == 0 {
 		return nil
 	}
@@ -268,11 +296,23 @@ func (r *Router) refusalExpired(rs *rejectedSubmit) []refusalMatch {
 	out := make([]refusalMatch, len(due))
 	for i, x := range due {
 		out[i].rs = x
-		if i < len(held) {
-			out[i].id, out[i].held = held[i].id, held[i].e
-			delete(r.early.byID, held[i].id)
-			held[i].e.timer.Stop()
+	}
+	open := append(slices.Clone(due), rest...)
+	for _, h := range held {
+		sender := h.e.d.DestAddr
+		if h.e.d.SourceAddr != rs.destAddr {
+			sender = h.e.d.SourceAddr
 		}
+		i := pickRefused(open, sender)
+		if i < 0 {
+			continue
+		}
+		if n := slices.Index(due, open[i]); n >= 0 {
+			out[n].id, out[n].held = h.id, h.e
+			delete(r.early.byID, h.id)
+			h.e.timer.Stop()
+		}
+		open = slices.Delete(open, i, i+1)
 	}
 	return out
 }
@@ -285,7 +325,7 @@ func (r *Router) routeRefusedReceipt(e *earlyReceipt, smscID string, rs *rejecte
 		zap.String("smsc_msg_id", smscID),
 		zap.String("status", e.status),
 	)
-	err := r.routeReceipt(e.d, e.start, smscID, e.status, &correlation{GwMsgID: rs.gwMsgID, NorthConnID: rs.connID, MSISDN: rs.destAddr})
+	err := r.routeReceipt(e.d, e.start, smscID, e.status, &correlation{GwMsgID: rs.gwMsgID, NorthConnID: rs.connID, MSISDN: rs.destAddr}, false)
 	if err != nil { // e.g. too long with the gateway's id
 		r.sendSyntheticDLRWithErr(rs.connID, rs.gwMsgID, rs.destAddr, rs.sourceAddr, rs.errCode())
 		return

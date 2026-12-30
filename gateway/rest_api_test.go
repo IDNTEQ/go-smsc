@@ -480,7 +480,7 @@ func TestCallbackDelivery_DLR(t *testing.T) {
 	})
 
 	// Deliver DLR callback
-	r.deliverDLRCallback(gwMsgID, "DELIVRD", "+254700000001", "SENDER")
+	r.deliverDLRCallback(gwMsgID, "DELIVRD", "+254700000001", "SENDER", false)
 
 	// Verify callback was received
 	mu.Lock()
@@ -517,7 +517,7 @@ func TestCallbackDelivery_NoCallback(t *testing.T) {
 	r, _ := newTestRouter(t)
 
 	// Should not panic or error when no callback is registered
-	r.deliverDLRCallback("GW-no-callback", "DELIVRD", "+254700000001", "SENDER")
+	r.deliverDLRCallback("GW-no-callback", "DELIVRD", "+254700000001", "SENDER", false)
 }
 
 func TestCallbackDelivery_MO(t *testing.T) {
@@ -585,7 +585,7 @@ func TestCallbackDelivery_FailedCallback_EnqueuesRetry(t *testing.T) {
 	})
 
 	// Attempt delivery (should fail and enqueue retry)
-	r.deliverDLRCallback(gwMsgID, "DELIVRD", "+254700000001", "SENDER")
+	r.deliverDLRCallback(gwMsgID, "DELIVRD", "+254700000001", "SENDER", false)
 
 	// Verify callback record was updated with retry count
 	var cb CallbackRecord
@@ -619,7 +619,7 @@ func TestCallbackDelivery_RetriesExhausted(t *testing.T) {
 	})
 
 	// This should give up and delete the callback
-	r.deliverDLRCallback(gwMsgID, "DELIVRD", "+254700000001", "SENDER")
+	r.deliverDLRCallback(gwMsgID, "DELIVRD", "+254700000001", "SENDER", false)
 
 	// Verify callback record was removed after exhaustion
 	var cb CallbackRecord

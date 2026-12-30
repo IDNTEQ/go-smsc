@@ -125,3 +125,30 @@ func TestStatusErrorTransient(t *testing.T) {
 		t.Fatal("throttled must be transient")
 	}
 }
+
+// A receipt whose text is in message_payload gets the new id there too, with
+// or without a receipted_message_id.
+func TestRewriteReceiptIDInMessagePayload(t *testing.T) {
+	text := "id:SMSC-1 sub:001 dlvrd:001 stat:DELIVRD err:000 text:id:SMSC-1"
+	var b bytes.Buffer
+	b.WriteString("\x00\x01\x0199910000099\x00\x00\x0012345\x00")
+	b.Write([]byte{0x04, 0x00, 0x00})
+	b.WriteString("\x00\x00")
+	b.Write([]byte{0x00, 0x00, 0x00, 0x00, 0x00}) // sm_length 0
+	b.Write(tlv(TagMessagePayload, []byte(text)))
+	b.Write(tlv(Tag(0x1400), []byte{1, 2}))
+	out, err := RewriteReceiptID(b.Bytes(), "SMSC-1", "GW-1234567")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := ParseDeliver(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.ReceiptMessageID() != "GW-1234567" || string(d.Payload) != "id:GW-1234567"+text[len("id:SMSC-1"):] {
+		t.Errorf("payload %q", d.Payload)
+	}
+	if !bytes.Equal(d.TLVs[0x1400], []byte{1, 2}) {
+		t.Errorf("TLV after the payload: % x", d.TLVs[0x1400])
+	}
+}

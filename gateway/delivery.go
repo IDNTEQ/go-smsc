@@ -316,14 +316,20 @@ func (r *Router) endDelivery(gwMsgID string) {
 }
 
 // setDeadline sets, on the first attempt, until when the message is retried:
-// the end of its validity_period, but not longer than the pool allows.
+// the end of its validity_period, but not longer than the pool allows. A
+// relative validity_period runs from when the message was accepted: it may
+// have waited since, e.g. for its paused account.
 func (p *PendingSubmit) setDeadline(pol *DeliveryPolicy) {
 	if !p.Deadline.IsZero() {
 		return
 	}
 	now := time.Now()
 	p.Deadline = now.Add(pol.MaxAge)
-	if end, ok := smpp.ValidityEnd(p.RawBody, now); ok && end.Before(p.Deadline) {
+	accepted := now
+	if !p.EnqueuedAt.IsZero() && p.EnqueuedAt.Before(now) {
+		accepted = p.EnqueuedAt
+	}
+	if end, ok := smpp.ValidityEnd(p.RawBody, accepted); ok && end.Before(p.Deadline) {
 		p.Deadline = end
 	}
 }
@@ -555,7 +561,9 @@ func (r *Router) retryHeld(due []*PendingSubmit) {
 				if !r.beginDelivery() {
 					return // still recorded as active, RecoverDeliveries takes it up
 				}
-				r.retrySubmit(p)
+				if !r.parkPaused(p) {
+					r.retrySubmit(p)
+				}
 				r.deliveries.Done()
 			}
 		}()
