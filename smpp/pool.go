@@ -198,20 +198,30 @@ func (p *Pool) Reserve() (*Slot, error) {
 		return nil, fmt.Errorf("pool not connected")
 	}
 	s := p.tryReserve(conns)
-	if s == nil {
-		p.stats.windowWaits.Add(1)
-		p.stats.waitingWindow.Add(1)
-		s = p.awaitSlot(conns)
-		p.stats.waitingWindow.Add(-1)
+	for {
 		if s == nil {
-			return nil, fmt.Errorf("no bound connections with available window capacity")
+			p.stats.windowWaits.Add(1)
+			p.stats.waitingWindow.Add(1)
+			s = p.awaitSlot(conns)
+			p.stats.waitingWindow.Add(-1)
+			if s == nil {
+				return nil, fmt.Errorf("no bound connections with available window capacity")
+			}
+		}
+		if !p.awaitTurn() {
+			s.Release()
+			return nil, fmt.Errorf("pool closed")
+		}
+		if s.conn.client.IsBound() {
+			return s, nil
+		}
+		// The connection was lost during the wait: another one takes the message,
+		// now if it has room, otherwise later with a new turn.
+		s.Release()
+		if s = p.tryReserve(conns); s != nil {
+			return s, nil
 		}
 	}
-	if !p.awaitTurn() {
-		s.Release()
-		return nil, fmt.Errorf("pool closed")
-	}
-	return s, nil
 }
 
 // tryReserve takes a place on the next bound connection that has one, round
