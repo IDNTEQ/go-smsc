@@ -201,6 +201,12 @@ func (pm *PoolManager) add(ctx context.Context, cfg *SouthboundPoolConfig, conne
 	return err
 }
 
+// taken reports whether a next hop has the name: a pool, connected or not, or a
+// submitter that is not a pool. Hold pm.mu.
+func (pm *PoolManager) taken(name string) bool {
+	return pm.submitters[name] != nil || pm.configs[name] != nil || pm.adding[name]
+}
+
 // reserve takes a name for a pool that Add connects.
 func (pm *PoolManager) reserve(ctx context.Context, name string) (context.Context, func(), error) {
 	pm.mu.Lock()
@@ -208,7 +214,7 @@ func (pm *PoolManager) reserve(ctx context.Context, name string) (context.Contex
 	if reservedPool(name) {
 		return nil, nil, fmt.Errorf("pool name %q is reserved for a built-in next hop", name)
 	}
-	if pm.configs[name] != nil || pm.adding[name] {
+	if pm.taken(name) {
 		return nil, nil, fmt.Errorf("pool %q already exists", name)
 	}
 	ctx, done, err := pm.startAttempt(ctx)
@@ -235,7 +241,7 @@ func (pm *PoolManager) AddRetrying(ctx context.Context, cfg *SouthboundPoolConfi
 	}
 	pm.mu.Lock()
 	defer pm.mu.Unlock()
-	if reservedPool(cfg.Name) || pm.configs[cfg.Name] != nil || pm.adding[cfg.Name] {
+	if reservedPool(cfg.Name) || pm.taken(cfg.Name) {
 		return false, err
 	}
 	ctx, done, aerr := pm.startAttempt(ctx)
@@ -464,7 +470,7 @@ func (pm *PoolManager) stopWaiting(name string) {
 func (pm *PoolManager) AddSubmitter(name string, sub Submitter) error {
 	pm.mu.Lock()
 	defer pm.mu.Unlock()
-	if _, exists := pm.submitters[name]; exists {
+	if pm.taken(name) {
 		return fmt.Errorf("pool %q already exists", name)
 	}
 	pm.submitters[name] = sub
@@ -481,7 +487,7 @@ func (pm *PoolManager) AddPolicySubmitter(name string, sub Submitter, pol *Deliv
 	}
 	pm.mu.Lock()
 	defer pm.mu.Unlock()
-	if _, exists := pm.submitters[name]; exists {
+	if pm.taken(name) {
 		return fmt.Errorf("pool %q already exists", name)
 	}
 	pm.submitters[name] = sub

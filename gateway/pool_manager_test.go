@@ -611,4 +611,21 @@ func TestAddRetrying(t *testing.T) {
 	if _, err := pm.AddRetrying(ctx, &SouthboundPoolConfig{Name: "bad"}, nil); err == nil {
 		t.Error("a pool without a host was added")
 	}
+
+	// A submitter that is not a pool keeps its name, and a pool keeps its.
+	own := &countingSubmitter{}
+	if err := pm.AddSubmitter("own", own); err != nil {
+		t.Fatal(err)
+	}
+	for _, port := range []int{up, freePort(t)} {
+		if _, err := pm.AddRetrying(ctx, &SouthboundPoolConfig{Name: "own", Host: "127.0.0.1", Port: port, Connections: 1}, nil); err == nil {
+			t.Error("a pool took the name of a submitter")
+		}
+	}
+	if s, _ := pm.GetSubmitter("own"); s != own || pm.GetConfig("own") != nil {
+		t.Error("the submitter is gone")
+	}
+	if err := pm.AddSubmitter("net", own); err == nil {
+		t.Error("a submitter took the name of a pool")
+	}
 }
