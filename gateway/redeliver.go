@@ -54,12 +54,15 @@ func (r *Router) RunRetryLoop(ctx context.Context, interval, maxAge time.Duratio
 
 // deliverTarget is the client a stored message can go to now, "" for none. A
 // receipt goes to the client that submitted the message and to no other; an MO
-// goes to any when its own is away.
+// goes to any when its own is away for longer than GW_RECONNECT_GRACE_SEC.
 func (r *Router) deliverTarget(p *PendingDeliver) string {
 	if p.TargetConnID != "" && r.server.receiver(p.TargetConnID) != nil {
 		return p.TargetConnID
 	}
 	if smpp.IsDLR(p.ESMClass) {
+		return ""
+	}
+	if at, away := r.server.DisconnectedAt(p.TargetConnID); away && time.Since(at) < r.reconnectGrace {
 		return ""
 	}
 	return r.server.RoundRobinConnID()

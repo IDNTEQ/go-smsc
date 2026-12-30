@@ -89,3 +89,33 @@ func TestStoredReceiptsPerClient(t *testing.T) {
 		t.Errorf("%d expired receipts left", n)
 	}
 }
+
+// A stored MO waits for its client during the reconnect grace and then goes to
+// another one; a receipt never does.
+func TestStoredMOAfterTheGrace(t *testing.T) {
+	srv := NewServer(Config{}, nil, newTestMetrics(), zaptest.NewLogger(t))
+	r := NewRouter(openTestStore(t), newTestMetrics(), Config{ReconnectGraceSec: 60}, srv.logger)
+	r.SetServer(srv)
+	other := NewConnection("other", nil, srv.logger)
+	other.SystemID, other.connConfig = "other", &ConnectionConfig{}
+	srv.admit(other)
+	other.bound.Store(true)
+	// "gone" has only a transmitter left.
+	tx := NewConnection("gone", nil, srv.logger)
+	tx.SystemID, tx.connConfig, tx.BindMode = "gone", &ConnectionConfig{}, smpp.BindTransmitter
+	srv.admit(tx)
+	tx.bound.Store(true)
+
+	mo, dlr := &PendingDeliver{TargetConnID: "gone"}, &PendingDeliver{TargetConnID: "gone", ESMClass: 0x04}
+	srv.disconnects["gone"] = time.Now()
+	if to := r.deliverTarget(mo); to != "" {
+		t.Errorf("an MO goes to %q within the grace", to)
+	}
+	srv.disconnects["gone"] = time.Now().Add(-time.Hour)
+	if to := r.deliverTarget(mo); to != "other" {
+		t.Errorf("an MO goes to %q after the grace, want other", to)
+	}
+	if to := r.deliverTarget(dlr); to != "" {
+		t.Errorf("a receipt goes to %q", to)
+	}
+}
