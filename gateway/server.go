@@ -30,14 +30,14 @@ type Server struct {
 	cfg      Config
 	listener net.Listener
 
-	connMu      sync.RWMutex
-	conns       map[string][]*Connection // connID (=system_id) → its sessions
-	nextSession atomic.Uint64
+	connMu sync.RWMutex
+	conns  map[string][]*Connection  // connID (=system_id) → its sessions
+	next   map[string]*atomic.Uint64 // connID → session for its next deliver_sm
 
 	rateMu sync.Mutex
 	rates  map[string]clientRate // by connID, of clients with a limit
 
-	disconnects map[string]time.Time // connID → time of last disconnect
+	disconnects map[string]time.Time // connID → when its last session that can receive ended
 
 	router   *Router
 	accounts *ConnectionConfigStore // clients that may bind
@@ -60,6 +60,7 @@ func NewServer(cfg Config, accounts *ConnectionConfigStore, metrics *Metrics, lo
 		cfg:         cfg,
 		accounts:    accounts,
 		conns:       make(map[string][]*Connection),
+		next:        make(map[string]*atomic.Uint64),
 		rates:       make(map[string]clientRate),
 		disconnects: make(map[string]time.Time),
 		metrics:     metrics,
@@ -254,7 +255,12 @@ func (s *Server) admit(c *Connection) bool {
 	}
 	c.ID = c.SystemID
 	s.conns[c.ID] = append(slices.Clone(list), c)
-	delete(s.disconnects, c.ID) // Clear disconnect timestamp
+	if s.next[c.ID] == nil {
+		s.next[c.ID] = new(atomic.Uint64)
+	}
+	if c.BindMode != smpp.BindTransmitter {
+		delete(s.disconnects, c.ID)
+	}
 	return true
 }
 
@@ -268,13 +274,17 @@ func (s *Server) leave(c *Connection) (left int, was bool) {
 	if i < 0 {
 		return len(list), false
 	}
-	if len(list) == 1 {
+	list = slices.Delete(slices.Clone(list), i, i+1)
+	if len(list) == 0 {
 		delete(s.conns, c.ID)
-		s.disconnects[c.ID] = time.Now()
-		return 0, true
+	} else {
+		s.conns[c.ID] = list
 	}
-	s.conns[c.ID] = slices.Delete(slices.Clone(list), i, i+1)
-	return len(list) - 1, true
+	canReceive := func(c *Connection) bool { return c.BindMode != smpp.BindTransmitter }
+	if canReceive(c) && !slices.ContainsFunc(list, canReceive) {
+		s.disconnects[c.ID] = time.Now()
+	}
+	return len(list), true
 }
 
 func sessionsLeft(n int) string {
@@ -344,9 +354,14 @@ func (s *Server) receiver(connID string) *Connection {
 	if len(list) == 0 {
 		return nil
 	}
-	n := s.nextSession.Add(1)
-	for i := range list {
-		if c := list[(n+uint64(i))%uint64(len(list))]; c.receives() {
+	cursor := s.next[connID]
+	if cursor == nil {
+		return nil
+	}
+	n := cursor.Load()
+	for i := range uint64(len(list)) {
+		if c := list[(n+i)%uint64(len(list))]; c.receives() {
+			cursor.Store(n + i + 1)
 			return c
 		}
 	}
@@ -376,7 +391,7 @@ func (s *Server) takeTPS(connID string, limit int, now time.Time) bool {
 	return true
 }
 
-// DisconnectedAt returns when a connection was last disconnected, and
+// DisconnectedAt returns when a client lost its last session that can receive, and
 // whether the disconnect is recent enough to still wait for reconnection.
 func (s *Server) DisconnectedAt(connID string) (time.Time, bool) {
 	s.connMu.RLock()

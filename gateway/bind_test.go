@@ -143,16 +143,48 @@ func TestServer_SeveralSessionsOfOneClient(t *testing.T) {
 		t.Errorf("deliver_sm per session %d %d %d %d", a, b, c, d)
 	}
 
-	// The client counts as gone when its last session has ended.
-	for i, c := range clients {
-		if _, gone := srv.DisconnectedAt("engine"); gone {
-			t.Errorf("gone with %d sessions left", len(clients)-i)
+	// The client counts as away when its last session that can receive has
+	// ended, although its transmitter is still up: MO wait for it to come back.
+	for i, c := range []*smpp.Client{clients[3], clients[2], clients[1]} {
+		if _, away := srv.DisconnectedAt("engine"); away {
+			t.Errorf("away with %d sessions left", len(clients)-i)
 		}
 		_ = c.Close()
 		waitUntil(t, "the session to leave", func() bool { return srv.ConnectionCount() == len(clients)-1-i })
 	}
-	if _, gone := srv.DisconnectedAt("engine"); !gone {
-		t.Error("still there without a session")
+	if _, away := srv.DisconnectedAt("engine"); !away {
+		t.Error("not away with only a transmitter left")
+	}
+	if _, err := srv.DeliverToConn("engine", body); err == nil {
+		t.Error("deliver_sm to a transmitter")
+	}
+	if err := clients[3].Connect(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, away := srv.DisconnectedAt("engine"); away {
+		t.Error("still away after a session came back")
+	}
+}
+
+// Each client has its own turn: messages to two clients one after the other
+// still use all sessions of both.
+func TestServer_SessionsInTurnPerClient(t *testing.T) {
+	srv := NewServer(Config{}, nil, newTestMetrics(), zaptest.NewLogger(t))
+	for _, id := range []string{"a", "a", "b", "b"} {
+		c := NewConnection("pending", nil, srv.logger)
+		c.SystemID, c.connConfig = id, &ConnectionConfig{}
+		if !srv.admit(c) {
+			t.Fatal("not admitted")
+		}
+		c.bound.Store(true)
+	}
+	seen := map[*Connection]int{}
+	for range 10 {
+		seen[srv.receiver("a")]++
+		seen[srv.receiver("b")]++
+	}
+	if len(seen) != 4 {
+		t.Errorf("%d of 4 sessions used", len(seen))
 	}
 }
 
