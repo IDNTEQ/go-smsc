@@ -20,7 +20,7 @@ func TestConnection_ClosesOnOversizePDU(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		c.ReadLoop(make(chan struct{}), BindConfig{}, func(string, uint32, []byte) {}, func(string, uint32, uint32) {}, nil)
+		c.ReadLoop(make(chan struct{}), BindConfig{}, func(*Connection, uint32, []byte) {}, func(*Connection, uint32, uint32) {}, nil)
 	}()
 	hdr := make([]byte, 16)
 	binary.BigEndian.PutUint32(hdr, smpp.MaxPDULength+1)

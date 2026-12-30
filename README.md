@@ -351,7 +351,7 @@ version is set; the error names all of them at once, without their values.
 | `GW_CALLBACK_ALLOW` | | Internal addresses HTTP callbacks may reach (MO routes with an http target and the REST `callback_url`), comma-separated: addresses, networks (`10.1.0.0/16`) or host names. Public addresses need no entry; loopback, private, link-local (`169.254.169.254` too), unspecified, multicast and other reserved addresses are refused unless listed. Checked when the URL is set and again at every connection, so a name that later resolves to an internal address is refused. Redirects are not followed |
 | `GW_FORWARD_WORKERS` | `64` | Southbound forwarding goroutines. Every pool adds connections x window |
 | `GW_FORWARD_QUEUE_SIZE` | `10000` | Messages waiting in memory for a forwarding goroutine; more wait in the store |
-| `GW_RATE_LIMIT_TPS` | `0` | Max submits/sec per connection (0 = unlimited) |
+| `GW_RATE_LIMIT_TPS` | `0` | Max submits/sec per client account, over all its sessions (0 = unlimited) |
 | `GW_MAX_SUBMIT_RETRIES` | `3` | Retries before synthetic failure DLR |
 | `GW_SUBMIT_RETRY_INTERVAL_SEC` | `10` | Wait before a failed submit is sent again |
 | `GW_RETRY_INTERVAL_SEC` | `5` | How often receipts and MO waiting for a client are tried again |

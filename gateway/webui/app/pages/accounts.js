@@ -19,8 +19,8 @@ function sections(edit) {
     {
       title: "Limits",
       fields: [
-        { name: "max_tps", label: "Messages per second", type: "number", min: 0, help: "0 or empty: no limit" },
-        { name: "max_binds", label: "Sessions at once", type: "number", min: 0, help: "0 or empty: no limit" },
+        { name: "max_tps", label: "Messages per second", type: "number", min: 0, help: "Over all its sessions. 0 or empty: no limit" },
+        { name: "max_binds", label: "Sessions at once", type: "number", min: 0, help: "Binds past this are refused. 0 or empty: no limit" },
         { name: "allowed_bind_modes", label: "Bind modes", type: "list", help: "transceiver, transmitter, receiver; empty: all" },
         { name: "allowed_ips", label: "Allowed addresses", type: "list", help: "IP or CIDR, one per line; empty: any" },
         { name: "allowed_prefixes", label: "Allowed destination prefixes", type: "list", help: "Empty: any destination" },

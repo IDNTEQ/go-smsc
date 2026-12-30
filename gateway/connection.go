@@ -23,7 +23,7 @@ type Connection struct {
 	conn      net.Conn
 	writeMu   sync.Mutex
 	writeWait time.Duration // how long a write may take
-	bound     bool
+	bound     atomic.Bool
 	seqNum    atomic.Uint32
 	createdAt time.Time
 	logger    *zap.Logger
@@ -49,10 +49,10 @@ type Connection struct {
 }
 
 // SubmitHandler is called when the engine sends a submit_sm.
-type SubmitHandler func(connID string, seqNum uint32, body []byte)
+type SubmitHandler func(c *Connection, seqNum uint32, body []byte)
 
 // DeliverRespHandler is called when the engine sends a deliver_sm_resp.
-type DeliverRespHandler func(connID string, seqNum uint32, status uint32)
+type DeliverRespHandler func(c *Connection, seqNum uint32, status uint32)
 
 // BindHandler is called when an engine completes bind_transceiver.
 // The server uses this to assign the stable connection ID (system_id).
@@ -87,6 +87,9 @@ type BindConfig struct {
 	// onAuthFailed is told about a failed authentication; reached is true
 	// when the address has just reached the limit with it.
 	onAuthFailed func(c *Connection, reached bool)
+	// admit adds the session to those of its client; false when the client
+	// has max_binds of them already.
+	admit func(c *Connection) bool
 }
 
 // ReadLoop reads PDUs from the engine and dispatches them. It blocks until
@@ -150,11 +153,11 @@ func (c *Connection) ReadLoop(
 			}
 
 		case smpp.CmdSubmitSM:
-			if !c.bound {
+			if !c.bound.Load() {
 				_ = c.sendResponse(smpp.CmdSubmitSMResp, smpp.StatusInvBnd, pdu.SequenceNumber, []byte{0x00})
 				continue
 			}
-			onSubmit(c.ID, pdu.SequenceNumber, pdu.Body)
+			onSubmit(c, pdu.SequenceNumber, pdu.Body)
 
 		case smpp.CmdEnquireLink:
 			_ = c.sendResponse(smpp.CmdEnquireLinkResp, smpp.StatusOK, pdu.SequenceNumber, nil)
@@ -164,7 +167,7 @@ func (c *Connection) ReadLoop(
 			// recorded above; a response PDU must never be answered.
 
 		case smpp.CmdDeliverSMResp:
-			onDeliverResp(c.ID, pdu.SequenceNumber, pdu.CommandStatus)
+			onDeliverResp(c, pdu.SequenceNumber, pdu.CommandStatus)
 
 		case smpp.CmdUnbind:
 			_ = c.sendResponse(smpp.CmdUnbindResp, smpp.StatusOK, pdu.SequenceNumber, nil)
@@ -215,6 +218,10 @@ func (c *Connection) handleBind(pdu *smpp.PDU, cfg BindConfig) bool {
 	}
 
 	respCmdID := bindRespCommandID(pdu.CommandID)
+	if c.bound.Load() {
+		_ = c.sendResponse(respCmdID, smpp.StatusAlyBnd, pdu.SequenceNumber, []byte{0x00})
+		return false
+	}
 	ip := net.ParseIP(extractIP(c.conn.RemoteAddr().String()))
 	if cfg.limiter != nil && cfg.limiter.blocked(ip, time.Now()) {
 		c.logger.Debug("bind refused: too many failed binds from the address", zap.String("system_id", systemID))
@@ -281,8 +288,14 @@ func (c *Connection) handleBind(pdu *smpp.PDU, cfg BindConfig) bool {
 		respBody = append(respBody, tlvs.Encode()...)
 	}
 
+	// Counted against max_binds before the answer, so that two binds at the
+	// same time cannot both get the last place.
+	if cfg.admit != nil && !cfg.admit(c) {
+		c.logger.Warn("bind rejected: max_binds reached", zap.Int("max_binds", connCfg.MaxBinds))
+		return refuse(smpp.StatusBindFail, "too many binds")
+	}
 	_ = c.sendResponse(respCmdID, smpp.StatusOK, pdu.SequenceNumber, respBody)
-	c.bound = true
+	c.bound.Store(true)
 	return true
 }
 
@@ -371,9 +384,13 @@ func (c *Connection) Close() error {
 	return c.conn.Close()
 }
 
+// receives reports whether deliver_sm may go to this session: not to a
+// transmitter (SMPP 3.4 2.2).
+func (c *Connection) receives() bool { return c.IsBound() && c.BindMode != smpp.BindTransmitter }
+
 // IsBound returns whether this connection has completed bind_transceiver.
 func (c *Connection) IsBound() bool {
-	return c.bound
+	return c.bound.Load()
 }
 
 // LastActivity returns when the last PDU was received on this connection.

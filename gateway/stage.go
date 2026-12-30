@@ -258,7 +258,12 @@ func (r *Router) rateCeiling() int {
 		return 0
 	}
 	sum := 0
+	seen := map[string]bool{} // a client can have several sessions
 	for _, c := range r.server.boundConnections() {
+		if seen[c.ID] {
+			continue
+		}
+		seen[c.ID] = true
 		tps := r.rateLimitTPS
 		if cc := c.ConnConfig(); cc != nil && cc.MaxTPS > 0 {
 			tps = cc.MaxTPS
