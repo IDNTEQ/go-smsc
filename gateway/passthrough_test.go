@@ -30,6 +30,7 @@ type fakeSMSC struct {
 	seq      uint32
 	nextID   int
 	received [][]byte // submit_sm bodies
+	enquires int
 	// backToBack: write a receipt in the same TCP write as its
 	// submit_sm_resp, as ss7-gateway's GW-22 does (resp, then receipt).
 	backToBack bool
@@ -79,6 +80,9 @@ func (f *fakeSMSC) serve(c net.Conn) {
 		case smpp.CmdBindTransceiver:
 			f.write(c, smpp.CmdBindTransceiverResp, 0, seq, []byte("fake\x00"))
 		case smpp.CmdEnquireLink:
+			f.mu.Lock()
+			f.enquires++
+			f.mu.Unlock()
 			f.write(c, smpp.CmdEnquireLinkResp, 0, seq, nil)
 		case smpp.CmdSubmitSM:
 			src, dst, _, _ := smpp.ParseDeliverSM(body) // same layout

@@ -30,7 +30,11 @@ type SouthboundPoolConfig struct {
 	// MaxTPS is the most messages per second to this SMSC, over all
 	// connections, evenly spaced; 0 is no limit. A new pool to somebody
 	// else's SMSC must have it (checkAgreed).
-	MaxTPS                *int   `json:"max_tps,omitempty"`
+	MaxTPS *int `json:"max_tps,omitempty"`
+	// EnquireLinkSec is the time between two enquire_link on a connection
+	// (default defaultEnquireLink). One without an answer within 10 s ends the
+	// connection, and the pool connects again.
+	EnquireLinkSec        int    `json:"enquire_link_sec,omitempty"`
 	TLSEnabled            bool   `json:"tls_enabled"`
 	TLSInsecureSkipVerify bool   `json:"tls_insecure_skip_verify"`
 	BindMode              string `json:"bind_mode"`         // "transceiver", "transmitter", "receiver"
@@ -127,6 +131,16 @@ type PoolHealth struct {
 const (
 	defaultWindow      = 10
 	defaultConnections = 1
+)
+
+// The seconds between two enquire_link. Vodafone Germany asks for 15, and
+// OpenMarket drops a connection after 30 without a PDU (docs/tuning.md). Below
+// the least it is load without a use; above the most a dead connection is found
+// too late.
+const (
+	defaultEnquireLink = 15
+	minEnquireLink     = 5
+	maxEnquireLink     = 600
 )
 
 // poolRetryInterval is the wait between the attempts to connect a pool added
@@ -405,19 +419,26 @@ func (cfg *SouthboundPoolConfig) validate() error {
 	if cfg.MaxTPS != nil && *cfg.MaxTPS < 0 {
 		return fmt.Errorf("pool %q: max_tps must be 0 (no limit) or more", cfg.Name)
 	}
+	if s := cfg.EnquireLinkSec; s != 0 && (s < minEnquireLink || s > maxEnquireLink) {
+		return fmt.Errorf("pool %q: enquire_link_sec must be %d to %d", cfg.Name, minEnquireLink, maxEnquireLink)
+	}
 	if err := cfg.validateDelivery(); err != nil {
 		return err
 	}
 	return cfg.validatePath()
 }
 
-// setDefaults fills in the number of connections and the window.
+// setDefaults fills in the number of connections, the window and the time
+// between two enquire_link.
 func (cfg *SouthboundPoolConfig) setDefaults() {
 	if cfg.Connections <= 0 {
 		cfg.Connections = defaultConnections
 	}
 	if cfg.WindowSize <= 0 {
 		cfg.WindowSize = defaultWindow
+	}
+	if cfg.EnquireLinkSec == 0 {
+		cfg.EnquireLinkSec = defaultEnquireLink
 	}
 }
 
@@ -474,7 +495,7 @@ func (pm *PoolManager) connect(ctx context.Context, cfg *SouthboundPoolConfig) (
 		SourceAddr:            sourceAddr,
 		SourceAddrTON:         sourceTON,
 		SourceAddrNPI:         sourceNPI,
-		EnquireLinkSec:        30,
+		EnquireLinkSec:        cfg.EnquireLinkSec,
 		TLSEnabled:            cfg.TLSEnabled,
 		TLSInsecureSkipVerify: cfg.TLSInsecureSkipVerify,
 		BindMode:              bindMode,

@@ -27,7 +27,7 @@ type Config struct {
 	SourceAddr     string
 	SourceAddrTON  byte
 	SourceAddrNPI  byte
-	EnquireLinkSec int // seconds between enquire_link requests (default 30)
+	EnquireLinkSec int // seconds between enquire_link requests (default 15)
 
 	// EnquireLinkTimeout is how long an enquire_link waits for its response
 	// (default 10 s). Without one the link is dead: the session ends, and its
@@ -145,7 +145,7 @@ func NewClient(config Config, handler DeliverHandler, logger *zap.Logger) *Clien
 // deliver handler workers and queue size.
 func NewClientWithWorkers(config Config, handler DeliverHandler, deliverWorkers, deliverQueueSize int, logger *zap.Logger) *Client {
 	if config.EnquireLinkSec <= 0 {
-		config.EnquireLinkSec = 30
+		config.EnquireLinkSec = 15
 	}
 	if config.EnquireLinkTimeout <= 0 {
 		config.EnquireLinkTimeout = 10 * time.Second

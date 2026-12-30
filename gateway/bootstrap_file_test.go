@@ -40,6 +40,7 @@ func TestLoadBootstrapFile_BadSettings(t *testing.T) {
 		"bind_mode":         `{"name":"a","host":"h","port":2775,"bind_mode":"trx"}`,
 		"interface_version": `{"name":"a","host":"h","port":2775,"interface_version":"4.0"}`,
 		"port":              `{"name":"a","host":"h","port":70000}`,
+		"enquire_link_sec":  `{"name":"a","host":"h","port":2775,"max_tps":0,"enquire_link_sec":4}`,
 	} {
 		p := filepath.Join(t.TempDir(), "b.json")
 		if err := os.WriteFile(p, []byte(`{"pools":[`+pool+`]}`), 0o600); err != nil {

@@ -20,6 +20,7 @@ const sections = (edit) => [
       { name: "connections", label: "Connections", type: "number", min: 1, help: "Default 1. Not more than the operator allows for the account" },
       { name: "window_size", label: "Window per connection", type: "number", min: 1, help: "Messages in flight per connection, as agreed with the operator. Default 10, or 5000 when it answers after the delivery" },
       { name: "max_tps", label: "Messages per second", type: "number", min: 0, help: "The rate agreed with the operator, for all connections together. 0: no limit. Required unless it answers after the delivery" },
+      { name: "enquire_link_sec", label: "Keep-alive in seconds", type: "number", min: 5, max: 600, help: "Time between two enquire_link per connection, as the operator asks. Default 15. Without an answer within 10 seconds the pool connects again" },
       { name: "tls_enabled", label: "TLS", type: "checkbox" },
       { name: "tls_insecure_skip_verify", label: "Accept any certificate (lab only)", type: "checkbox" },
     ],
@@ -47,7 +48,7 @@ const sections = (edit) => [
 
 function body(v) {
   const out = { ...v };
-  for (const n of ["port", "connections", "window_size", "response_timeout_sec", "retry_max_age_min", "alert_fallback_min"]) out[n] = v[n] ?? 0;
+  for (const n of ["port", "connections", "window_size", "enquire_link_sec", "response_timeout_sec", "retry_max_age_min", "alert_fallback_min"]) out[n] = v[n] ?? 0;
   for (const n of ["source_addr_ton", "source_addr_npi"]) if (v[n] == null) delete out[n];
   out.retry_schedule_sec = (v.retry_schedule_sec ?? []).map(Number).filter((x) => x > 0);
   if (!out.retry_schedule_sec.length) delete out.retry_schedule_sec;
@@ -149,6 +150,7 @@ function detail(ctx, name) {
       ["Hands over on", p.fallback_on?.length ? p.fallback_on.join(", ") : "never"],
       ["Connections", `${p.connections} × window ${p.window_size}`],
       ["Messages per second", p.max_tps ? `at most ${k.num(p.max_tps)}` : p.max_tps === 0 || p.response_after_delivery ? "no limit" : k.chip("warn", "not set: enter the operator's rate")],
+      ["Keep-alive", `enquire_link every ${p.enquire_link_sec} s`],
       ["Password", p.password_env ? `from ${p.password_env}` : p.password_set ? "set" : "none"],
       ["TLS", p.tls_enabled ? (p.tls_insecure_skip_verify ? "on, any certificate" : "on") : "off"],
       ["Source address", or(p.source_addr)],

@@ -29,6 +29,7 @@ settings as `GW_5G_*` variables.
 | `response_timeout_sec` | `120` (other pools: `30`) | How long to wait for a response |
 | `window_size` | `5000` (other pools: `10`) | Messages in progress per connection |
 | `max_tps` | no limit (other pools: required) | Messages per second over all connections ([tuning.md](tuning.md)) |
+| `enquire_link_sec` | `15` (all pools) | Seconds between two `enquire_link` per connection ([tuning.md](tuning.md#keep-alive)) |
 | `interface_version` | `5.0` (other pools: `3.4`) | Must be 5.0, see [Reason of a failure](#reason-of-a-failure) |
 | `retry_schedule_sec` | `[60, 120, 300, 600, 1800, 3600]` | Wait before each new attempt; the last value repeats |
 | `retry_max_age_min` | `1440` | Give up after this time, or at the end of the message's `validity_period` if that comes first |

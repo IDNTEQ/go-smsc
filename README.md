@@ -162,7 +162,8 @@ created or replaced by prefix at every start, and a field the gateway does not k
 pool fields are `name`, `host`, `port`, `system_id`, `password` or `password_env` (the name of an
 environment variable), `connections` (default 1), `window_size` (messages waiting for an answer per
 connection, default 10), `max_tps` (messages per second over all connections: the rate agreed with
-the operator, required, 0 for no limit; [docs/tuning.md](docs/tuning.md)), `bind_mode` (`transceiver`, `transmitter`,
+the operator, required, 0 for no limit; [docs/tuning.md](docs/tuning.md)), `enquire_link_sec` (seconds between two
+`enquire_link`, 5 to 600, default 15), `bind_mode` (`transceiver`, `transmitter`,
 `receiver`), `interface_version` (`3.4`, `5.0`), `source_addr` with `source_addr_ton` and
 `source_addr_npi`, `tls_enabled`, and the settings of
 [docs/delivery-retry.md](docs/delivery-retry.md).

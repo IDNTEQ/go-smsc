@@ -491,11 +491,7 @@ func (a *AdminAPI) planPools(p *ConfigPlan, pools []ConfigPool) {
 			p.errf("pools: %s: a pool password can only be stored with a secret key", name)
 			continue
 		}
-		if err := next.validateDelivery(); err != nil {
-			p.errf("pools: %v", err)
-			continue
-		}
-		if err := next.validatePath(); err != nil {
+		if err := next.validate(); err != nil {
 			p.errf("pools: %v", err)
 			continue
 		}
@@ -525,12 +521,7 @@ func (a *AdminAPI) planPools(p *ConfigPlan, pools []ConfigPool) {
 // withPoolDefaults fills the values a pool gets when it connects, so that a
 // file without them does not show as a change.
 func withPoolDefaults(c SouthboundPoolConfig) *SouthboundPoolConfig {
-	if c.Connections <= 0 {
-		c.Connections = defaultConnections
-	}
-	if c.WindowSize <= 0 {
-		c.WindowSize = defaultWindow
-	}
+	c.setDefaults()
 	return &c
 }
 
