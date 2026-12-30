@@ -100,7 +100,9 @@ type Config struct {
 	Mode string
 
 	// Shutdown
-	DrainTimeoutSec int // max seconds to wait for in-flight during shutdown
+	// DrainTimeoutSec is how long a stop waits for messages that are with a
+	// pool. One delivery through a protocol gateway takes up to 50 s.
+	DrainTimeoutSec int
 
 	// Metrics
 	MetricsAddr string
@@ -236,7 +238,7 @@ func LoadConfig() (Config, error) {
 		AuditRetentionDays: e.integer("GW_AUDIT_RETENTION_DAYS", 400, 1),
 		Mode:               e.str("GW_MODE", "production"),
 
-		DrainTimeoutSec: e.integer("GW_DRAIN_TIMEOUT_SEC", 10, 0),
+		DrainTimeoutSec: e.integer("GW_DRAIN_TIMEOUT_SEC", 60, 0),
 
 		MetricsAddr: e.str("GW_METRICS_ADDR", ":9090"),
 

@@ -114,6 +114,8 @@ type MessageStore struct {
 	logHook atomic.Pointer[func(prev string, e *MessageLogEntry)]
 
 	unsynced atomic.Bool // there are writes for syncLoop
+	closeMu  sync.Mutex  // Close against Sync
+	closed   bool
 	stop     chan struct{}
 	syncer   sync.WaitGroup
 }
@@ -620,8 +622,22 @@ func (s *MessageStore) MessageCount() int {
 	return int(s.msgCount.Load())
 }
 
+// Sync brings everything written so far to the disk. After Close there is
+// nothing left to do.
+func (s *MessageStore) Sync() error {
+	s.closeMu.Lock()
+	defer s.closeMu.Unlock()
+	if s.closed {
+		return nil
+	}
+	return s.db.LogData(nil, pebble.Sync)
+}
+
 // Close closes the Pebble database.
 func (s *MessageStore) Close() error {
+	s.closeMu.Lock()
+	defer s.closeMu.Unlock()
+	s.closed = true
 	close(s.stop)
 	s.syncer.Wait()
 	return s.db.Close()

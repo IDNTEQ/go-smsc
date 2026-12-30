@@ -1,0 +1,20 @@
+# systemd unit for the SMSC gateway. Settings (GW_*, README "Configuration") in /etc/smsc-gateway/env.
+[Unit]
+Description=SMSC gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=smsc
+StateDirectory=smsc-gateway
+Environment=GW_DATA_DIR=/var/lib/smsc-gateway
+EnvironmentFile=/etc/smsc-gateway/env
+ExecStart=/usr/local/bin/smsc-gateway
+Restart=always
+RestartSec=2
+# systemctl stop sends SIGTERM; messages that are with a next hop get GW_DRAIN_TIMEOUT_SEC (60) to finish, and
+# closing takes up to 15 s more. Raise this together with that setting.
+TimeoutStopSec=90
+
+[Install]
+WantedBy=multi-user.target
