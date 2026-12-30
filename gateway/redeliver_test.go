@@ -119,3 +119,25 @@ func TestStoredMOAfterTheGrace(t *testing.T) {
 		t.Errorf("a receipt goes to %q", to)
 	}
 }
+
+// An entry that expires while its client answers is counted out once.
+func TestDropDeliverTwice(t *testing.T) {
+	store := openTestStore(t)
+	for _, id := range []string{"a", "b"} {
+		if err := store.EnqueueRetry(id, &PendingDeliver{TargetConnID: "engine", EnqueuedAt: time.Now()}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	list, err := store.StoredDelivers(time.Hour, func(*PendingDeliver) bool { return true })
+	if err != nil || len(list) != 2 {
+		t.Fatalf("%d entries, %v", len(list), err)
+	}
+	for range 2 {
+		if err := store.DropDeliver(list[0]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := store.PendingRetryCount(); n != 1 {
+		t.Errorf("%d entries counted, want 1", n)
+	}
+}
