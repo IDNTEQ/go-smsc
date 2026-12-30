@@ -103,3 +103,5 @@
   to move the list.
 - Metric `smscgw_blacklisted_total`, replaced by `smscgw_filtered_total{filter}` (`number`,
   `sender`, `keyword`).
+- Package `proto/smscv1` (USSD and management gRPC definitions) and the gRPC dependency. Nothing in
+  go-smsc used them: network gateways connect over SMPP. ss7-gateway keeps its own definitions.
