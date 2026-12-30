@@ -116,6 +116,14 @@ func (r *Router) deliverMOCallback(callbackURL, sourceAddr, destAddr string, pay
 	return false, nil
 }
 
+// A round of drainMOCallbacks gives every target moCallbackRound and takes at
+// most moCallbackBatch of its MO, so that a long queue for one target does not
+// keep the others, or the receipts, waiting. The rest stays due for the next.
+const (
+	moCallbackRound = 5 * time.Second
+	moCallbackBatch = 1000
+)
+
 // moCallbackDelays are the waits between the attempts of an MO callback; the
 // last one repeats.
 var moCallbackDelays = []time.Duration{5 * time.Second, 30 * time.Second, 3 * time.Minute}
@@ -137,7 +145,7 @@ func (r *Router) drainMOCallbacks(maxAge time.Duration) {
 			r.logger.Error("a stored MO callback does not decode", zap.String("key", key), zap.Error(err))
 			return nil
 		}
-		if !it.mo.NextAttempt.After(now) {
+		if !it.mo.NextAttempt.After(now) && len(byURL[it.mo.URL]) < moCallbackBatch {
 			byURL[it.mo.URL] = append(byURL[it.mo.URL], it)
 		}
 		return nil
@@ -151,6 +159,9 @@ func (r *Router) drainMOCallbacks(maxAge time.Duration) {
 			var failed error
 			for _, it := range items {
 				if failed == nil {
+					if time.Since(now) > moCallbackRound {
+						return
+					}
 					failed = r.postCallback(url, it.mo.Payload)
 					if failed == nil {
 						r.metrics.CallbackTotal.WithLabelValues("success").Inc()

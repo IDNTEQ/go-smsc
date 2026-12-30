@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -18,6 +19,7 @@ type callbackTarget struct {
 	up   bool
 	got  []map[string]any
 	hits int
+	wait time.Duration // before each answer
 }
 
 func startCallbackTarget(t *testing.T) *callbackTarget {
@@ -26,6 +28,7 @@ func startCallbackTarget(t *testing.T) *callbackTarget {
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		c.hits++
+		time.Sleep(c.wait)
 		if !c.up {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
@@ -148,5 +151,27 @@ func TestDLRCallback_RetryKeepsTheStatus(t *testing.T) {
 		if w := want[m["id"].(string)]; m["status"] != w[0] || m["to"] != w[1] || m["from"] != "SHOP" || m["reference"] != "ref" {
 			t.Errorf("callback %v, want %v", m, w)
 		}
+	}
+}
+
+// A target with a long queue gets a bounded part of a round; the rest stays
+// due.
+func TestMOCallback_RoundIsBounded(t *testing.T) {
+	r, store := newTestRouter(t)
+	slow := startCallbackTarget(t)
+	slow.up, slow.wait = true, moCallbackRound/5
+	for i := range 20 {
+		if err := store.SetJSON(fmt.Sprintf("mo-callback:%020d-1", i), &pendingMOCallback{URL: slow.URL,
+			Payload: MOCallbackPayload{Event: "mo", Timestamp: time.Now()}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	start := time.Now()
+	r.drainMOCallbacks(time.Hour)
+	if d := time.Since(start); d > 2*moCallbackRound {
+		t.Errorf("the round took %v", d)
+	}
+	if left := makeDue(t, store, 0); left+len(slow.got) != 20 || left == 0 || len(slow.got) == 0 {
+		t.Errorf("%d sent, %d left, want 20 in all", len(slow.got), left)
 	}
 }
