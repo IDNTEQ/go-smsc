@@ -331,7 +331,7 @@ func TestAdminPools_Edit(t *testing.T) {
 	ts := setupTestStack(t)
 	port := startMockSMSC(t)
 	h := bearer(tokenFor(t, ts, "ada", RoleAdmin))
-	body := fmt.Sprintf(`{"name":"p1","host":"127.0.0.1","port":%d,"system_id":"testclient","password":"pool-secret","connections":1,"window_size":10}`, port)
+	body := fmt.Sprintf(`{"name":"p1","host":"127.0.0.1","port":%d,"system_id":"testclient","password":"pool-secret","connections":1,"window_size":10,"max_tps":100}`, port)
 	rr := do(ts.mux, "POST", "/admin/api/pools", body, h)
 	if rr.Code != 201 || strings.Contains(rr.Body.String(), "pool-secret") {
 		t.Fatalf("create: %d %s", rr.Code, rr.Body.String())
@@ -341,7 +341,7 @@ func TestAdminPools_Edit(t *testing.T) {
 	}
 
 	// Edit: a new window, the password kept.
-	body = fmt.Sprintf(`{"host":"127.0.0.1","port":%d,"system_id":"testclient","connections":1,"window_size":20}`, port)
+	body = fmt.Sprintf(`{"host":"127.0.0.1","port":%d,"system_id":"testclient","connections":1,"window_size":20,"max_tps":50}`, port)
 	rr = do(ts.mux, "PUT", "/admin/api/pools/p1", body, h)
 	if rr.Code != 200 {
 		t.Fatalf("edit: %d %s", rr.Code, rr.Body.String())
@@ -360,7 +360,7 @@ func TestAdminPools_Edit(t *testing.T) {
 	ln, _ := net.Listen("tcp", "127.0.0.1:0")
 	dead := ln.Addr().(*net.TCPAddr).Port
 	_ = ln.Close()
-	body = fmt.Sprintf(`{"host":"127.0.0.1","port":%d,"system_id":"testclient","connections":1,"window_size":30}`, dead)
+	body = fmt.Sprintf(`{"host":"127.0.0.1","port":%d,"system_id":"testclient","connections":1,"window_size":30,"max_tps":0}`, dead)
 	rr = do(ts.mux, "PUT", "/admin/api/pools/p1", body, h)
 	if rr.Code != http.StatusBadGateway {
 		t.Fatalf("dead edit: %d %s", rr.Code, rr.Body.String())

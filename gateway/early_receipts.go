@@ -75,7 +75,7 @@ func newEarlyReceipts() *earlyReceipts {
 // counts as recording until correlate. Either way a receipt that overtakes
 // the response is not taken for a refused submit to the same handset.
 // It also returns the delivery path the submit took (stage metrics).
-func (r *Router) submitSouth(sub Submitter, dest string, body []byte) (*smpp.SubmitResponse, string, func(), error) {
+func (r *Router) submitSouth(sub Submitter, dest string, body []byte, sending func()) (*smpp.SubmitResponse, string, func(), error) {
 	r.early.mu.Lock()
 	r.early.inflight[dest]++
 	r.early.mu.Unlock()
@@ -91,7 +91,20 @@ func (r *Router) submitSouth(sub Submitter, dest string, body []byte) (*smpp.Sub
 	var resp *smpp.SubmitResponse
 	var err error
 	path := PathSMPP
+	if sending == nil {
+		sending = func() {}
+	}
+	if _, waits := sub.(reserver); !waits {
+		sending()
+	}
 	switch s := sub.(type) {
+	case reserver:
+		path = s.Path()
+		var send func([]byte) (*smpp.SubmitResponse, error)
+		if send, err = s.Reserve(); err == nil {
+			sending()
+			resp, err = send(body)
+		}
 	case pathSubmitter:
 		resp, path, err = s.SubmitPath(body)
 	case pathed:

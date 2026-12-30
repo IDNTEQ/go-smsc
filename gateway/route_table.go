@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -94,6 +95,12 @@ func (t *MTRouteTable) Match(msisdn string) *MTRoute {
 		}
 	}
 	return nil
+}
+
+// leadsTo reports whether the route a destination takes has the pool.
+func (t *MTRouteTable) leadsTo(msisdn, pool string) bool {
+	route := t.Match(msisdn)
+	return route != nil && slices.ContainsFunc(route.Pools, func(p RoutePool) bool { return p.Name == pool })
 }
 
 // applyStrategy selects a healthy submitter from the route according to its strategy.

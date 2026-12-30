@@ -247,7 +247,7 @@ func (r *Router) stageFill() stageFill {
 	if r.store != nil {
 		f.queues = r.store.SubmitQueues()
 	}
-	f.queues[queueReady] += len(r.forwardCh)
+	f.queues[queueReady] += r.inMemory()
 	return f
 }
 

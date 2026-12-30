@@ -103,6 +103,10 @@ type LiveElement struct {
 	Active      int     `json:"active"`
 	WindowUsed  int     `json:"window_used"`
 	WindowSize  int     `json:"window_size"`
+	MaxTPS      int     `json:"max_tps"`              // 0: no limit
+	RateUnset   bool    `json:"rate_unset,omitempty"` // a stored pool that does not say how fast it may send
+	Waiting     int     `json:"waiting"`              // messages waiting for room at this next hop
+	LimitedBy   string  `json:"limited_by,omitempty"` // while messages wait: window or rate
 	TPS         float64 `json:"tps"`
 	Healthy     bool    `json:"healthy"`
 }
@@ -348,6 +352,10 @@ func (f *liveFeed) build() LiveSnapshot {
 			if p.Host != "" {
 				el.Host = net.JoinHostPort(p.Host, strconv.Itoa(p.Port))
 			}
+			if cfg := pm.GetConfig(p.Name); cfg != nil {
+				el.MaxTPS, el.RateUnset = cfg.maxTPS(), cfg.checkAgreed() != nil
+			}
+			el.Waiting, el.LimitedBy = a.router.heldBack(p.Name)
 			if sub, ok := pm.GetSubmitter(p.Name); ok {
 				if w, ok := sub.(windowed); ok {
 					el.WindowUsed, el.WindowSize = w.Window()
@@ -392,7 +400,7 @@ func (f *liveFeed) build() LiveSnapshot {
 		s.Queue.Ready, s.Queue.Retry, s.Queue.Coverage = q[queueReady], q[queueRetry], q[queueCoverage]
 		s.Queue.Receipts = store.PendingRetryCount()
 	}
-	s.Queue.Ready += len(a.router.forwardCh)
+	s.Queue.Ready += a.router.inMemory()
 	in, out, thr := a.router.TotalSubmits(), a.router.TotalForwarded(), a.router.TotalThrottled()
 	s.Queue.InRate = rate(uint64(in), uint64(f.in))
 	s.Queue.OutRate = rate(uint64(out), uint64(f.out))

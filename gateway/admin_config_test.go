@@ -17,7 +17,7 @@ func configStack(t *testing.T) (*testStack, map[string]string, int) {
 	port := startMockSMSC(t)
 	steps := []struct{ path, body string }{
 		{"/admin/api/connconfigs", `{"system_id":"shop","password":"shop-secret-1","enabled":true,"cost_per_sms":0.05}`},
-		{"/admin/api/pools", fmt.Sprintf(`{"name":"net","host":"127.0.0.1","port":%d,"system_id":"test","password":"pool-secret-2","connections":1}`, port)},
+		{"/admin/api/pools", fmt.Sprintf(`{"name":"net","host":"127.0.0.1","port":%d,"system_id":"test","password":"pool-secret-2","connections":1,"max_tps":0}`, port)},
 		{"/admin/api/routes/mt", `{"prefix":"49","pools":[{"name":"net"}]}`},
 		{"/admin/api/routes/mo", `{"dest_pattern":"123","target":{"type":"smpp","conn_id":"shop"}}`},
 		{"/admin/api/filters/numbers", `{"numbers":["4917"]}`},
@@ -153,7 +153,7 @@ func TestConfig_ImportPreviewAndApply(t *testing.T) {
 
 	// The pools: delete one, the sealed password opens on the same key.
 	_, cf = exportConfig(t, ts, h)
-	cf.Pools = append(cf.Pools, ConfigPool{SouthboundPoolConfig: SouthboundPoolConfig{Name: "net2", Host: "127.0.0.1", Port: port, SystemID: "test", Connections: 1}, PasswordSealed: cf.Pools[0].PasswordSealed})
+	cf.Pools = append(cf.Pools, ConfigPool{SouthboundPoolConfig: SouthboundPoolConfig{Name: "net2", Host: "127.0.0.1", Port: port, SystemID: "test", Connections: 1, MaxTPS: new(int)}, PasswordSealed: cf.Pools[0].PasswordSealed})
 	p = preview(t, ts, h, cf)
 	if len(p.Errors) == 0 || !strings.Contains(strings.Join(p.Errors, " "), "net2") {
 		t.Errorf("a password sealed for another pool opened: %+v", p)
@@ -218,7 +218,7 @@ func TestConfig_PasswordChangeMakesThePreviewStale(t *testing.T) {
 	_, cf := exportConfig(t, ts, h)
 	cf.Settings.CDRRetentionDays++
 	p := preview(t, ts, h, cf)
-	change := fmt.Sprintf(`{"host":"127.0.0.1","port":%d,"system_id":"test","password":"pool-secret-4","connections":1}`, port)
+	change := fmt.Sprintf(`{"host":"127.0.0.1","port":%d,"system_id":"test","password":"pool-secret-4","connections":1,"max_tps":0}`, port)
 	if rr := do(ts.mux, "PUT", "/admin/api/pools/net", change, h); rr.Code != http.StatusOK {
 		t.Fatalf("%d %s", rr.Code, rr.Body.String())
 	}

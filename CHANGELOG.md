@@ -62,6 +62,22 @@
 
 ### Limits towards the next hops
 
+- `max_tps` of a pool: messages per second over all its connections, evenly spaced. A new or changed
+  pool without `response_after_delivery` must have it, in the admin UI and API, the bootstrap file
+  and an import: enter the rate agreed with the operator, or 0 for no limit. A stored pool without
+  it keeps running without a limit, and the dashboard says so.
+- Defaults of a pool to somebody else's SMSC: one connection and a window of 10 (were 2 and 100;
+  the bootstrap file already had one connection). Pools with `response_after_delivery` keep 5,000,
+  and have one connection too.
+- Each next hop has its own queue and workers. One that did not answer took all of them after a
+  while, and the messages of the other next hops waited too.
+- A crash: only messages that were really sent count as unknown. Those that waited for room in the
+  window did too. The start after a crash ends the open deliveries side by side; with 5,000 of them
+  it took a minute and a half on a slow disk.
+- A message the SMSC refuses with `ESME_RTHROTTLED` or `ESME_RMSGQFUL` is sent again after 5
+  seconds for up to a day. It was given up after `GW_MAX_SUBMIT_RETRIES`.
+- Metrics `smscgw_pool_in_flight`, `_window`, `_max_tps`, `_waiting` and `_held_back_total{limit}`;
+  the dashboard names the limit that holds messages back.
 - `GW_5G_WINDOW` is 5,000 (was 1,000). Requests to a peer of the 5G core share HTTP/2 connections, 100
   at a time on each. When more were in progress than the peer allowed on one connection, nearly
   every request opened a new one: 12,000 connections for 5,000 messages at a time, now 50.

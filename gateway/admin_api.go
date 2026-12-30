@@ -673,6 +673,10 @@ func (a *AdminAPI) handleCreatePool(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &cfg) {
 		return
 	}
+	if err := cfg.checkAgreed(); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
 	ctx, cancel := connectCtx(r)
 	defer cancel()
 	if err := a.poolManager.Add(ctx, &cfg); err != nil {
@@ -703,6 +707,10 @@ func (a *AdminAPI) handleUpdatePool(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cfg.Name = name
+	if err := cfg.checkAgreed(); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
 	if cfg.Password == "" && cfg.PasswordEnv == "" {
 		cfg.Password = old.Password
 	}

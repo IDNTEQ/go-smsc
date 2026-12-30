@@ -16,7 +16,7 @@ func TestLoadBootstrapFile(t *testing.T) {
 		}
 		return p
 	}
-	bf, err := LoadBootstrapFile(write(`{"pools":[{"name":"sim","host":"127.0.0.1","port":2775,"system_id":"a","password":"b"}],
+	bf, err := LoadBootstrapFile(write(`{"pools":[{"name":"sim","host":"127.0.0.1","port":2775,"system_id":"a","password":"b","max_tps":0}],
 		"mt_routes":[{"prefix":"99910000098","pools":[{"name":"sim"}]},{"prefix":"*","pools":[{"name":"net"}]}]}`), []string{"net"})
 	if err != nil {
 		t.Fatal(err)

@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -16,16 +17,20 @@ import (
 
 // SouthboundPoolConfig defines a named southbound SMSC connection pool.
 type SouthboundPoolConfig struct {
-	Name                  string `json:"name"`
-	Host                  string `json:"host"`
-	Port                  int    `json:"port"`
-	SystemID              string `json:"system_id"`
-	Password              string `json:"password"`
-	SourceAddr            string `json:"source_addr"`
-	SourceAddrTON         *uint8 `json:"source_addr_ton,omitempty"` // default from source_addr: 1 for digits, 5 for text
-	SourceAddrNPI         *uint8 `json:"source_addr_npi,omitempty"` // default from source_addr: 1 for digits, 0 for text
-	Connections           int    `json:"connections"`
-	WindowSize            int    `json:"window_size"`
+	Name          string `json:"name"`
+	Host          string `json:"host"`
+	Port          int    `json:"port"`
+	SystemID      string `json:"system_id"`
+	Password      string `json:"password"`
+	SourceAddr    string `json:"source_addr"`
+	SourceAddrTON *uint8 `json:"source_addr_ton,omitempty"` // default from source_addr: 1 for digits, 5 for text
+	SourceAddrNPI *uint8 `json:"source_addr_npi,omitempty"` // default from source_addr: 1 for digits, 0 for text
+	Connections   int    `json:"connections"`
+	WindowSize    int    `json:"window_size"`
+	// MaxTPS is the most messages per second to this SMSC, over all
+	// connections, evenly spaced; 0 is no limit. A new pool to somebody
+	// else's SMSC must have it (checkAgreed).
+	MaxTPS                *int   `json:"max_tps,omitempty"`
 	TLSEnabled            bool   `json:"tls_enabled"`
 	TLSInsecureSkipVerify bool   `json:"tls_insecure_skip_verify"`
 	BindMode              string `json:"bind_mode"`         // "transceiver", "transmitter", "receiver"
@@ -54,6 +59,26 @@ type SouthboundPoolConfig struct {
 	// diameter pool on which a message goes to the route's next pool in the same
 	// attempt (fallback.go). Empty: never.
 	FallbackOn []string `json:"fallback_on,omitempty"`
+}
+
+// checkAgreed refuses a new or changed pool that does not say how fast it may
+// send. The rate is part of every agreement with an operator, sending faster
+// gets messages refused or the account blocked, and there is no value that
+// suits all of them. Our own gateways (response_after_delivery) take what
+// their window allows.
+func (cfg *SouthboundPoolConfig) checkAgreed() error {
+	if cfg.MaxTPS == nil && !cfg.ResponseAfterDelivery {
+		return fmt.Errorf("pool %q: max_tps is required: the messages per second agreed with the operator, for all connections together (0 for no limit, for an SMSC of your own)", cfg.Name)
+	}
+	return nil
+}
+
+// maxTPS is the rate limit, 0 for none.
+func (cfg *SouthboundPoolConfig) maxTPS() int {
+	if cfg.MaxTPS == nil {
+		return 0
+	}
+	return *cfg.MaxTPS
 }
 
 // validatePath checks the pool's delivery path and fallback_on.
@@ -94,9 +119,15 @@ type PoolHealth struct {
 	Healthy           bool   `json:"healthy"`
 }
 
-// defaultWindow is the submit window per connection of a pool without
-// response_after_delivery.
-const defaultWindow = 100
+// The submit window per connection and the connections of a pool to somebody
+// else's SMSC, when the setup does not say what was agreed: every operator and
+// aggregator that publishes its limits allows one bind, and most a window of 10
+// (docs/tuning.md). A pool with response_after_delivery, our own gateway, gets
+// defaultDeliveryWindow.
+const (
+	defaultWindow      = 10
+	defaultConnections = 1
+)
 
 // poolRetryInterval is the wait between the attempts to connect a pool added
 // with AddRetrying.
@@ -120,10 +151,31 @@ type PoolManager struct {
 	mu      sync.RWMutex
 
 	onAlert func(*smpp.Alert)
-	onPool  func(slots int, pol *DeliveryPolicy) // a pool was added that can have slots messages in progress
+	// A next hop was added or replaced that can have slots messages in
+	// progress (0: not known), or was removed.
+	onPool func(name string, sub Submitter, slots int, pol *DeliveryPolicy)
+	onGone func(name string)
 
 	// policies of built-in next hops that are not SMPP pools (the 5G module).
 	policies map[string]*DeliveryPolicy
+}
+
+// watch calls onPool for every next hop there is and for each one that is added
+// or replaced later, and onGone for each one that is removed.
+func (pm *PoolManager) watch(onPool func(string, Submitter, int, *DeliveryPolicy), onGone func(string)) {
+	pm.mu.Lock()
+	defer pm.mu.Unlock()
+	pm.onPool, pm.onGone = onPool, onGone
+	for name, sub := range pm.submitters {
+		slots, pol := 0, pm.policies[name]
+		if w, ok := sub.(windowed); ok {
+			_, slots = w.Window()
+		}
+		if cfg := pm.configs[name]; cfg != nil {
+			pol = cfg.policy()
+		}
+		onPool(name, sub, slots, pol)
+	}
 }
 
 // waitingPool is a pool that is tried again until it connects.
@@ -350,6 +402,9 @@ func (cfg *SouthboundPoolConfig) validate() error {
 	default:
 		return fmt.Errorf("pool %q: interface_version must be 3.4 or 5.0", cfg.Name)
 	}
+	if cfg.MaxTPS != nil && *cfg.MaxTPS < 0 {
+		return fmt.Errorf("pool %q: max_tps must be 0 (no limit) or more", cfg.Name)
+	}
 	if err := cfg.validateDelivery(); err != nil {
 		return err
 	}
@@ -359,7 +414,7 @@ func (cfg *SouthboundPoolConfig) validate() error {
 // setDefaults fills in the number of connections and the window.
 func (cfg *SouthboundPoolConfig) setDefaults() {
 	if cfg.Connections <= 0 {
-		cfg.Connections = 2
+		cfg.Connections = defaultConnections
 	}
 	if cfg.WindowSize <= 0 {
 		cfg.WindowSize = defaultWindow
@@ -429,9 +484,12 @@ func (pm *PoolManager) connect(ctx context.Context, cfg *SouthboundPoolConfig) (
 	poolCfg := smpp.PoolConfig{
 		Connections:      cfg.Connections,
 		WindowSize:       cfg.WindowSize,
+		MaxTPS:           cfg.maxTPS(),
 		DeliverWorkers:   receiptWindow,
 		DeliverQueueSize: 25000,
-		SubmitTimeout:    60 * time.Second,
+		// A place in the window is free again when its answer times out (30 s
+		// unless set).
+		SubmitTimeout: cmp.Or(timeout, 30*time.Second) + time.Minute,
 	}
 
 	pool := smpp.NewPool(smppCfg, poolCfg, pm.handler, pm.logger.Named(cfg.Name))
@@ -451,7 +509,7 @@ func (pm *PoolManager) register(cfg *SouthboundPoolConfig, pool *smpp.Pool) {
 	pm.submitters[cfg.Name] = sub
 	pm.configs[cfg.Name] = cfg
 	if pm.onPool != nil {
-		pm.onPool(cfg.Connections*cfg.WindowSize, pol)
+		pm.onPool(cfg.Name, sub, cfg.Connections*cfg.WindowSize, pol)
 	}
 	pm.logger.Info("southbound pool added",
 		zap.String("name", cfg.Name),
@@ -479,6 +537,9 @@ func (pm *PoolManager) AddSubmitter(name string, sub Submitter) error {
 		return fmt.Errorf("pool %q already exists", name)
 	}
 	pm.submitters[name] = sub
+	if pm.onPool != nil {
+		pm.onPool(name, sub, 0, nil)
+	}
 	pm.logger.Info("submitter added", zap.String("name", name))
 	return nil
 }
@@ -498,7 +559,7 @@ func (pm *PoolManager) AddPolicySubmitter(name string, sub Submitter, pol *Deliv
 	pm.submitters[name] = sub
 	pm.policies[name] = pol
 	if pm.onPool != nil {
-		pm.onPool(slots, pol)
+		pm.onPool(name, sub, slots, pol)
 	}
 	pm.logger.Info("submitter added", zap.String("name", name), zap.Int("slots", slots))
 	return nil
@@ -537,6 +598,9 @@ func (pm *PoolManager) Remove(name string) error {
 	pm.stopWaiting(name)
 	delete(pm.submitters, name)
 	delete(pm.configs, name)
+	if pm.onGone != nil {
+		pm.onGone(name)
+	}
 	pm.mu.Unlock()
 	if sub != nil {
 		_ = sub.Close()
@@ -581,6 +645,7 @@ type PoolListEntry struct {
 	SystemID          string `json:"system_id"`
 	Connections       int    `json:"connections"`
 	WindowSize        int    `json:"window_size"`
+	MaxTPS            *int   `json:"max_tps,omitempty"`
 	BindMode          string `json:"bind_mode"`
 	InterfaceVersion  string `json:"interface_version"`
 	Path              string `json:"path,omitempty"`
@@ -608,6 +673,7 @@ func (pm *PoolManager) ListWithHealth() []PoolListEntry {
 			entry.SystemID = cfg.SystemID
 			entry.Connections = cfg.Connections
 			entry.WindowSize = cfg.WindowSize
+			entry.MaxTPS = cfg.MaxTPS
 			entry.BindMode = cfg.BindMode
 			entry.InterfaceVersion = cfg.InterfaceVersion
 			entry.Path = cfg.Path

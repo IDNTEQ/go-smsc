@@ -61,9 +61,10 @@ func LoadBootstrapFile(path string, known []string) (*BootstrapFile, error) {
 		if reservedPool(p.Name) {
 			return nil, fmt.Errorf("%s: pool name %q is reserved for a built-in next hop", path, p.Name)
 		}
-		if p.Connections == 0 {
-			p.Connections = 1
+		if err := p.checkAgreed(); err != nil {
+			return nil, fmt.Errorf("%s: %w", path, err)
 		}
+		p.setDefaults()
 		names = append(names, p.Name)
 	}
 	for _, r := range bf.MTRoutes {

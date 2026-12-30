@@ -36,11 +36,14 @@ func (r *Router) handing(p *PendingSubmit) func() {
 	if r.south == nil {
 		r.south = map[*PendingSubmit]handedOver{}
 	}
-	r.south[p] = handedOver{p.ConnID, p.Pool, time.Now()}
+	h := handedOver{p.ConnID, p.Pool, time.Now()}
+	r.south[p] = h
 	return func() {
 		r.southMu.Lock()
 		defer r.southMu.Unlock()
-		delete(r.south, p)
+		if r.south[p] == h { // else the lane of the next pool has it already
+			delete(r.south, p)
+		}
 	}
 }
 

@@ -46,8 +46,6 @@ const (
 	busyDelay = 15 * time.Second
 	// minRetrying is how many handsets can always be retried at the same time.
 	minRetrying = 64
-	// maxForwardWorkers bounds the goroutines added for the pools.
-	maxForwardWorkers = 20000
 )
 
 // heldPolicy is the delivery policy of a held message whose route no longer
@@ -198,18 +196,21 @@ func (r *Router) deliverSouth(sub Submitter, pol *DeliveryPolicy, p *PendingSubm
 	start := r.startAttempt(p.MSISDN)
 	sent := *p
 	sent.Sent = true
-	_ = r.recordDelivery(&sent)
-	resp, path, release, err := r.submitSouth(sub, p.MSISDN, body)
+	// Recorded as sent only when it is its turn: a crash while it waits for
+	// room in the window leaves no doubt about it.
+	resp, path, release, err := r.submitSouth(sub, p.MSISDN, body, func() { _ = r.recordDelivery(&sent) })
 	var ns *notServedError
 	if err == nil && resp.Error != nil && errors.As(resp.Error, &ns) {
 		if next, npol, ok := r.nextSouth(p, ns.Reason); ok {
 			release()
 			alerted := r.endAttempt(p.MSISDN, start)
-			if npol != nil {
-				r.deliverSouth(next, npol, p)
-			} else {
-				r.forwardPlain(next, p)
+			if p.inLane && !alerted && r.handOver(p) {
+				return
 			}
+			if npol == nil {
+				npol = heldPolicy // it keeps its deadline
+			}
+			r.deliverSouth(next, npol, p)
 			if alerted {
 				// The handset came back during the first leg: what the next
 				// pool held for it is due.
@@ -472,11 +473,11 @@ func (r *Router) nextSouth(p *PendingSubmit, reason string) (Submitter, *Deliver
 		return nil, nil, false
 	}
 	from := p.Pool
-	if p.tried == nil {
-		p.tried = map[string]bool{}
+	if p.Tried == nil {
+		p.Tried = map[string]bool{}
 	}
-	p.tried[from] = true
-	sub, via, err := r.mtRoutes.resolveVia(p.MSISDN, r.poolManager, p.tried)
+	p.Tried[from] = true
+	sub, via, err := r.mtRoutes.resolveVia(p.MSISDN, r.poolManager, p.Tried)
 	if err != nil || sub == nil {
 		return nil, nil, false
 	}
@@ -501,7 +502,7 @@ type noWay struct {
 func (r *Router) resolveSouth(p *PendingSubmit) (sub Submitter, pol *DeliveryPolicy, why *noWay) {
 	var route *MTRoute
 	if r.poolManager != nil {
-		s, via, err := r.mtRoutes.resolveVia(p.MSISDN, r.poolManager, p.tried)
+		s, via, err := r.mtRoutes.resolveVia(p.MSISDN, r.poolManager, p.Tried)
 		if err == nil {
 			p.Route, p.Pool = via.Route, via.Pool
 			return s, r.poolManager.Policy(via.Pool), nil
@@ -552,7 +553,8 @@ func (r *Router) retryHeld(due []*PendingSubmit) {
 		perHandset[key] = append(perHandset[key], p)
 	}
 	for msisdn, list := range perHandset {
-		if !r.startRetrying(msisdn) {
+		pool := list[0].Pool // of the last attempt
+		if !r.startRetrying(msisdn, pool) {
 			for _, p := range list {
 				p.NextAttempt = time.Now().Add(busyDelay + rand.N(busyDelay))
 				if err := r.store.EnqueueSubmitRetry(p); err != nil {
@@ -562,7 +564,7 @@ func (r *Router) retryHeld(due []*PendingSubmit) {
 			continue
 		}
 		go func() {
-			defer r.stopRetrying(msisdn)
+			defer r.stopRetrying(msisdn, pool)
 			for _, p := range list {
 				if !r.beginDelivery() {
 					return // still recorded as active, RecoverDeliveries takes it up
@@ -577,26 +579,35 @@ func (r *Router) retryHeld(due []*PendingSubmit) {
 }
 
 // startRetrying returns false if the handset's messages are already being
-// retried or too many handsets are.
-func (r *Router) startRetrying(msisdn string) bool {
+// retried or too many handsets of the pool are.
+func (r *Router) startRetrying(msisdn, pool string) bool {
+	limit := minRetrying
+	if l := r.lane(pool); l != nil {
+		limit = max(limit, l.slots)
+	}
 	r.stateMu.Lock()
 	defer r.stateMu.Unlock()
 	h := r.handsetLocked(msisdn)
-	if h.retrying || r.retrying >= max(minRetrying, r.deliveryWorkers) {
+	if h.retrying || r.retrying[pool] >= limit {
 		r.dropHandsetLocked(msisdn, h)
 		return false
 	}
 	h.retrying = true
-	r.retrying++
+	if r.retrying == nil {
+		r.retrying = map[string]int{}
+	}
+	r.retrying[pool]++
 	return true
 }
 
-func (r *Router) stopRetrying(msisdn string) {
+func (r *Router) stopRetrying(msisdn, pool string) {
 	r.stateMu.Lock()
 	defer r.stateMu.Unlock()
 	h := r.handsetLocked(msisdn)
 	h.retrying = false
-	r.retrying--
+	if r.retrying[pool]--; r.retrying[pool] == 0 {
+		delete(r.retrying, pool)
+	}
 	r.dropHandsetLocked(msisdn, h)
 }
 
@@ -628,34 +639,40 @@ func (r *Router) StopDeliveries() {
 // answer. Call it before the first message can arrive.
 func (r *Router) RecoverDeliveries() error {
 	active, err := r.store.ActiveDeliveries()
+	// Side by side: each result is synced to the disk, and thousands one after
+	// the other would hold up the start for minutes.
+	var wg sync.WaitGroup
+	var failed error
+	var once sync.Once
+	slots := make(chan struct{}, recoverParallel)
 	for _, p := range active {
-		switch {
-		case p.Final != nil:
-			r.sendFinalReceipt(p.ConnID, p.GwMsgID, p.MSISDN, p.SourceAddr, *p.Final)
-		case p.SmscMsgID != "":
-			r.delivered(p)
-		case p.Sent:
-			r.giveUp(p, "UNKNOWN", nil, "the SMSC gateway restarted during the delivery")
-		default:
-			if err := r.store.EnqueueSubmitRetry(p); err != nil {
-				return err
+		slots <- struct{}{}
+		wg.Go(func() {
+			defer func() { <-slots }()
+			if err := r.recoverDelivery(p); err != nil {
+				once.Do(func() { failed = err })
 			}
-		}
+		})
 	}
-	return err
+	wg.Wait()
+	return cmp.Or(err, failed)
 }
 
-// addForwardWorkers makes room for the messages a pool can have in progress:
-// each one keeps a forward worker busy until its response comes.
-func (r *Router) addForwardWorkers(n int) {
-	r.stateMu.Lock()
-	defer r.stateMu.Unlock()
-	n = min(n, maxForwardWorkers-r.deliveryWorkers)
-	if n <= 0 {
-		return
+// recoverParallel is how many deliveries RecoverDeliveries ends at a time.
+const recoverParallel = 256
+
+func (r *Router) recoverDelivery(p *PendingSubmit) error {
+	switch {
+	case p.Final != nil:
+		r.sendFinalReceipt(p.ConnID, p.GwMsgID, p.MSISDN, p.SourceAddr, *p.Final)
+	case p.SmscMsgID != "":
+		r.delivered(p)
+	case p.Sent:
+		r.giveUp(p, "UNKNOWN", nil, "the SMSC gateway restarted during the delivery")
+	default:
+		return r.store.EnqueueSubmitRetry(p)
 	}
-	r.deliveryWorkers += n
-	r.StartForwardWorkers(n)
+	return nil
 }
 
 // finalReceipt is the content of a receipt the router makes itself.
@@ -694,13 +711,12 @@ func waitKeyDigits(msisdn string) string { return strings.TrimPrefix(msisdn, "+"
 
 // deliveryState is embedded in Router.
 type deliveryState struct {
-	stateMu         sync.Mutex
-	deliveryWorkers int
-	stopped         bool
+	stateMu sync.Mutex
+	stopped bool
 
 	southMu    sync.Mutex
 	south      map[*PendingSubmit]handedOver // what is with a pool now (shutdown.go)
 	deliveries sync.WaitGroup
 	handsets   map[string]*handset // by waitKeyDigits
-	retrying   int                 // handsets with retrying set
+	retrying   map[string]int      // handsets with retrying set, by the pool of their last attempt
 }

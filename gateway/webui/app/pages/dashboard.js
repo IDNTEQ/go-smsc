@@ -2,11 +2,13 @@
 // headline numbers, and the object picked in the orbit with links to its management page.
 import { k, h, seg, live, productBase, perSec, rate } from "../lib.js";
 import { idleDevice } from "../../widgets.js";
+import { heldBy } from "./pools.js";
 
 export default function dashboard(ctx) {
   const base = productBase();
   const w = (tag) => h(tag, { base, instance: "" });
   const setup = h("div"); // what a new gateway still lacks
+  const limits = h("div"); // which limit holds the throughput back now
   const tiles = h("div");
   const picked = h("div", { class: "kit-stack" });
   const orbit = w("idnteq-smsc-orbit");
@@ -19,6 +21,7 @@ export default function dashboard(ctx) {
     }),
     setup,
     tiles,
+    limits,
     h("div", { class: "kit-cols smsc-dash" },
       k.panel({ title: "Sessions", class: "smsc-orbit" }, orbit),
       h("div", { class: "kit-stack" },
@@ -60,7 +63,8 @@ export default function dashboard(ctx) {
           ["Path", p.kind],
           [p.kind === "5g" ? "Peers answering" : "Connections up", `${p.active} of ${p.connections}`],
           ["Window in use", p.window_size ? `${k.num(p.window_used)} of ${k.num(p.window_size)}` : "–"],
-          ["Sent", perSec(p.tps)],
+          ["Sent", `${perSec(p.tps)}${p.max_tps ? ` of ${k.num(p.max_tps)}` : ""}`],
+          ["Waiting", `${k.num(p.waiting)}${heldBy(p) ? ` · ${heldBy(p)}` : ""}`],
         ]),
         p.kind === "device" ? h("a", { href: k.href("devices") }, "Devices ›") : p.kind === "5g" ? h("a", { href: k.href("5g") }, "5G core ›") : h("a", { href: k.href(`pools/${seg(p.name)}`) }, "Open pool ›")));
     }
@@ -78,6 +82,11 @@ export default function dashboard(ctx) {
         : "There is no MT route. Messages cannot be sent on: they get a failure receipt after their retries."),
       h("p", {}, missing.includes("no_pools") ? h("a", { href: k.href("pools") }, "Add a pool ›") : h("a", { href: k.href("routes") }, "Add a route ›")),
     ] : []));
+    const poolLink = (e) => h("a", { href: k.href(e.kind === "5g" ? "5g" : `pools/${seg(e.name)}`) }, e.name);
+    limits.replaceChildren(...(d.elements ?? []).flatMap((e) => [
+      e.rate_unset ? h("p", {}, k.chip("warn", "rate not set"), " ", poolLink(e), " sends without a limit. Enter the messages per second agreed with the operator.") : null,
+      heldBy(e) ? h("p", {}, k.chip("warn", "limit reached"), " ", poolLink(e), ` is ${heldBy(e)}: ${e.limited_by === "rate" ? `${k.num(e.max_tps)} per s` : `${k.num(e.window_used)} of ${k.num(e.window_size)}`}, ${k.num(e.waiting)} waiting.`) : null,
+    ].filter(Boolean)));
     const q = d.queue ?? {};
     const els = d.elements ?? [];
     const hops = els.filter((e) => !idleDevice(e));

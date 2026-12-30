@@ -187,17 +187,19 @@ func TestStageBackpressureGiveUpCountsFailed(t *testing.T) {
 	msg := func(id string, retries int) *PendingSubmit {
 		return &PendingSubmit{GwMsgID: id, ConnID: "conn", MSISDN: "491700000001", SourceAddr: "1234", RawBody: []byte{0}, RetryCount: retries}
 	}
-	r.retryOrFail(msg("gw-1", r.maxSubmitRetries), "throttled", true)
+	old := msg("gw-1", r.maxSubmitRetries)
+	old.ThrottledSince = time.Now().Add(-throttledMaxAge)
+	r.waitThrottled(old, "throttled")
 	if got := failed(); got != 1 {
-		t.Fatalf("retries exhausted after back-pressure: failed = %v, want 1", got)
+		t.Fatalf("throttled for too long after back-pressure: failed = %v, want 1", got)
 	}
 	// an attempt that counted its own outcome is not counted again
-	r.retryOrFail(msg("gw-2", r.maxSubmitRetries), "refused", false)
+	r.retryOrFail(msg("gw-2", r.maxSubmitRetries), "refused")
 	if got := failed(); got != 1 {
 		t.Fatalf("retries exhausted after a counted attempt: failed = %v, want 1", got)
 	}
 	// queued again while retries are left: no outcome
-	r.retryOrFail(msg("gw-3", 0), "throttled", true)
+	r.waitThrottled(msg("gw-3", r.maxSubmitRetries), "throttled")
 	if got := failed(); got != 1 {
 		t.Fatalf("queued for a retry: failed = %v, want 1", got)
 	}

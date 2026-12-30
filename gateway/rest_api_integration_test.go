@@ -1052,7 +1052,7 @@ func TestIntegration_AdminAPI_Pools(t *testing.T) {
 	}
 
 	// --- Create pool ---
-	poolBody := fmt.Sprintf(`{"name":"test-pool","host":"127.0.0.1","port":%d,"system_id":"testclient","password":"password","connections":1,"window_size":10}`, port)
+	poolBody := fmt.Sprintf(`{"name":"test-pool","host":"127.0.0.1","port":%d,"system_id":"testclient","password":"password","connections":1,"window_size":10,"max_tps":0}`, port)
 	req = httptest.NewRequest(http.MethodPost, "/admin/api/pools", strings.NewReader(poolBody))
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", "application/json")
@@ -1227,7 +1227,7 @@ func TestIntegration_FullStack_AdminThenREST(t *testing.T) {
 	token := ts.adminLogin(t, "admin", "admin-pass")
 
 	// --- Step 1: Create a pool via admin API ---
-	poolBody := fmt.Sprintf(`{"name":"za-smsc","host":"127.0.0.1","port":%d,"system_id":"testclient","password":"password","connections":1,"window_size":10}`, port)
+	poolBody := fmt.Sprintf(`{"name":"za-smsc","host":"127.0.0.1","port":%d,"system_id":"testclient","password":"password","connections":1,"window_size":10,"max_tps":0}`, port)
 	req := httptest.NewRequest(http.MethodPost, "/admin/api/pools", strings.NewReader(poolBody))
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", "application/json")
