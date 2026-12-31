@@ -128,7 +128,7 @@ func TestCallbackPolicy_NoRedirect(t *testing.T) {
 	defer redirect.Close()
 
 	r, _ := newTestRouter(t) // allows 127.0.0.1
-	if err := r.postCallback(redirect.URL, map[string]string{"event": "mo"}); err == nil || !strings.Contains(err.Error(), "307") {
+	if err := postCallback(t.Context(), r.webhooks.client, redirect.URL, []byte("{}")); err == nil || !strings.Contains(err.Error(), "307") {
 		t.Errorf("redirect: %v", err)
 	}
 	if inner.Load() != 0 {

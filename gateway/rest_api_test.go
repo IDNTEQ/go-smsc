@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"go.uber.org/zap/zaptest"
@@ -25,6 +26,7 @@ func newTestRouter(t *testing.T) (*Router, *MessageStore) {
 	}
 	metrics := newTestMetrics()
 	r := NewRouter(store, metrics, cfg, logger)
+	t.Cleanup(r.StopDeliveries)
 	return r, store
 }
 
@@ -81,6 +83,7 @@ func newTestMetrics() *Metrics {
 		AlertTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "test_smscgw_alert_total",
 		}, []string{"result"}),
+		CallbacksWaiting: prometheus.NewGauge(prometheus.GaugeOpts{Name: "test_smscgw_callbacks_waiting"}),
 		CallbackTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "test_smscgw_callback_total",
 		}, []string{"status"}),
@@ -480,7 +483,11 @@ func TestCallbackDelivery_DLR(t *testing.T) {
 	})
 
 	// Deliver DLR callback
-	r.deliverDLRCallback(gwMsgID, "DELIVRD", "+254700000001", "SENDER", false)
+	if err := store.LogMessage(&MessageLogEntry{GwMsgID: gwMsgID, Status: "delivered"}); err != nil {
+		t.Fatal(err)
+	}
+	_ = r.deliverDLRCallback(gwMsgID, "DELIVRD", "+254700000001", "SENDER")
+	waitUntil(t, "the callback", func() bool { return callbackState(store, gwMsgID) == callbackDelivered })
 
 	// Verify callback was received
 	mu.Lock()
@@ -517,7 +524,9 @@ func TestCallbackDelivery_NoCallback(t *testing.T) {
 	r, _ := newTestRouter(t)
 
 	// Should not panic or error when no callback is registered
-	r.deliverDLRCallback("GW-no-callback", "DELIVRD", "+254700000001", "SENDER", false)
+	if err := r.deliverDLRCallback("GW-no-callback", "DELIVRD", "+254700000001", "SENDER"); err != nil {
+		t.Error(err)
+	}
 }
 
 func TestCallbackDelivery_MO(t *testing.T) {
@@ -540,7 +549,7 @@ func TestCallbackDelivery_MO(t *testing.T) {
 	}))
 	defer callbackServer.Close()
 
-	if taken, err := r.deliverMOCallback(callbackServer.URL, "+254700000001", "12345", []byte("Hello from mobile")); !taken || err != nil {
+	if taken, err := r.deliverMOCallback(callbackServer.URL, "+254700000001", "12345", []byte("Hello from mobile"), 5*time.Second); !taken || err != nil {
 		t.Errorf("taken %v, %v", taken, err)
 	}
 
@@ -562,69 +571,6 @@ func TestCallbackDelivery_MO(t *testing.T) {
 	}
 	if mo.Body != "Hello from mobile" {
 		t.Errorf("expected body 'Hello from mobile', got %q", mo.Body)
-	}
-}
-
-func TestCallbackDelivery_FailedCallback_EnqueuesRetry(t *testing.T) {
-	r, store := newTestRouter(t)
-
-	// Use a server that always returns 500
-	failServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		w.WriteHeader(http.StatusInternalServerError)
-	}))
-	defer failServer.Close()
-
-	gwMsgID := "GW-retry-test"
-
-	// Register callback
-	_ = store.SetJSON("callback:"+gwMsgID, &CallbackRecord{
-		GwMsgID:     gwMsgID,
-		CallbackURL: failServer.URL,
-		Reference:   "retry-ref",
-		Retries:     0,
-	})
-
-	// Attempt delivery (should fail and enqueue retry)
-	r.deliverDLRCallback(gwMsgID, "DELIVRD", "+254700000001", "SENDER", false)
-
-	// Verify callback record was updated with retry count
-	var cb CallbackRecord
-	if err := store.GetJSON("callback:"+gwMsgID, &cb); err != nil {
-		t.Fatalf("get callback record: %v", err)
-	}
-	if cb.Retries != 1 {
-		t.Errorf("expected retries=1, got %d", cb.Retries)
-	}
-	if cb.NextAttempt.IsZero() {
-		t.Error("expected non-zero next attempt time")
-	}
-}
-
-func TestCallbackDelivery_RetriesExhausted(t *testing.T) {
-	r, store := newTestRouter(t)
-
-	failServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		w.WriteHeader(http.StatusInternalServerError)
-	}))
-	defer failServer.Close()
-
-	gwMsgID := "GW-exhaust-test"
-
-	// Register callback with retries already at max
-	_ = store.SetJSON("callback:"+gwMsgID, &CallbackRecord{
-		GwMsgID:     gwMsgID,
-		CallbackURL: failServer.URL,
-		Reference:   "exhaust-ref",
-		Retries:     3,
-	})
-
-	// This should give up and delete the callback
-	r.deliverDLRCallback(gwMsgID, "DELIVRD", "+254700000001", "SENDER", false)
-
-	// Verify callback record was removed after exhaustion
-	var cb CallbackRecord
-	if err := store.GetJSON("callback:"+gwMsgID, &cb); err == nil {
-		t.Error("expected callback record to be deleted after retries exhausted")
 	}
 }
 

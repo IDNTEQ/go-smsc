@@ -150,7 +150,6 @@ func (r *Router) HandleHTTPSubmit(w http.ResponseWriter, req *http.Request) {
 			GwMsgID:     gwMsgID,
 			CallbackURL: callbackURL,
 			Reference:   body.Reference,
-			Retries:     0,
 		})
 	}
 

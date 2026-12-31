@@ -22,7 +22,8 @@ type Metrics struct {
 	AlertTotal            *prometheus.CounterVec // labels: result (released, nothing_held)
 
 	// REST API callbacks
-	CallbackTotal *prometheus.CounterVec // labels: status (success, retry, failed)
+	CallbackTotal    *prometheus.CounterVec // labels: status (success, retry, failed)
+	CallbacksWaiting prometheus.Gauge
 
 	// Routing
 	RouteResolutions *prometheus.CounterVec // labels: type (mt, mo), result (mt: routed, no_route, pool_down; mo: routed, fallback)
@@ -125,6 +126,10 @@ func NewMetrics(instance string) *Metrics {
 			Name: "smscgw_alert_total",
 			Help: "Alerts that a handset is back, by whether messages were held for it",
 		}, []string{"result"}),
+		CallbacksWaiting: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "smscgw_callbacks_waiting",
+			Help: "HTTP callbacks that their target has not taken yet",
+		}),
 		CallbackTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "smscgw_callback_total",
 			Help: "Total DLR/MO callback delivery attempts",
@@ -194,6 +199,7 @@ func NewMetrics(instance string) *Metrics {
 		m.SubmitRetryTotal,
 		m.AlertTotal,
 		m.CallbackTotal,
+		m.CallbacksWaiting,
 		m.RouteResolutions,
 		m.HeldRouteChanged,
 		m.PathFallback,

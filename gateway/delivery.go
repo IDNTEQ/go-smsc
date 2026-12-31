@@ -672,6 +672,7 @@ func (r *Router) StopDeliveries() {
 	r.stateMu.Unlock()
 	r.deliveries.Wait()
 	<-r.answers.idle() // a closed session ends them
+	r.webhooks.end()
 	r.endWorkers.Do(func() {
 		close(r.workersEnd)
 		r.laneMu.RLock()
@@ -690,6 +691,7 @@ func (r *Router) StopDeliveries() {
 // answer. A message whose receipt was on its way gets one a little later
 // (lost_receipts.go). Call it before the first message can arrive.
 func (r *Router) RecoverDeliveries() error {
+	r.webhooks.resume()
 	active, err := r.store.ActiveDeliveries()
 	// Side by side: each result is synced to the disk, and thousands one after
 	// the other would hold up the start for minutes.

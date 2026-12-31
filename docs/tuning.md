@@ -80,6 +80,29 @@ message id.
 A client whose sessions are all frozen gets its messages when one answers again or binds again. Until then they wait in the
 store, for up to `GW_MAX_RETRY_AGE_MIN` (60 minutes).
 
+## Slow and hanging webhooks
+
+HTTP callbacks (receipts of REST messages with a `callback_url`, MO routes with an http target) go through a queue in the
+store, one per target. A target is the scheme, host and port of the URL. A slow or hanging target delays only its own queue;
+no pool, client or other target waits for it.
+
+- **Requests at the same time.** A target gets up to 10 at first. The number grows by one with each callback it takes, up to 50, and
+  halves with each failure. With 50 ms per answer, 50 are 1,000 callbacks per second. All targets together get up to 1,000.
+- **A target that fails.** No answer within 10 seconds, no connection, 5xx, 408 and 429 count against the target. It soon gets
+  one request at a time, with 5 seconds after each failure. When it answers again, the number grows back. Another
+  4xx is about that one callback and does not slow the others.
+- **Attempts.** A callback is sent again after 5 seconds, 30 seconds and 3 minutes. A receipt is given up after the
+  fourth attempt, an MO after `GW_MAX_RETRY_AGE_MIN`. What waits for a failing target longer than that is given up too, even
+  without four attempts, or its queue would grow for ever. A callback that is given up is in the log as an error and in
+  the message log as `callback: failed`.
+- **Memory and restart.** At most 64 waiting callbacks per target are in memory, the others in the store. All of them survive a restart.
+  A request that a stop or crash cuts off is sent again, so its target can get it twice.
+
+`smscgw_callbacks_waiting` is the number that waits, `smscgw_callback_total{status}` counts `success`, `retry` and `failed`.
+
+Two webhooks on the same host and port are one target: if one path hangs, the other waits with it. Give them different host
+names if that matters.
+
 ## Keep-alive
 
 go-smsc sends an `enquire_link` on every connection of a pool every `enquire_link_sec`, also while messages flow. When no

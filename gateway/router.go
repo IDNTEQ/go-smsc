@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
-	"net/http"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -120,9 +119,9 @@ type Router struct {
 	settings *SettingsStore
 	cdrs     *CDRLog
 
-	// Where HTTP callbacks may go, and the client that sends them.
-	callbacks      *CallbackPolicy
-	callbackClient *http.Client
+	// Where HTTP callbacks may go, and the queue that sends them.
+	callbacks *CallbackPolicy
+	webhooks  *webhooks // webhooks.go
 
 	// Atomic activity counters for the admin dashboard (read-side).
 	// These are incremented alongside the Prometheus counters which are
@@ -174,7 +173,7 @@ func NewRouter(store *MessageStore, metrics *Metrics, cfg Config, logger *zap.Lo
 		logger.Error("GW_CALLBACK_ALLOW ignored", zap.Error(err))
 		pol, _ = NewCallbackPolicy(nil)
 	}
-	r.callbacks, r.callbackClient = pol, pol.Client(10*time.Second)
+	r.callbacks = pol
 	metrics.Stage.setFill(r.stageFill)
 	if r.earlyReceiptWait <= 0 {
 		r.earlyReceiptWait = 5 * time.Second
@@ -183,6 +182,7 @@ func NewRouter(store *MessageStore, metrics *Metrics, cfg Config, logger *zap.Lo
 	// Messages can wait for days in the store, so their ids must not come
 	// again after a restart.
 	r.msgSeq.Store(uint64(time.Now().UnixMicro()))
+	r.webhooks = newWebhooks(pol.Client(webhookTimeout), store, metrics, logger, cfg.MaxRetryAge, func() uint64 { return r.msgSeq.Add(1) })
 
 	return r
 }
@@ -756,7 +756,11 @@ func (r *Router) routeReceipt(d *smpp.Deliver, start time.Time, smscID, status s
 	// REST-originated submissions: there is no SMPP connection to deliver to.
 	// The DLR callback IS the terminal delivery path.
 	if connID == "rest-api" {
-		r.deliverDLRCallback(corr.GwMsgID, status, destAddr, sourceAddr, later)
+		if err := r.deliverDLRCallback(corr.GwMsgID, status, destAddr, sourceAddr); err != nil {
+			r.logger.Error("cannot store a receipt", zap.String("gw_msg_id", corr.GwMsgID), zap.Error(err))
+			r.metrics.DLRTotal.WithLabelValues(status, "false").Inc()
+			return err
+		}
 
 		// Update durable status for REST query.
 		if r.store != nil {
@@ -800,7 +804,9 @@ func (r *Router) routeReceipt(d *smpp.Deliver, start time.Time, smscID, status s
 
 			// Also deliver DLR via REST callback if registered (SMPP submit
 			// with callback_url set via a future hybrid path).
-			r.deliverDLRCallback(corr.GwMsgID, status, destAddr, sourceAddr, false)
+			if err := r.deliverDLRCallback(corr.GwMsgID, status, destAddr, sourceAddr); err != nil {
+				r.logger.Error("cannot store a callback", zap.String("gw_msg_id", corr.GwMsgID), zap.Error(err))
+			}
 		})
 	}
 	if err != nil {
@@ -856,7 +862,7 @@ func (r *Router) handleMO(d *smpp.Deliver, start time.Time, wait time.Duration) 
 		if target != nil {
 			r.metrics.RouteResolutions.WithLabelValues("mo", "routed").Inc()
 			if target.Type == "http" {
-				delivered, err := r.deliverMOCallback(target.CallbackURL, sourceAddr, destAddr, d.Payload)
+				delivered, err := r.deliverMOCallback(target.CallbackURL, sourceAddr, destAddr, d.Payload, wait)
 				if delivered {
 					r.metrics.MOTotal.WithLabelValues("http_route").Inc()
 					r.metrics.DeliverLatency.Observe(time.Since(start).Seconds())
@@ -1097,7 +1103,9 @@ func (r *Router) sendFinalReceipt(p *PendingSubmit, f finalReceipt) {
 				st.Reason = f.Reason
 			})
 		}
-		r.deliverDLRCallback(gwMsgID, f.Stat, destAddr, sourceAddr, false)
+		if err := r.deliverDLRCallback(gwMsgID, f.Stat, destAddr, sourceAddr); err != nil {
+			r.logger.Error("cannot store a receipt", zap.String("gw_msg_id", gwMsgID), zap.Error(err))
+		}
 		r.gwCorrelation.Delete(gwMsgID)
 		r.logger.Info("synthetic DLR for REST submission",
 			zap.String("status", f.Stat),

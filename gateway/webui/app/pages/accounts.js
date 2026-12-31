@@ -221,6 +221,9 @@ export function messageTable(rows, withAccount = false) {
       { key: "status", label: "Status", render: (m) => k.chip(m.status) },
       { key: "dlr_status", label: "Receipt", wide: true },
       { key: "reason", label: "Reason", wide: true },
+      (rows ?? []).some((m) => m.callback)
+        ? { key: "callback", label: "Callback", wide: true, render: (m) => m.callback ? [k.chip(m.callback), m.callback_reason ? k.dim(` ${m.callback_reason}`) : ""] : "" }
+        : null,
       { key: "gw_msg_id", label: "ID", mono: true, wide: true },
     ].filter(Boolean),
   });

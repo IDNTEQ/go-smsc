@@ -309,9 +309,6 @@ func run(stop context.Context, cfg gateway.Config, logger *zap.Logger) error {
 	// Admin pages, the UI files and widgets, and the manifest for the IDNTEQ console.
 	gateway.RegisterUIRoutes(httpMux, gateway.Manifest(cfg.InstanceName(), identitySecret != nil, fiveG != nil))
 
-	// Callback retry loop
-	go router.RunCallbackRetryLoop(ctx, 10*time.Second, cfg.MaxRetryAge)
-
 	// Start HTTP server
 	httpServer := &http.Server{
 		Handler:      httpMux,

@@ -184,10 +184,9 @@ const (
 )
 
 // releaseReceipt routes a receipt that was held for its submit. The caller is
-// the forward worker of the submit, and a callback can take 10 seconds to answer,
-// so the receipt goes north in the background. When its turn does
-// not come within releaseWait (slow clients), or the gateway stops, it waits in
-// the store like one whose client is away.
+// the forward worker of the submit, so the receipt goes
+// north in the background. When its turn does not come within releaseWait, or the
+// gateway stops, it waits in the store like one whose client is away.
 func (r *Router) releaseReceipt(e *earlyReceipt, smscID string, corr *correlation) {
 	if !r.beginDelivery() {
 		_ = r.routeReceipt(e.d, e.start, smscID, e.status, corr, true)

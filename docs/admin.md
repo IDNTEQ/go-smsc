@@ -25,7 +25,7 @@ Every object has its own address, so a link can point at one account or one pool
 | Next-hop pools | `/admin/pools`, `/admin/pools/<name>` | create, edit (reconnects with the new settings, keeps the old pool when that fails), delete; live window and rate | viewer (changes: admin) |
 | Routes | `/admin/routes` | MT and MO routes: create, edit, delete; route test ("which pool would this number take now") | viewer (changes: admin) |
 | Queues | `/admin/queues` | per account: ready, waiting to retry, waiting for coverage, receipts to deliver; pause, resume, purge | viewer (actions: operator) |
-| Messages | `/admin/messages` | search the message log by account, status, numbers and time; a refused message shows why | viewer |
+| Messages | `/admin/messages` | search the message log by account, status, numbers and time; a refused message shows why, and a message with a callback how that is | viewer |
 | CDRs | `/admin/cdrs` | records for billing per account, with a summary and a CSV download; how long they are kept and what is charged | viewer or billing (settings: admin) |
 | Filters | `/admin/filters` | blocked numbers; sender ID and keyword rules; check whether a message would pass | viewer (numbers: operator, rules: admin) |
 | Audit log | `/admin/audit` | who changed what, and every sign-in | viewer |
