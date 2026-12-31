@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -404,6 +405,79 @@ func TestPeerUnbindThenReconnect(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = p.Close()
+}
+
+// TestPeerUnbindCrossesSubmit: the SMSC unbinds while a submit_sm is on its
+// way, and still answers it. The answer counts, the unbind_resp comes after it,
+// and a submit after the unbind is not sent. An SMSC that does not answer gets
+// its unbind_resp all the same.
+func TestPeerUnbindCrossesSubmit(t *testing.T) {
+	for _, answers := range []bool{true, false} {
+		verifyNoLeaks(t)
+		var mu sync.Mutex
+		var got []uint32
+		unbound := make(chan struct{})
+		release := make(chan struct{})
+		f := startFakeSMSC(t, func(c *fakeConn, p *PDU) {
+			mu.Lock()
+			got = append(got, p.CommandID)
+			mu.Unlock()
+			switch p.CommandID {
+			case CmdSubmitSM:
+				c.send(&PDU{CommandID: CmdUnbind, SequenceNumber: 100})
+				if answers {
+					go func() { // the reader goes on
+						<-release
+						c.answer(p, StatusThrottled, nil)
+					}()
+				}
+			case CmdUnbindResp:
+				close(unbound)
+			default:
+				smscBehaviour{}.handle(c, p)
+			}
+		})
+		client := NewClient(f.config(), nil, zap.NewNop())
+		if err := client.Connect(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		body := EncodeSubmitSM("", 0, 0, "4917000000", 1, 1, 0, 0, 0, 0, []byte("x"))
+		type result struct {
+			resp *SubmitResponse
+			err  error
+		}
+		first := make(chan result, 1)
+		go func() {
+			resp, err := client.SubmitRaw(body)
+			first <- result{resp, err}
+		}()
+		waitFor(t, "the unbind", func() bool { return !client.IsBound() })
+		if _, err := client.SubmitRaw(body); !errors.Is(err, errNotBound) {
+			t.Errorf("submit after the unbind: %v, want not bound", err)
+		}
+		close(release)
+		r := <-first
+		text := ""
+		if r.err != nil {
+			text = r.err.Error()
+		} else if r.resp.Error != nil {
+			text = r.resp.Error.Error()
+		}
+		if lost := strings.Contains(text, "connection lost"); lost == answers {
+			t.Errorf("SMSC answers=%v: result %q", answers, text)
+		}
+		select {
+		case <-unbound:
+		case <-time.After(5 * time.Second):
+			t.Error("no unbind_resp")
+		}
+		mu.Lock()
+		if n := len(got); n != 3 || got[2] != CmdUnbindResp {
+			t.Errorf("the SMSC got %x, want bind, one submit_sm, unbind_resp", got)
+		}
+		mu.Unlock()
+		_ = client.Close()
+	}
 }
 
 // TestCloseStopsReconnects: a pool whose connection is gone keeps trying to
