@@ -178,13 +178,22 @@ func TestServer_SessionsInTurnPerClient(t *testing.T) {
 		}
 		c.bound.Store(true)
 	}
+	take := func(id string) *Connection {
+		c, d, err := srv.expect(id, false, nil)
+		if err != nil {
+			t.Error(err)
+			return nil
+		}
+		defer c.answered(d.seq, smpp.StatusOK)
+		return c
+	}
 	seen := map[*Connection]int{}
 	for range 10 {
 		if !srv.canReceive("a") {
 			t.Fatal("a cannot receive")
 		}
-		seen[srv.receiver("a")]++
-		seen[srv.receiver("b")]++
+		seen[take("a")]++
+		seen[take("b")]++
 	}
 	if len(seen) != 4 {
 		t.Errorf("%d of 4 sessions used", len(seen))
@@ -196,7 +205,7 @@ func TestServer_SessionsInTurnPerClient(t *testing.T) {
 	clear(seen)
 	for range 200 {
 		wg.Go(func() {
-			c := srv.receiver("a")
+			c := take("a")
 			mu.Lock()
 			defer mu.Unlock()
 			seen[c]++

@@ -39,12 +39,13 @@ type Server struct {
 
 	disconnects map[string]time.Time // connID → when its last session that can receive ended
 
-	router   *Router
-	accounts *ConnectionConfigStore // clients that may bind
-	metrics  *Metrics
-	logger   *zap.Logger
-	done     chan struct{}
-	stopping atomic.Bool // StopAccepting
+	router     *Router
+	accounts   *ConnectionConfigStore // clients that may bind
+	metrics    *Metrics
+	logger     *zap.Logger
+	done       chan struct{}
+	answerWait time.Duration // for a deliver_sm_resp
+	stopping   atomic.Bool   // StopAccepting
 
 	// bindLimiter refuses binds from an address with too many failed ones
 	// (GW_BIND_FAIL_LIMIT); nil when off.
@@ -67,6 +68,7 @@ func NewServer(cfg Config, accounts *ConnectionConfigStore, metrics *Metrics, lo
 		metrics:     metrics,
 		logger:      logger,
 		done:        make(chan struct{}),
+		answerWait:  answerWait,
 		Events:      NewEventLog(),
 	}
 	if cfg.BindFailLimit > 0 {
@@ -171,6 +173,7 @@ func (s *Server) handleConnection(c *Connection) {
 			s.Events.Add(EventWarn, c.ID+" unbound"+sessionsLeft(left))
 		}
 		_ = c.Close()
+		c.endDelivers()
 	}()
 
 	c.ReadLoop(
@@ -304,7 +307,7 @@ func (s *Server) onSubmit(c *Connection, seqNum uint32, body []byte) {
 
 // onDeliverResp handles deliver_sm_resp from an engine.
 func (s *Server) onDeliverResp(c *Connection, seqNum uint32, status uint32) {
-	c.ResolveDeliverResp(seqNum, status)
+	c.answered(seqNum, status)
 }
 
 // GetConnection returns a bound session of a client, or nil if it has none.
@@ -324,24 +327,6 @@ func (s *Server) canReceive(connID string) bool {
 	s.connMu.RLock()
 	defer s.connMu.RUnlock()
 	return slices.ContainsFunc(s.conns[connID], (*Connection).receives)
-}
-
-// receiver returns the next session of a client that can receive, in turn.
-func (s *Server) receiver(connID string) *Connection {
-	s.connMu.Lock() // choosing takes the turn
-	defer s.connMu.Unlock()
-	list := s.conns[connID]
-	if len(list) == 0 {
-		return nil
-	}
-	n := s.next[connID]
-	for i := range uint64(len(list)) {
-		if c := list[(n+i)%uint64(len(list))]; c.receives() {
-			s.next[connID] = n + i + 1
-			return c
-		}
-	}
-	return nil
 }
 
 // clientRate counts the submits of a client in one second.
@@ -376,65 +361,22 @@ func (s *Server) DisconnectedAt(connID string) (time.Time, bool) {
 	return t, ok
 }
 
-// DeliverToConn sends a deliver_sm PDU to a specific engine connection and
-// waits for the engine's deliver_sm_resp (ACK). This ensures at-least-once
-// delivery: the caller knows whether the engine actually processed the PDU,
-// not just whether the TCP write succeeded.
-//
-// Returns the sequence number used, or an error if the connection is gone,
-// the write fails, or the engine NACKs/doesn't respond within 10 seconds.
-func (s *Server) DeliverToConn(connID string, body []byte) (uint32, error) {
-	c := s.receiver(connID)
-	if c == nil {
-		return 0, fmt.Errorf("%s has no session that can receive", connID)
-	}
-
-	// Allocate sequence number and register wait BEFORE sending to avoid
-	// a race where the response arrives before we start listening.
-	seqNum := c.seqNum.Add(1)
-	ackCh := c.RegisterDeliverWait(seqNum)
-
-	pdu := &smpp.PDU{
-		CommandID:      smpp.CmdDeliverSM,
-		CommandStatus:  smpp.StatusOK,
-		SequenceNumber: seqNum,
-		Body:           body,
-	}
-	if err := c.WritePDU(pdu); err != nil {
-		c.pendingDelivers.Delete(seqNum)
-		return 0, err
-	}
-
-	// Wait for engine to ACK the deliver_sm.
-	select {
-	case status := <-ackCh:
-		if status == smpp.StatusOK {
-			return seqNum, nil
-		}
-		return seqNum, &deliverNack{status}
-	case <-time.After(10 * time.Second):
-		c.pendingDelivers.Delete(seqNum)
-		return seqNum, fmt.Errorf("deliver_sm_resp timeout")
-	}
-}
-
-// deliverNack is a negative deliver_sm_resp.
-type deliverNack struct{ status uint32 }
-
-func (e *deliverNack) Error() string { return "deliver_sm NACKed: " + FormatError(e.status) }
-
-// RoundRobinConnID returns the connID of a client that can receive, "" if none
-// can.
+// RoundRobinConnID returns the connID of a client that can receive, one with
+// room if there is one, "" if none can.
 func (s *Server) RoundRobinConnID() string {
 	s.connMu.RLock()
 	defer s.connMu.RUnlock()
 
+	full := ""
 	for c := range s.sessions() {
 		if c.receives() {
-			return c.ID
+			if c.hasRoom() {
+				return c.ID
+			}
+			full = c.ID
 		}
 	}
-	return ""
+	return full
 }
 
 // boundConnections returns the bound connections.
@@ -493,12 +435,14 @@ func (s *Server) RunEnquireLink(ctx context.Context) {
 					CommandStatus:  smpp.StatusOK,
 					SequenceNumber: seq,
 				}
-				if err := c.WritePDU(pdu); err != nil {
-					s.logger.Debug("enquire_link failed",
-						zap.String("conn_id", c.ID),
-						zap.Error(err),
-					)
-				}
+				go func() { // a client that does not read holds up the write
+					if err := c.WritePDU(pdu); err != nil {
+						s.logger.Debug("enquire_link failed",
+							zap.String("conn_id", c.ID),
+							zap.Error(err),
+						)
+					}
+				}()
 			}
 		case <-ctx.Done():
 			return
@@ -514,8 +458,7 @@ func (s *Server) RunStaleChecker(ctx context.Context) {
 		return
 	}
 
-	// Check every half the idle timeout.
-	ticker := time.NewTicker(timeout / 2)
+	ticker := time.NewTicker(timeout / 10)
 	defer ticker.Stop()
 
 	for {

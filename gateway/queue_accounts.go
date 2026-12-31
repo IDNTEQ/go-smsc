@@ -3,11 +3,14 @@ package gateway
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"sort"
 	"strings"
 	"sync"
 
 	"github.com/cockroachdb/pebble"
+
+	"github.com/idnteq/go-smsc/smpp"
 )
 
 // queueReceipts counts the receipts and MO waiting for their client, next to
@@ -22,11 +25,13 @@ const pausedPrefix = "queue-paused:"
 type accountQueues struct {
 	mu     sync.Mutex
 	counts map[string]*[queueCount + 1]int
+	mo     map[string]int // how many of the receipts and MO are MO
 	pause  map[string]bool
 }
 
 func (a *accountQueues) init() {
 	a.counts = map[string]*[queueCount + 1]int{}
+	a.mo = map[string]int{}
 	a.pause = map[string]bool{}
 }
 
@@ -44,6 +49,19 @@ func (a *accountQueues) add(account string, queue, delta int) {
 	}
 	if *c == [queueCount + 1]int{} {
 		delete(a.counts, account)
+	}
+}
+
+// addDeliver counts a stored receipt or MO in or out.
+func (a *accountQueues) addDeliver(d *PendingDeliver, delta int) {
+	a.add(d.TargetConnID, queueReceipts, delta)
+	if smpp.IsDLR(d.ESMClass) {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.mo[d.TargetConnID] += delta; a.mo[d.TargetConnID] <= 0 {
+		delete(a.mo, d.TargetConnID)
 	}
 }
 
@@ -81,6 +99,20 @@ func (s *MessageStore) AccountQueues() []AccountQueue {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Account < out[j].Account })
 	return out
+}
+
+// receiptQueues returns how many receipts and MO are stored per account, and how
+// many of them are MO.
+func (s *MessageStore) receiptQueues() (all, mo map[string]int) {
+	s.accounts.mu.Lock()
+	defer s.accounts.mu.Unlock()
+	out := map[string]int{}
+	for acct, c := range s.accounts.counts {
+		if n := c[queueReceipts]; n > 0 {
+			out[acct] = n
+		}
+	}
+	return out, maps.Clone(s.accounts.mo)
 }
 
 // Paused reports whether the queue of the account is paused.
@@ -127,7 +159,7 @@ func (s *MessageStore) countReceiptQueue() error {
 			return nil
 		}
 		s.retryCount.Add(1)
-		s.accounts.add(p.TargetConnID, queueReceipts, 1)
+		s.accounts.addDeliver(&p, 1)
 		return nil
 	})
 }

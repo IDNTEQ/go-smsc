@@ -54,10 +54,31 @@ Pool settings are in the admin UI under **Next-hop pools**. A saved change conne
 The bootstrap file only creates pools that do not exist yet.
 
 Fixed limits: a full window holds up only the pool's own messages, each pool has its own queue and
-workers. Up to 100 receipts per southbound connection wait for their client's answer at the same
-time; with 20 ms to the client that is 5,000 receipts per second. A client has 10 seconds to answer a
-receipt, then it is sent again later. Up to 25,000 receipts per connection queue in memory; after
-that go-smsc reads more slowly and the SMSC waits.
+workers. Up to 25,000 receipts per southbound connection queue in memory; after that go-smsc reads more slowly and the
+SMSC waits. For the client side see [Slow and frozen clients](#slow-and-frozen-clients).
+
+## Slow and frozen clients
+
+A client session can delay only the receipts and MO messages that were already sent to it. Other clients, and other
+sessions of the same client, are not affected.
+
+- **Window.** Each client session has up to 100 `deliver_sm` without an answer. With 20 ms to the client that is 5,000 per
+  second and session. When a session is full, the next message goes to another session of the client, or waits in the store
+  until one has room.
+- **Hand-over.** go-smsc waits 20 ms for room and the client's answer. After that the message is in the store, the SMSC gets its
+  answer, and the southbound connection goes on with the next one. So one southbound connection passes on at least 5,000
+  per second, however slowly the clients answer.
+- **No answer.** A client has 10 seconds to answer. Then the message goes to a session that has room, usually within a
+  second. The session that did not answer gets nothing until something comes from it, and then one message at a time until
+  it answers one. When a session ends, what it had not answered goes to another one at once.
+
+A message can come twice in one case: a session received it, and did not answer within 10 seconds or before it ended.
+SMPP has no way to ask whether it was processed. That is at most 100 messages per frozen session. If the late answer comes
+before the message was sent again, it counts and there is no second copy. Clients recognise a second receipt by its
+message id.
+
+A client whose sessions are all frozen gets its messages when one answers again or binds again. Until then they wait in the
+store, for up to `GW_MAX_RETRY_AGE_MIN` (60 minutes).
 
 ## Keep-alive
 
@@ -79,6 +100,18 @@ the other side.
 
 We found nobody who refuses an `enquire_link` that comes more often. If an operator counts it towards the rate, one in 15
 seconds per connection makes no difference.
+
+For client connections, `GW_ENQUIRE_LINK_SEC` (15) is the time between two `enquire_link` and `GW_IDLE_TIMEOUT_SEC` (75) is
+how long a connection can stay up without a single PDU from the client. They were 30 and 120. What they decide is when a
+dead session gives back its place under `max_binds`, and when its client counts as away, so that its MO messages can go to
+another client. They no longer decide how long receipts wait.
+
+- A client that answers `enquire_link` is never cut off, on a slow link either: it would have to miss five in a row. Any
+  other PDU counts too.
+- 75 seconds also leave room for a client that ignores ours and sends its own every 60, the longest interval in the table
+  above. Infobip uses the same 75.
+- Lower values find a frozen client sooner, but they also end sessions that are only paused, for example during a long
+  garbage collection or a VM migration. A session that comes back has lost nothing.
 
 ## What happens at a limit
 

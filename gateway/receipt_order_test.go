@@ -68,7 +68,9 @@ func startReceiptGateway(t *testing.T, ctx context.Context, cfg Config, south fu
 			pending := router.smscCorrelation.Len() > 0
 			srv.connMu.RLock()
 			for c := range srv.sessions() {
-				c.pendingDelivers.Range(func(any, any) bool { pending = true; return false })
+				c.unanswered.mu.Lock()
+				pending = pending || len(c.unanswered.sent) > 0
+				c.unanswered.mu.Unlock()
 			}
 			srv.connMu.RUnlock()
 			if !pending {

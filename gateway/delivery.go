@@ -671,6 +671,7 @@ func (r *Router) StopDeliveries() {
 	r.stopped = true
 	r.stateMu.Unlock()
 	r.deliveries.Wait()
+	<-r.answers.idle() // a closed session ends them
 	r.endWorkers.Do(func() {
 		close(r.workersEnd)
 		r.laneMu.RLock()

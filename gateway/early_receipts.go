@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"errors"
 	"slices"
 	"sort"
 	"sync"
@@ -183,8 +184,8 @@ const (
 )
 
 // releaseReceipt routes a receipt that was held for its submit. The caller is
-// the forward worker of the submit, and a client can take 10 seconds to answer
-// a receipt, so the receipt goes north in the background. When its turn does
+// the forward worker of the submit, and a callback can take 10 seconds to answer,
+// so the receipt goes north in the background. When its turn does
 // not come within releaseWait (slow clients), or the gateway stops, it waits in
 // the store like one whose client is away.
 func (r *Router) releaseReceipt(e *earlyReceipt, smscID string, corr *correlation) {
@@ -345,6 +346,9 @@ func (r *Router) routeRefusedReceipt(e *earlyReceipt, smscID string, rs *rejecte
 		zap.String("status", e.status),
 	)
 	err := r.routeReceipt(e.d, e.start, smscID, e.status, &correlation{GwMsgID: rs.gwMsgID, NorthConnID: rs.connID, MSISDN: rs.destAddr}, false)
+	if errors.Is(err, errNotKept) {
+		return // the record stays
+	}
 	if err != nil { // e.g. too long with the gateway's id
 		r.sendFinalReceipt(rs.msg, rs.receipt())
 		return

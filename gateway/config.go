@@ -221,8 +221,8 @@ func LoadConfig() (Config, error) {
 		BindFailLimit:  e.integer("GW_BIND_FAIL_LIMIT", 10, 0),
 		BindFailWindow: e.duration("GW_BIND_FAIL_WINDOW", time.Minute),
 
-		EnquireLinkSec: e.integer("GW_ENQUIRE_LINK_SEC", 30, 0),
-		IdleTimeoutSec: e.integer("GW_IDLE_TIMEOUT_SEC", 120, 0),
+		EnquireLinkSec: e.integer("GW_ENQUIRE_LINK_SEC", 15, 0),
+		IdleTimeoutSec: e.integer("GW_IDLE_TIMEOUT_SEC", 75, 0),
 
 		TLSCertFile: e.str("GW_TLS_CERT", ""),
 		TLSKeyFile:  e.str("GW_TLS_KEY", ""),

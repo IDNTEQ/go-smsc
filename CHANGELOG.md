@@ -16,6 +16,15 @@
 
 ### Receipts
 
+- A client session that hangs with its connection still up no longer holds up receipts and MO messages of other clients, or
+  of other sessions of the same client. Before, each receipt sent to it kept one of the 100 workers of a southbound
+  connection for 10 seconds. Now a worker waits 20 ms and the receipt goes on from the store; a session has at most 100
+  without an answer, and what it does not answer within 10 seconds goes to another session
+  ([docs/tuning.md](docs/tuning.md#slow-and-frozen-clients)).
+- Client sessions get an `enquire_link` every 15 seconds (was 30) and are closed after 75 seconds without a PDU (was 120).
+- A receipt that neither the client nor the store could take is refused, so that the SMSC sends it again. It was lost.
+- An MO that its client refuses or does not answer waits for that client. It went to any other one at once.
+- Library: `Connection.RegisterDeliverWait` and `ResolveDeliverResp` are gone.
 - The receipts go-smsc makes itself (`UNKNOWN`, `EXPIRED`, `DELETED`, a refused submit) had the addresses of the message the
   wrong way round. Now the source is the subscriber and the destination the sender, each with its TON and NPI, as SMPP
   asks and as in the receipts of an SMSC.

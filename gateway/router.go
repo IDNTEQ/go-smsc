@@ -90,6 +90,7 @@ type Router struct {
 	earlyReceiptWait time.Duration
 	lostReceiptWait  time.Duration
 	lost             lostReceipts  // lost_receipts.go
+	answers          follow        // deliver.go
 	releasing        chan struct{} // a slot per released receipt on its way north
 
 	// Accepted messages on their way to the lane of their next hop (lanes.go).
@@ -674,19 +675,18 @@ func (r *Router) HandleDeliver(d *smpp.Deliver) error {
 	start := time.Now()
 
 	if smpp.IsDLR(d.ESMClass) {
-		r.handleDLR(d, start)
-		return nil
+		return r.handleDLR(d, start)
 	}
-	// An MO no client takes now is stored. The SMSC gets a NACK only for one
-	// that could not be stored either, so that it keeps the message.
-	_, err := r.handleMO(d, start)
+	// What no client takes now is stored. The SMSC gets a NACK only when that
+	// failed too, so that it keeps the message.
+	_, err := r.handleMO(d, start, handover)
 	return err
 }
 
 // handleDLR routes a DLR deliver_sm to the engine that submitted the message.
 // It translates the SMSC message ID to the gateway message ID that the
 // engine knows about.
-func (r *Router) handleDLR(d *smpp.Deliver, start time.Time) {
+func (r *Router) handleDLR(d *smpp.Deliver, start time.Time) error {
 	r.totalDLRs.Add(1)
 
 	// The downstream SMSC's message_id: receipted_message_id TLV, else the text.
@@ -695,14 +695,17 @@ func (r *Router) handleDLR(d *smpp.Deliver, start time.Time) {
 	if smscID == "" || receipt == nil {
 		r.logger.Warn("unparseable DLR receipt", zap.String("payload", string(d.Payload)))
 		r.metrics.DLRTotal.WithLabelValues("unknown", "false").Inc()
-		return
+		return nil
 	}
 
 	corr := r.receiptCorrelation(d, smscID, receipt.Status, start)
 	if corr == nil {
-		return // held until its submit is correlated, or dropped
+		return nil // held until its submit is correlated, or dropped
 	}
-	_ = r.routeReceipt(d, start, smscID, receipt.Status, corr, false)
+	if err := r.routeReceipt(d, start, smscID, receipt.Status, corr, false); errors.Is(err, errNotKept) {
+		return err
+	}
+	return nil
 }
 
 // receiptCorrelation finds the submit a receipt belongs to. A receipt with
@@ -717,7 +720,8 @@ func (r *Router) receiptCorrelation(d *smpp.Deliver, smscID, status string, star
 
 // routeReceipt sends a receipt to the engine that submitted its message,
 // with the SMSC id replaced by the gateway id. later: it does not go out now
-// but waits in the store for the retry loops.
+// but waits in the store for the retry loops. It returns errNotKept when neither
+// the engine nor the store has the receipt.
 func (r *Router) routeReceipt(d *smpp.Deliver, start time.Time, smscID, status string, corr *correlation, later bool) error {
 	if !r.lost.routing(corr.GwMsgID) {
 		r.dropUnknownReceipt(d, smscID, status, 0) // the client has its final receipt
@@ -776,36 +780,40 @@ func (r *Router) routeReceipt(d *smpp.Deliver, start time.Time, smscID, status s
 	}
 
 	// SMPP-originated submissions: deliver DLR back to engine via SMPP.
-	delivered := false
+	pd := &PendingDeliver{MSISDN: corr.MSISDN, PDUBody: body, ESMClass: esmClass, SourceAddr: sourceAddr, DestAddr: destAddr}
 	if later && r.store != nil {
-		if err = r.store.EnqueueRetry(corr.GwMsgID, &PendingDeliver{TargetConnID: connID, MSISDN: corr.MSISDN, PDUBody: body,
-			ESMClass: esmClass, SourceAddr: sourceAddr, DestAddr: destAddr, EnqueuedAt: time.Now()}); err != nil {
-			r.logger.Error("cannot store a receipt", zap.String("gw_msg_id", corr.GwMsgID), zap.Error(err))
+		pd.TargetConnID, pd.EnqueuedAt = connID, time.Now()
+		if err = r.keep(corr.GwMsgID, pd); err == nil {
+			r.metrics.DLRTotal.WithLabelValues(status, "buffered").Inc()
+			r.logReceipt(smscID, status, corr, "buffered")
 		}
 	} else {
-		delivered, err = r.deliverWithGrace(connID, body, corr.MSISDN, esmClass, sourceAddr, destAddr, corr.GwMsgID, true)
-	}
-	if err == nil {
-		r.endDelivery(corr.GwMsgID) // the client or the store has the receipt
-	}
+		err = r.sendNorth(connID, corr.GwMsgID, pd, false, handover, func(delivered bool) {
+			if !delivered {
+				r.metrics.DLRTotal.WithLabelValues(status, "buffered").Inc()
+				r.logReceipt(smscID, status, corr, "buffered")
+				return
+			}
+			r.metrics.DLRTotal.WithLabelValues(status, "true").Inc()
+			r.metrics.DeliverLatency.Observe(time.Since(start).Seconds())
+			r.logReceipt(smscID, status, corr, "delivered")
 
-	if delivered {
-		// Clean up correlation after DLR delivered.
-		r.smscCorrelation.Delete(smscID)
-		r.gwCorrelation.Delete(corr.GwMsgID)
-		if r.store != nil {
-			_ = r.store.DeleteSubmit(smscID)
-		}
-		r.metrics.DLRTotal.WithLabelValues(status, "true").Inc()
-		r.metrics.DeliverLatency.Observe(time.Since(start).Seconds())
-		r.logReceipt(smscID, status, corr, "delivered")
-
-		// Also deliver DLR via REST callback if registered (SMPP submit
-		// with callback_url set via a future hybrid path).
-		r.deliverDLRCallback(corr.GwMsgID, status, destAddr, sourceAddr, false)
-	} else {
-		r.metrics.DLRTotal.WithLabelValues(status, "buffered").Inc()
-		r.logReceipt(smscID, status, corr, "buffered")
+			// Also deliver DLR via REST callback if registered (SMPP submit
+			// with callback_url set via a future hybrid path).
+			r.deliverDLRCallback(corr.GwMsgID, status, destAddr, sourceAddr, false)
+		})
+	}
+	if err != nil {
+		r.logger.Error("cannot store a receipt", zap.String("gw_msg_id", corr.GwMsgID), zap.Error(err))
+		r.metrics.DLRTotal.WithLabelValues(status, "false").Inc()
+		return err
+	}
+	// The client or the store has the receipt.
+	r.endDelivery(corr.GwMsgID)
+	r.smscCorrelation.Delete(smscID)
+	r.gwCorrelation.Delete(corr.GwMsgID)
+	if r.store != nil {
+		_ = r.store.DeleteSubmit(smscID)
 	}
 	return nil
 }
@@ -828,7 +836,7 @@ func (r *Router) RouteMO(d *smpp.Deliver) (delivered bool, err error) {
 	if r.server == nil {
 		return false, errNoServer
 	}
-	return r.handleMO(d, time.Now())
+	return r.handleMO(d, time.Now(), 2*answerWait) // no worker waits here
 }
 
 // errNotKept: an MO or receipt could not be delivered and not be stored.
@@ -837,10 +845,10 @@ var errNotKept = errors.New("no client took it and it could not be stored")
 // handleMO routes an MO deliver_sm to the engine based on MO route table
 // or MSISDN affinity fallback. The PDU body goes north unchanged. It reports
 // whether a client (or the HTTP target) took it at once, and an error when it
-// was neither taken nor stored.
-func (r *Router) handleMO(d *smpp.Deliver, start time.Time) (bool, error) {
+// was neither taken nor stored. A client has wait to take it before it is stored.
+func (r *Router) handleMO(d *smpp.Deliver, start time.Time, wait time.Duration) (bool, error) {
 	r.totalMO.Add(1)
-	sourceAddr, destAddr, esmClass, body := d.SourceAddr, d.DestAddr, d.ESMClass, d.Body
+	sourceAddr, destAddr := d.SourceAddr, d.DestAddr
 
 	// Check MO route table first.
 	if r.moRoutes != nil {
@@ -859,141 +867,33 @@ func (r *Router) handleMO(d *smpp.Deliver, start time.Time) (bool, error) {
 			}
 			if target.Type == "smpp" && target.ConnID != "" {
 				// Route to specific SMPP connection.
-				delivered, err := r.deliverWithGrace(target.ConnID, body, sourceAddr, esmClass, sourceAddr, destAddr, fmt.Sprintf("mo-%d", time.Now().UnixNano()), false)
-				if delivered {
-					r.metrics.MOTotal.WithLabelValues("smpp_route").Inc()
-					r.metrics.DeliverLatency.Observe(time.Since(start).Seconds())
-				} else {
-					r.metrics.MOTotal.WithLabelValues("buffered").Inc()
-				}
-				return delivered, err
+				return r.sendMO(target.ConnID, "smpp_route", d, start, wait)
 			}
 		}
 	}
 
 	// Existing MSISDN affinity fallback.
 	r.metrics.RouteResolutions.WithLabelValues("mo", "fallback").Inc()
-	connID, ok := r.msisdnAffinity.Get(sourceAddr)
-	if !ok {
-		// No affinity: round-robin to any connected engine.
-		connID = r.server.RoundRobinConnID()
-		if connID == "" {
-			r.logger.Warn("no engines connected for MO",
-				zap.String("source", sourceAddr),
-			)
-			err := errNotKept
-			if r.store != nil {
-				err = r.store.EnqueueRetry(fmt.Sprintf("mo-%d", time.Now().UnixNano()), &PendingDeliver{
-					MSISDN:     sourceAddr,
-					PDUBody:    body,
-					ESMClass:   esmClass,
-					SourceAddr: sourceAddr,
-					DestAddr:   destAddr,
-					EnqueuedAt: time.Now(),
-				})
-			}
-			r.metrics.MOTotal.WithLabelValues("buffered").Inc()
-			return false, err
-		}
-	}
-
-	delivered, err := r.deliverWithGrace(connID, body, sourceAddr, esmClass, sourceAddr, destAddr, fmt.Sprintf("mo-%d", time.Now().UnixNano()), false)
-
-	if delivered {
-		r.metrics.MOTotal.WithLabelValues("true").Inc()
-		r.metrics.DeliverLatency.Observe(time.Since(start).Seconds())
-	} else {
-		r.metrics.MOTotal.WithLabelValues("buffered").Inc()
-	}
-	return delivered, err
+	connID, _ := r.msisdnAffinity.Get(sourceAddr) // none: any engine
+	return r.sendMO(connID, "true", d, start, wait)
 }
 
-// deliverWithGrace attempts to deliver a PDU to a specific engine connection.
-// If the engine is disconnected but disconnected recently (within reconnect
-// grace period), the message is buffered for retry — giving the engine time
-// to reconnect with the same system_id and preserve affinity mappings.
-//
-// For DLRs (isDLR=true): NEVER falls back to round-robin. DLRs must always
-// go back to the engine that submitted the message. If that engine is
-// disconnected, the DLR is buffered until the engine reconnects or the
-// retry TTL expires.
-//
-// For MO (isDLR=false): Falls back to round-robin after the grace period
-// since MO routing is best-effort based on MSISDN affinity.
-//
-// Returns true if delivery succeeded (engine ACKed the deliver_sm), and an
-// error when it did not and could not be stored for later either.
-func (r *Router) deliverWithGrace(connID string, body []byte, msisdn string, esmClass byte, sourceAddr, destAddr, retryID string, isDLR bool) (bool, error) {
-	// Try direct delivery first.
-	_, err := r.server.DeliverToConn(connID, body)
-	if err == nil {
-		return true, nil
-	}
-	keep := func(pd *PendingDeliver) error {
-		if r.store == nil {
-			return errNotKept
+// sendMO sends an MO to a client, "" for any. taken is the metric label when it
+// takes the MO.
+func (r *Router) sendMO(connID, taken string, d *smpp.Deliver, start time.Time, wait time.Duration) (bool, error) {
+	var delivered atomic.Bool
+	id := fmt.Sprintf("mo-%d-%d", start.UnixNano(), r.msgSeq.Add(1))
+	pd := &PendingDeliver{MSISDN: d.SourceAddr, PDUBody: d.Body, ESMClass: d.ESMClass, SourceAddr: d.SourceAddr, DestAddr: d.DestAddr}
+	err := r.sendNorth(connID, id, pd, true, wait, func(ok bool) {
+		delivered.Store(ok)
+		if ok {
+			r.metrics.MOTotal.WithLabelValues(taken).Inc()
+			r.metrics.DeliverLatency.Observe(time.Since(start).Seconds())
+		} else {
+			r.metrics.MOTotal.WithLabelValues("buffered").Inc()
 		}
-		return r.store.EnqueueRetry(retryID, pd)
-	}
-
-	// Engine disconnected. Check if it disconnected recently.
-	disconnectTime, wasConnected := r.server.DisconnectedAt(connID)
-	withinGrace := wasConnected && time.Since(disconnectTime) < r.reconnectGrace
-
-	if withinGrace {
-		// Buffer for retry — engine may reconnect soon with same system_id.
-		r.logger.Debug("engine disconnected within grace period, buffering",
-			zap.String("conn_id", connID),
-			zap.Duration("since_disconnect", time.Since(disconnectTime)),
-			zap.Duration("grace_period", r.reconnectGrace),
-		)
-		return false, keep(&PendingDeliver{
-			TargetConnID: connID,
-			MSISDN:       msisdn,
-			PDUBody:      body,
-			ESMClass:     esmClass,
-			SourceAddr:   sourceAddr,
-			DestAddr:     destAddr,
-			EnqueuedAt:   time.Now(),
-		})
-	}
-
-	// Grace period expired or engine was never connected.
-	// DLRs: always buffer — never round-robin to a different engine.
-	// MO: try round-robin fallback.
-	if !isDLR {
-		fallbackID := r.server.RoundRobinConnID()
-		if fallbackID != "" {
-			_, err = r.server.DeliverToConn(fallbackID, body)
-			if err == nil {
-				r.logger.Debug("MO delivered via round-robin fallback",
-					zap.String("original_conn", connID),
-					zap.String("fallback_conn", fallbackID),
-				)
-				return true, nil
-			}
-		}
-	}
-
-	// Buffer for retry.
-	if isDLR {
-		r.logger.Debug("DLR buffered — target engine disconnected, no round-robin",
-			zap.String("conn_id", connID),
-		)
-	} else {
-		r.logger.Debug("no engines available, buffering",
-			zap.String("conn_id", connID),
-		)
-	}
-	return false, keep(&PendingDeliver{
-		TargetConnID: connID,
-		MSISDN:       msisdn,
-		PDUBody:      body,
-		ESMClass:     esmClass,
-		SourceAddr:   sourceAddr,
-		DestAddr:     destAddr,
-		EnqueuedAt:   time.Now(),
 	})
+	return delivered.Load(), err
 }
 
 // RunMetricsUpdater periodically updates gauge metrics.
@@ -1209,21 +1109,22 @@ func (r *Router) sendFinalReceipt(p *PendingSubmit, f finalReceipt) {
 
 	body := append(receiptBody(p, []byte(receipt)), f.TLVs.Encode()...)
 
-	delivered, _ := r.deliverWithGrace(connID, body, destAddr, 0x04, destAddr, sourceAddr, fmt.Sprintf("synth-%s", gwMsgID), true)
-
-	if delivered {
+	pd := &PendingDeliver{MSISDN: destAddr, PDUBody: body, ESMClass: 0x04, SourceAddr: destAddr, DestAddr: sourceAddr}
+	err := r.sendNorth(connID, "synth-"+gwMsgID, pd, false, handover, func(delivered bool) {
+		outcome := "delivered"
+		if !delivered {
+			outcome = "buffered"
+		}
 		r.logger.Info("synthetic DLR sent",
 			zap.String("status", f.Stat),
 			zap.String("gw_msg_id", gwMsgID),
 			zap.String("conn_id", connID),
 			zap.String("dest", destAddr),
+			zap.String("outcome", outcome),
 		)
-	} else {
-		r.logger.Warn("synthetic DLR buffered (engine unavailable)",
-			zap.String("status", f.Stat),
-			zap.String("gw_msg_id", gwMsgID),
-			zap.String("conn_id", connID),
-		)
+	})
+	if err != nil {
+		r.logger.Error("cannot store a receipt", zap.String("gw_msg_id", gwMsgID), zap.Error(err))
 	}
 
 	// Clean up correlation — this message is done.
