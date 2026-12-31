@@ -28,10 +28,7 @@ type Connection struct {
 	createdAt time.Time
 	logger    *zap.Logger
 
-	// pendingDelivers tracks outstanding deliver_sm sent to this engine,
-	// keyed by sequence number. The channel is signalled when deliver_sm_resp
-	// is received.
-	pendingDelivers sync.Map // uint32 → chan uint32 (status code)
+	unanswered unanswered // deliver_sm without an answer (deliver.go)
 
 	// Activity tracking for stale connection detection.
 	lastActivity atomic.Int64 // Unix nanoseconds of last PDU received
@@ -332,7 +329,7 @@ func (c *Connection) SendSubmitSMResp(seqNum uint32, status uint32, messageID st
 }
 
 // SendDeliverSM sends a deliver_sm to the engine and returns the sequence
-// number used. The caller can wait for the ACK via WaitDeliverResp.
+// number used. Nobody waits for its answer.
 func (c *Connection) SendDeliverSM(body []byte) (uint32, error) {
 	seq := c.seqNum.Add(1)
 	pdu := &smpp.PDU{
@@ -347,26 +344,9 @@ func (c *Connection) SendDeliverSM(body []byte) (uint32, error) {
 	return seq, nil
 }
 
-// RegisterDeliverWait creates a channel that will receive the deliver_sm_resp
-// status for the given sequence number.
-func (c *Connection) RegisterDeliverWait(seqNum uint32) chan uint32 {
-	ch := make(chan uint32, 1)
-	c.pendingDelivers.Store(seqNum, ch)
-	return ch
-}
-
-// ResolveDeliverResp signals a pending deliver_sm_resp wait.
-func (c *Connection) ResolveDeliverResp(seqNum uint32, status uint32) {
-	if v, ok := c.pendingDelivers.LoadAndDelete(seqNum); ok {
-		ch := v.(chan uint32)
-		ch <- status
-	}
-}
-
 // WritePDU encodes and writes a PDU to the engine, serialized via mutex. An
 // engine that does not read for writeWait loses its session: part of the PDU
-// may be on the wire, and the writer (a receipt worker of a southbound session,
-// for one) must not wait for it forever.
+// may be on the wire, and the writer must not wait for it forever.
 func (c *Connection) WritePDU(pdu *smpp.PDU) error {
 	data := smpp.EncodePDU(pdu)
 	c.writeMu.Lock()

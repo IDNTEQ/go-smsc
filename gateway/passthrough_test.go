@@ -340,7 +340,7 @@ func TestOwnReceiptAddresses(t *testing.T) {
 	r := NewRouter(store, newTestMetrics(), Config{ReconnectGraceSec: 60}, zaptest.NewLogger(t))
 	r.SetServer(NewServer(Config{}, nil, newTestMetrics(), r.logger))
 	r.giveUp(p, "UNKNOWN", nil, "test")
-	stored, err := store.StoredDelivers(time.Hour, func(*storedDeliver) bool { return true })
+	stored, err := store.StoredDelivers(time.Hour, func() bool { return true }, func(*storedDeliver) bool { return true })
 	if err != nil || len(stored) != 1 {
 		t.Fatalf("stored %v, %v", stored, err)
 	}

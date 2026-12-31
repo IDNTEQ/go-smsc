@@ -31,6 +31,8 @@ type nextHop struct {
 	mu    sync.Mutex
 	got   map[string]int // submit_sm by destination
 	delay time.Duration  // before the answer; negative: none
+
+	receipts bool // a receipt follows each answer, once
 }
 
 func newNextHop(t *testing.T, delay time.Duration) *nextHop {
@@ -76,7 +78,15 @@ func (h *nextHop) serve(c net.Conn) {
 			delay, id := h.delay, fmt.Sprintf("hop-%s-%d\x00", dest, h.got[dest])
 			h.mu.Unlock()
 			if delay >= 0 {
-				time.AfterFunc(delay, func() { reply(cmd, seq, []byte(id)) })
+				time.AfterFunc(delay, func() {
+					reply(cmd, seq, []byte(id))
+					if h.receipts {
+						text := "id:" + id[:len(id)-1] + " sub:001 dlvrd:001 submit date:0000000000 done date:0000000000 stat:DELIVRD err:000 text:"
+						mu.Lock()
+						defer mu.Unlock()
+						_, _ = c.Write(rawPDU(smpp.CmdDeliverSM, 0, seq, gateway.BuildDeliverSMBody(dest, "OTA", 0x04, []byte(text))))
+					}
+				})
 			}
 		case smpp.CmdEnquireLink, smpp.CmdUnbind:
 			reply(cmd, seq, nil)
@@ -136,7 +146,7 @@ func (p *gatewayProcess) bind(id string) *rawClient {
 		t.Fatalf("%v\n%s", err, p.log())
 	}
 	t.Cleanup(func() { _ = c.Close() })
-	rc := &rawClient{t: t, c: c, answers: make(chan uint32, 1000), receipts: make(chan string, 1000)}
+	rc := &rawClient{t: t, c: c, answers: make(chan uint32, 1000), receipts: make(chan string, 5000)}
 	rc.send(smpp.CmdBindTransceiver, []byte(id+"\x00pw-"+id+"\x00\x00\x34\x00\x00\x00"))
 	if _, status, _, _, err := readRawPDU(c); err != nil || status != 0 {
 		t.Fatalf("bind %s: 0x%X %v", id, status, err)

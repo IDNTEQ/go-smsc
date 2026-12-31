@@ -398,8 +398,8 @@ version is set; the error names all of them at once, without their values.
 | `GW_CLEANUP_INTERVAL_MIN` | `5` | How often older ones are deleted |
 | `GW_BIND_FAIL_LIMIT` | `10` | Failed northbound binds (wrong password, unknown account) from one address before its binds are refused with `ESME_RBINDFAIL` and the connection closed, until the window ends; 0 = no limit. IPv6 counts per /64. Counted in `smscgw_bind_refused_total` (`reason` auth or limited) |
 | `GW_BIND_FAIL_WINDOW` | `1m` | Window of `GW_BIND_FAIL_LIMIT` |
-| `GW_ENQUIRE_LINK_SEC` | `30` | Keep-alive interval for client connections |
-| `GW_IDLE_TIMEOUT_SEC` | `120` | Close idle connections after this |
+| `GW_ENQUIRE_LINK_SEC` | `15` | Seconds between two `enquire_link` to a client ([why](docs/tuning.md#keep-alive)) |
+| `GW_IDLE_TIMEOUT_SEC` | `75` | Close a client connection after this many seconds without a PDU from it |
 | `GW_DRAIN_TIMEOUT_SEC` | `60` | How long a stop waits for messages that are with a next hop ([stopping](#stopping)). Docker and systemd must wait 15 s longer |
 | `GW_DEVICE_ADDR` | | Device listener address(es), comma-separated (empty = off) |
 | `GW_DEVICE_TLS_CERT`, `GW_DEVICE_TLS_KEY` | | Device listener TLS |

@@ -3,7 +3,6 @@ package gateway
 import (
 	"context"
 	"errors"
-	"maps"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -17,18 +16,19 @@ import (
 // RunRetryLoop tries them again. Each client has its own turn: one that is away
 // or does not answer does not hold up what waits for the others.
 
-// receiptWindow is how many receipts and MO of one southbound connection, or
-// from the store for one client, can wait for the client's answer at the same
-// time. Each waits a round trip: 100 and 20 ms are 5,000 per second.
-const receiptWindow = 100
+// passPatience is how long a pass waits for the next answer of its client. What
+// has none by then is waited for in the background (settle).
+const passPatience = time.Second
 
 type redelivery struct {
 	batch int           // messages per client and pass
-	again chan struct{} // a client took a whole batch: there may be more
+	again chan struct{} // there may be more to send now
 
-	mu   sync.Mutex
-	busy map[string]bool // clients with a pass running
-	sent map[string]bool // store keys of the entries in those passes
+	mu      sync.Mutex
+	busy    map[string]bool // clients with a pass running; true: more came for them meanwhile
+	claimed map[string]bool // store keys of what a client has and has not answered
+	left    map[string]bool // clients that had no room for what is stored
+	soon    bool            // a poke is coming
 }
 
 func (q *redelivery) init(batch int) {
@@ -36,7 +36,54 @@ func (q *redelivery) init(batch int) {
 		batch = 200
 	}
 	q.batch, q.again = batch, make(chan struct{}, 1)
-	q.busy, q.sent = map[string]bool{}, map[string]bool{}
+	q.busy, q.claimed, q.left = map[string]bool{}, map[string]bool{}, map[string]bool{}
+}
+
+// claim takes a stored message for one session; false if one has it already.
+func (q *redelivery) claim(key string) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.claimed[key] {
+		return false
+	}
+	q.claimed[key] = true
+	return true
+}
+
+func (q *redelivery) release(key string) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	delete(q.claimed, key)
+}
+
+// leftOver notes that a client has something stored because it had no room.
+func (q *redelivery) leftOver(client string) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.left[client] = true
+}
+
+func (q *redelivery) hasLeftOver(client string) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.left[client]
+}
+
+// pokeSoon starts a pass shortly. Each pass reads the whole queue, so not every
+// answer can start one.
+func (q *redelivery) pokeSoon() {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.soon {
+		return
+	}
+	q.soon = true
+	time.AfterFunc(200*time.Millisecond, func() {
+		q.mu.Lock()
+		q.soon = false
+		q.mu.Unlock()
+		q.poke()
+	})
 }
 
 // poke starts the next pass now instead of at the next interval.
@@ -55,11 +102,14 @@ func (r *Router) RunRetryLoop(ctx context.Context, interval, maxAge time.Duratio
 	for {
 		select {
 		case <-ticker.C:
+			r.redeliverStored(maxAge)
 		case <-r.redelivery.again:
+			if clients := r.waitingClients(); len(clients) > 0 {
+				r.startPasses(maxAge, clients)
+			}
 		case <-ctx.Done():
 			return
 		}
-		r.redeliverStored(maxAge)
 	}
 }
 
@@ -79,30 +129,64 @@ func (r *Router) deliverTarget(p *PendingDeliver) string {
 	return r.server.RoundRobinConnID()
 }
 
+// waitingClients returns how much is stored for each client that can receive and
+// has no pass running.
+func (r *Router) waitingClients() map[string]int {
+	stored := r.store.receiptQueues()
+	q := &r.redelivery
+	for client := range stored {
+		if !r.server.canReceive(client) {
+			delete(stored, client)
+			continue
+		}
+		q.mu.Lock()
+		if _, busy := q.busy[client]; busy {
+			q.busy[client] = true
+			delete(stored, client)
+		}
+		q.mu.Unlock()
+	}
+	return stored
+}
+
 // redeliverStored starts a pass for every client that can take something and
-// has none running.
-func (r *Router) redeliverStored(maxAge time.Duration) {
+// has none running. It reads the whole queue.
+func (r *Router) redeliverStored(maxAge time.Duration) { r.startPasses(maxAge, nil) }
+
+// startPasses reads the queue until there is a batch, or all there is, for each
+// of clients; to the end if that is nil.
+func (r *Router) startPasses(maxAge time.Duration, clients map[string]int) {
 	if r.store == nil || r.store.PendingRetryCount() == 0 || !r.beginDelivery() {
 		return
 	}
 	defer r.deliveries.Done()
 	q := &r.redelivery
-	// The clients with a pass running, as of now: the scan sees the store as it
-	// is when it starts, also what such a pass delivers and removes meanwhile.
-	q.mu.Lock()
-	busy, sent := maps.Clone(q.busy), maps.Clone(q.sent)
-	q.mu.Unlock()
 	due := map[string]int{}
 	target := map[*storedDeliver]string{}
-	list, err := r.store.StoredDelivers(maxAge, func(d *storedDeliver) bool {
-		if sent[d.key] { // an MO on its way to one client must not go to another
-			return false
+	toEnd := clients == nil
+	more := func() bool { return toEnd || len(clients) > 0 }
+	list, err := r.store.StoredDelivers(maxAge, more, func(d *storedDeliver) bool {
+		if n, ok := clients[d.TargetConnID]; ok {
+			if clients[d.TargetConnID] = n - 1; n <= 1 {
+				delete(clients, d.TargetConnID)
+			}
 		}
 		to := r.deliverTarget(&d.PendingDeliver)
-		if to == "" || busy[to] || due[to] >= q.batch {
+		if to == "" || due[to] >= q.batch {
 			return false
 		}
-		due[to]++
+		q.mu.Lock()
+		taken := q.claimed[d.key]
+		if _, busy := q.busy[to]; busy && !taken {
+			q.busy[to], taken = true, true
+		}
+		q.mu.Unlock()
+		if taken {
+			return false
+		}
+		if due[to]++; due[to] == q.batch {
+			delete(clients, to)
+		}
 		target[d] = to
 		return true
 	})
@@ -119,20 +203,19 @@ func (r *Router) redeliverStored(maxAge time.Duration) {
 			return
 		}
 		q.mu.Lock()
-		q.busy[to] = true
-		for _, d := range batch {
-			q.sent[d.key] = true
-		}
+		q.busy[to] = false
+		delete(q.left, to)
 		q.mu.Unlock()
 		go func() {
 			defer r.deliveries.Done()
 			more := r.redeliver(to, batch)
 			q.mu.Lock()
+			missed := q.busy[to]
 			delete(q.busy, to)
-			for _, d := range batch {
-				delete(q.sent, d.key)
-			}
 			q.mu.Unlock()
+			if missed {
+				q.pokeSoon()
+			}
 			if more && len(batch) == q.batch {
 				q.poke()
 			}
@@ -140,34 +223,66 @@ func (r *Router) redeliverStored(maxAge time.Duration) {
 	}
 }
 
-// redeliver sends stored messages to a client, up to receiptWindow at the same
-// time, and returns whether the client keeps taking them. One that it refuses
-// stays for the next pass. When the client does not answer or says that it gets
-// too many, no more are started.
+// redeliver sends stored messages to a client as its sessions have room, and
+// returns whether the client keeps taking them. One that it refuses stays for
+// the next pass. When the client says that it gets too many, or has no room for
+// passPatience, no more are sent.
 func (r *Router) redeliver(to string, batch []*storedDeliver) bool {
-	var took, failed atomic.Bool
-	var wg sync.WaitGroup
-	slots := make(chan struct{}, receiptWindow)
+	q := &r.redelivery
+	var took, full atomic.Bool
+	waiting, answered := 0, make(chan struct{}, len(batch))
+	patience := time.NewTimer(passPatience)
+	defer patience.Stop()
+	next := func() bool { // waits for an answer
+		patience.Reset(passPatience)
+		select {
+		case <-answered:
+			waiting--
+			return true
+		case <-patience.C:
+			return false
+		}
+	}
 	for _, d := range batch {
-		slots <- struct{}{}
-		if failed.Load() {
+		// The list can be older than an answer: look again once it is claimed.
+		if !q.claim(d.key) {
+			continue
+		}
+		if there, err := r.store.HasDeliver(d); err != nil || !there {
+			q.release(d.key)
+			continue
+		}
+		send := func() (*sentDeliver, error) {
+			return r.server.deliver(to, d.PDUBody, false, func() { r.dropDelivered(d) })
+		}
+		sent, err := send()
+		for errors.Is(err, errNoRoom) && waiting > 0 && !full.Load() && next() {
+			sent, err = send()
+		}
+		if err != nil {
+			q.release(d.key)
+			q.leftOver(to)
 			break
 		}
-		wg.Go(func() {
-			defer func() { <-slots }()
-			if _, err := r.server.DeliverToConn(to, d.PDUBody); err != nil {
-				var nack *deliverNack
-				if !errors.As(err, &nack) || nack.status == smpp.StatusThrottled || nack.status == smpp.StatusMsgQFull {
-					failed.Store(true)
-				}
-				return
+		waiting++
+		r.answers.begin()
+		go func() {
+			defer r.answers.end()
+			err := <-sent.result
+			var nack *deliverNack
+			if err == nil {
+				took.Store(true)
+			} else if errors.As(err, &nack) && (nack.status == smpp.StatusThrottled || nack.status == smpp.StatusMsgQFull) {
+				full.Store(true)
 			}
-			if err := r.store.DropDeliver(d); err != nil {
-				r.logger.Error("cannot remove a delivered receipt from the store", zap.Error(err))
-			}
-			took.Store(true)
-		})
+			r.settle(to, d, err)
+			answered <- struct{}{}
+		}()
+		if full.Load() {
+			break
+		}
 	}
-	wg.Wait()
-	return took.Load() && !failed.Load()
+	for waiting > 0 && next() {
+	}
+	return took.Load() && !full.Load()
 }

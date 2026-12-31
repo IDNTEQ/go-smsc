@@ -121,7 +121,7 @@ func (r *Router) awaitReceipts(limit <-chan time.Time, enough <-chan struct{}) {
 			return true
 		})
 		if due == 0 {
-			return
+			break
 		}
 		select {
 		case <-tick.C:
@@ -131,6 +131,15 @@ func (r *Router) awaitReceipts(limit <-chan time.Time, enough <-chan struct{}) {
 		}
 		r.logger.Warn("not waiting any longer for receipts of delivered messages", zap.Int("messages", due))
 		return
+	}
+	// What the clients got but have not answered is stored, and would come twice.
+	grace := time.NewTimer(receiptGrace)
+	defer grace.Stop()
+	select {
+	case <-r.answers.idle():
+	case <-grace.C:
+	case <-limit:
+	case <-enough:
 	}
 }
 

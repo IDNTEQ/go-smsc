@@ -240,15 +240,19 @@ func (s *MessageStore) DeleteSubmit(smscMsgID string) error {
 	return nil
 }
 
+// retryKey is the key of a pending deliver. It sorts by time.
+func retryKey(id string, pending *PendingDeliver) string {
+	return fmt.Sprintf("retry:%020d:%s", pending.EnqueuedAt.UnixNano(), id)
+}
+
 // EnqueueRetry stores a pending deliver for later retry.
 func (s *MessageStore) EnqueueRetry(id string, pending *PendingDeliver) error {
 	data, err := json.Marshal(pending)
 	if err != nil {
 		return fmt.Errorf("marshal pending deliver: %w", err)
 	}
-	// Key sorts by time for ordered iteration
-	key := []byte(fmt.Sprintf("retry:%020d:%s", pending.EnqueuedAt.UnixNano(), id))
-	if err := s.db.Set(key, data, pebble.NoSync); err != nil {
+	defer s.unsynced.Store(true)
+	if err := s.db.Set([]byte(retryKey(id, pending)), data, pebble.NoSync); err != nil {
 		return err
 	}
 	s.retryCount.Add(1)
@@ -262,13 +266,18 @@ type storedDeliver struct {
 	PendingDeliver
 }
 
+var errEnough = errors.New("enough")
+
 // StoredDelivers returns the receipts and MO that take accepts, oldest first,
-// and removes those older than maxAge. The entries stay in the store until
-// DropDeliver.
-func (s *MessageStore) StoredDelivers(maxAge time.Duration, take func(*storedDeliver) bool) ([]*storedDeliver, error) {
+// and removes those older than maxAge. It reads on while more says so. The
+// entries stay in the store until DropDeliver.
+func (s *MessageStore) StoredDelivers(maxAge time.Duration, more func() bool, take func(*storedDeliver) bool) ([]*storedDeliver, error) {
 	stale := time.Now().Add(-maxAge)
 	var out, old []*storedDeliver
 	err := s.ScanPrefix("retry:", func(key string, data []byte) error {
+		if !more() {
+			return errEnough
+		}
 		d := &storedDeliver{key: key}
 		if err := json.Unmarshal(data, &d.PendingDeliver); err != nil {
 			return nil
@@ -281,12 +290,26 @@ func (s *MessageStore) StoredDelivers(maxAge time.Duration, take func(*storedDel
 		}
 		return nil
 	})
+	if errors.Is(err, errEnough) {
+		err = nil
+	}
 	for _, d := range old {
 		if err := s.DropDeliver(d); err != nil {
 			return out, err
 		}
 	}
 	return out, err
+}
+
+// HasDeliver reports whether an entry of StoredDelivers is still there.
+func (s *MessageStore) HasDeliver(d *storedDeliver) (bool, error) {
+	_, closer, err := s.db.Get([]byte(d.key))
+	if errors.Is(err, pebble.ErrNotFound) {
+		return false, nil
+	} else if err != nil {
+		return false, err
+	}
+	return true, closer.Close()
 }
 
 // DropDeliver removes an entry of StoredDelivers. One that is gone already, for

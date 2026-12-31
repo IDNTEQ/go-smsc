@@ -506,7 +506,7 @@ func (pm *PoolManager) connect(ctx context.Context, cfg *SouthboundPoolConfig) (
 		Connections:      cfg.Connections,
 		WindowSize:       cfg.WindowSize,
 		MaxTPS:           cfg.maxTPS(),
-		DeliverWorkers:   receiptWindow,
+		DeliverWorkers:   100, // docs/tuning.md, "Settings",
 		DeliverQueueSize: 25000,
 		// A place in the window is free again when its answer times out (30 s
 		// unless set).

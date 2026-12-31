@@ -83,6 +83,19 @@ func (s *MessageStore) AccountQueues() []AccountQueue {
 	return out
 }
 
+// receiptQueues returns how many receipts and MO are stored per account.
+func (s *MessageStore) receiptQueues() map[string]int {
+	s.accounts.mu.Lock()
+	defer s.accounts.mu.Unlock()
+	out := map[string]int{}
+	for acct, c := range s.accounts.counts {
+		if n := c[queueReceipts]; n > 0 {
+			out[acct] = n
+		}
+	}
+	return out
+}
+
 // Paused reports whether the queue of the account is paused.
 func (s *MessageStore) Paused(account string) bool { return s.accounts.paused(account) }
 

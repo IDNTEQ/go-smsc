@@ -128,7 +128,7 @@ func TestDropDeliverTwice(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	list, err := store.StoredDelivers(time.Hour, func(*storedDeliver) bool { return true })
+	list, err := store.StoredDelivers(time.Hour, func() bool { return true }, func(*storedDeliver) bool { return true })
 	if err != nil || len(list) != 2 {
 		t.Fatalf("%d entries, %v", len(list), err)
 	}
