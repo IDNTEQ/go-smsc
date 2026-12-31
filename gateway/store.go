@@ -62,12 +62,12 @@ type PendingSubmit struct {
 	// then (waitThrottled).
 	ThrottledSince time.Time `json:"throttled_since,omitzero"`
 	// Only in an active record: how far the delivery has come.
-	Sent      bool          `json:"sent,omitempty"`        // the SMSC may have the message
-	SmscMsgID string        `json:"smsc_msg_id,omitempty"` // it was delivered
+	Sent      bool   `json:"sent,omitempty"`        // the SMSC may have the message
+	SmscMsgID string `json:"smsc_msg_id,omitempty"` // it was delivered
 	// ReceiptDue: it was delivered, and the receipt that its pool sends right
 	// behind the answer, only once, has not come yet (lost_receipts.go).
-	ReceiptDue bool `json:"receipt_due,omitempty"`
-	Final     *finalReceipt `json:"final,omitempty"`       // it was given up
+	ReceiptDue bool          `json:"receipt_due,omitempty"`
+	Final      *finalReceipt `json:"final,omitempty"` // it was given up
 	// Tried are the pools that said, in the current attempt, that they do not
 	// serve the destination (notServedError).
 	Tried map[string]bool `json:"tried,omitempty"`
@@ -364,6 +364,17 @@ func (s *MessageStore) RecordDelivery(p *PendingSubmit) error {
 func (s *MessageStore) EndDelivery(gwMsgID string) {
 	defer s.unsynced.Store(true)
 	_ = s.DeleteKey(string((&PendingSubmit{GwMsgID: gwMsgID}).activeKey()))
+}
+
+// DeliveryRecorded reports whether a message has a record of RecordDelivery.
+func (s *MessageStore) DeliveryRecorded(gwMsgID string) (bool, error) {
+	_, closer, err := s.db.Get((&PendingSubmit{GwMsgID: gwMsgID}).activeKey())
+	if errors.Is(err, pebble.ErrNotFound) {
+		return false, nil
+	} else if err != nil {
+		return false, err
+	}
+	return true, closer.Close()
 }
 
 // ActiveDeliveries returns the messages that were being delivered when the

@@ -689,12 +689,12 @@ func (r *Router) RecoverDeliveries() error {
 	// Side by side: each result is synced to the disk, and thousands one after
 	// the other would hold up the start for minutes.
 	var wg sync.WaitGroup
-	var lost []lostReceipt
+	var lost []*PendingSubmit
 	for _, p := range active {
 		if p.Final == nil && p.SmscMsgID != "" && p.ReceiptDue {
 			corr := &correlation{GwMsgID: p.GwMsgID, NorthConnID: p.ConnID, MSISDN: p.MSISDN, SubmittedAt: time.Now(), recovered: true}
 			r.gwCorrelation.Set(p.GwMsgID, corr)
-			lost = append(lost, lostReceipt{p, corr})
+			lost = append(lost, p)
 		}
 	}
 	var failed error

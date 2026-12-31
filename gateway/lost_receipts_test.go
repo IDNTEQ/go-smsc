@@ -52,6 +52,39 @@ func TestReceiptsLostInACrash(t *testing.T) {
 	}
 }
 
+// A receipt that cannot go north does not count as the client's receipt, and
+// one that is on its way north when the wait ends does.
+func TestLostReceiptClaims(t *testing.T) {
+	store := openTestStore(t)
+	r := NewRouter(store, newTestMetrics(), Config{}, store.logger)
+	r.lostReceiptWait = 200 * time.Millisecond
+	for _, id := range []string{"unusable", "on its way"} {
+		if err := store.SetMessageStatus(&MessageStatus{GwMsgID: id, Status: "accepted"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.RecordDelivery(&PendingSubmit{GwMsgID: id, ConnID: "rest-api", MSISDN: testDest, Sent: true,
+			SmscMsgID: "S-" + id, ReceiptDue: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r.lost.routing("on its way") // before the recovery: the pools connect first
+	if err := r.RecoverDeliveries(); err != nil {
+		t.Fatal(err)
+	}
+	corr, _ := r.smscCorrelation.Get("S-unusable")
+	if err := r.routeReceipt(&smpp.Deliver{ESMClass: 0x04, Body: []byte{1}}, time.Now(), "S-unusable", "DELIVRD", corr, false); err == nil {
+		t.Fatal("the receipt was usable")
+	}
+	stat := func(id string) string { st, _ := store.GetMessageStatus(id); return st.DLRStatus }
+	waitUntil(t, "an UNKNOWN receipt", func() bool { return stat("unusable") == "UNKNOWN" })
+	store.EndDelivery("on its way")
+	r.lost.routed("on its way")
+	r.StopDeliveries()
+	if s := stat("on its way"); s != "" {
+		t.Errorf("a second receipt %s", s)
+	}
+}
+
 // The record of a message lasts until its receipt is with the client, and not
 // for ever when a pool sends none.
 func TestReceiptDueRecordEnds(t *testing.T) {

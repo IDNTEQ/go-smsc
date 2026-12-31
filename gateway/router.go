@@ -30,10 +30,7 @@ type correlation struct {
 	// nanoseconds, until the receipt it still owes has come; 0 for none.
 	receiptDue atomic.Int64
 
-	// recovered: a stop or crash cut the wait for the receipt off. Either the
-	// receipt or endLostReceipts settles it, once.
-	recovered bool
-	settled   atomic.Bool
+	recovered bool // endLostReceipts ends the wait for the receipt
 }
 
 // Router is the core routing component of the SMSC Gateway.
@@ -91,7 +88,8 @@ type Router struct {
 	// Receipts that came before their submit's SMSC id was stored.
 	early            *earlyReceipts
 	earlyReceiptWait time.Duration
-	lostReceiptWait  time.Duration // lost_receipts.go
+	lostReceiptWait  time.Duration
+	lost             lostReceipts  // lost_receipts.go
 	releasing        chan struct{} // a slot per released receipt on its way north
 
 	// Accepted messages on their way to the lane of their next hop (lanes.go).
@@ -721,10 +719,11 @@ func (r *Router) receiptCorrelation(d *smpp.Deliver, smscID, status string, star
 // with the SMSC id replaced by the gateway id. later: it does not go out now
 // but waits in the store for the retry loops.
 func (r *Router) routeReceipt(d *smpp.Deliver, start time.Time, smscID, status string, corr *correlation, later bool) error {
-	if corr.recovered && !corr.settled.CompareAndSwap(false, true) {
+	if !r.lost.routing(corr.GwMsgID) {
 		r.dropUnknownReceipt(d, smscID, status, 0) // the client has its final receipt
 		return nil
 	}
+	defer r.lost.routed(corr.GwMsgID)
 	defer corr.receiptDue.Store(0)
 	sourceAddr, destAddr, esmClass := d.SourceAddr, d.DestAddr, d.ESMClass
 
