@@ -233,6 +233,7 @@ func (s *MessageStore) GetSubmit(smppMsgID string) (*SubmitRecord, error) {
 
 // DeleteSubmit removes a submit record keyed by SMSC message ID.
 func (s *MessageStore) DeleteSubmit(smscMsgID string) error {
+	defer s.unsynced.Store(true)
 	key := []byte("msg:" + smscMsgID)
 	if err := s.db.Delete(key, pebble.NoSync); err != nil {
 		return err
@@ -387,8 +388,13 @@ func (s *MessageStore) RecordDelivery(p *PendingSubmit) error {
 	return s.db.Set(p.activeKey(), data, opts)
 }
 
-// EndDelivery removes the record of RecordDelivery or DrainSubmitRetries.
+// EndDelivery removes the record of RecordDelivery or DrainSubmitRetries. The
+// removal waits for the disk, so it looks first: the record of a message that an
+// SMSC only accepted is long gone when the receipt comes.
 func (s *MessageStore) EndDelivery(gwMsgID string) {
+	if there, err := s.DeliveryRecorded(gwMsgID); err == nil && !there {
+		return
+	}
 	defer s.unsynced.Store(true)
 	_ = s.DeleteKey(string((&PendingSubmit{GwMsgID: gwMsgID}).activeKey()))
 }
@@ -973,6 +979,7 @@ func (s *MessageStore) SetLogHook(h func(prev string, e *MessageLogEntry)) { s.l
 // applies the updater function, and saves the entry back. An update that would
 // take the status back (statusRank) is left out.
 func (s *MessageStore) UpdateMessageLog(gwMsgID string, updater func(*MessageLogEntry)) error {
+	defer s.unsynced.Store(true)
 	defer s.lockRecord(gwMsgID).Unlock()
 	// Lookup the log key via secondary index.
 	idxKey := []byte("logidx:" + gwMsgID)

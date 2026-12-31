@@ -167,3 +167,44 @@ func TestReceiptDueRecordEnds(t *testing.T) {
 	}
 	g.router.smscCorrelation.Delete("D-2") // the cleanup waits for every correlation
 }
+
+// The receipt of a message that an SMSC only accepted ends a record that is
+// long gone: nothing is written, and the receipt does not wait for the disk.
+func TestStore_EndDeliveryWithoutRecord(t *testing.T) {
+	store := openTestStore(t)
+	p := &PendingSubmit{GwMsgID: "GW-1"}
+	if err := store.RecordDelivery(p); err != nil {
+		t.Fatal(err)
+	}
+	store.EndDelivery(p.GwMsgID)
+	if there, err := store.DeliveryRecorded(p.GwMsgID); err != nil || there {
+		t.Fatalf("still recorded: %v, %v", there, err)
+	}
+	for store.unsynced.Load() {
+		time.Sleep(time.Millisecond)
+	}
+	store.EndDelivery(p.GwMsgID)
+	if store.unsynced.Load() {
+		t.Error("ending it again wrote to the store")
+	}
+}
+
+// What a receipt changes goes to the disk by itself, also when no other
+// message comes after it.
+func TestStore_ReceiptIsSynced(t *testing.T) {
+	store := openTestStore(t)
+	for name, write := range map[string]func() error{
+		"DeleteSubmit":     func() error { return store.DeleteSubmit("S-1") },
+		"UpdateMessageLog": func() error { return store.UpdateMessageLog("GW-1", func(*MessageLogEntry) {}) },
+	} {
+		for store.unsynced.Load() {
+			time.Sleep(time.Millisecond)
+		}
+		if err := write(); err != nil {
+			t.Fatal(err)
+		}
+		if !store.unsynced.Load() {
+			t.Errorf("%s: nobody syncs it", name)
+		}
+	}
+}
