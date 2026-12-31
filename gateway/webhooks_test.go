@@ -323,9 +323,25 @@ func TestStopWithHangingTarget(t *testing.T) {
 	}
 }
 
-// Callbacks a gateway 0.5 was retrying go on. They say what the message status
-// says.
-func TestCallbacksOfVersion05(t *testing.T) {
+// Busy targets that use all requests there may be leave room for a new one.
+func TestNewTargetNextToBusyOnes(t *testing.T) {
+	r := webhookRouter(t, openTestStore(t))
+	r.webhooks.total = 4
+	busy, other := startCallbackTarget(t, http.StatusOK), startCallbackTarget(t, http.StatusOK)
+	busy.wait = 10 * time.Millisecond
+	for i := range 1000 {
+		receiptFor(t, r, fmt.Sprint("B", i), busy.URL, "DELIVRD")
+	}
+	receiptFor(t, r, "GW", other.URL, "DELIVRD")
+	waitUntil(t, "the callback", func() bool { _, got := other.counts(); return got == 1 })
+	if _, got := busy.counts(); got > 900 {
+		t.Errorf("only after %d of the busy target", got)
+	}
+}
+
+// Callbacks that earlier versions were sending again go on. A receipt says what
+// the message status says.
+func TestCallbacksOfEarlierVersions(t *testing.T) {
 	store := openTestStore(t)
 	target := startCallbackTarget(t, http.StatusOK)
 	old := map[string]any{"gw_msg_id": "GW-old", "callback_url": target.URL, "reference": "ref", "retries": 1, "next_attempt": time.Now().Add(time.Hour)}
@@ -337,11 +353,21 @@ func TestCallbacksOfVersion05(t *testing.T) {
 	if err := store.SetMessageStatus(&MessageStatus{GwMsgID: "GW-old", To: "491700000002", From: "SHOP", Status: "failed", DLRStatus: "EXPIRED"}); err != nil {
 		t.Fatal(err)
 	}
+	if err := store.SetJSON("mo-callback:1-1", map[string]any{"url": target.URL, "payload": MOCallbackPayload{Event: "mo", Body: "hello"}}); err != nil {
+		t.Fatal(err)
+	}
 	webhookRouter(t, store).webhooks.resume()
-	waitUntil(t, "the callback", func() bool { _, got := target.counts(); return got == 1 })
+	waitUntil(t, "the callbacks", func() bool { _, got := target.counts(); return got == 2 })
 	target.mu.Lock()
 	defer target.mu.Unlock()
-	if m := target.got[0]; m["status"] != "EXPIRED" || m["to"] != "491700000002" || m["reference"] != "ref" {
+	receipt, mo := target.got[0], target.got[1]
+	if receipt["event"] != "dlr" {
+		receipt, mo = mo, receipt
+	}
+	if mo["body"] != "hello" {
+		t.Errorf("MO %v", mo)
+	}
+	if m := receipt; m["status"] != "EXPIRED" || m["to"] != "491700000002" || m["reference"] != "ref" {
 		t.Errorf("callback %v", m)
 	}
 }

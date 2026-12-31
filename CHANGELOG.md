@@ -36,7 +36,7 @@
   Now every target has its own queue in the store ([docs/tuning.md](docs/tuning.md#slow-and-hanging-webhooks)).
 - A receipt callback that was being retried when the gateway stopped is no longer lost.
 - The message log shows the state of a receipt's callback: `callback` and `callback_reason`.
-- `smscgw_callbacks_waiting`. Callbacks that 0.5 was retrying are taken over.
+- `smscgw_callbacks_waiting`. Callbacks that an earlier version was sending again are taken over.
 - Library: `Router.RunCallbackRetryLoop` is gone. `RecoverDeliveries` starts what waited, `StopDeliveries` ends it.
 
 ### 5G service based SMS

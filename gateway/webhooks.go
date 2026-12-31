@@ -72,6 +72,7 @@ type webhooks struct {
 	logger  *zap.Logger
 	maxAge  time.Duration
 	pause   time.Duration
+	total   int
 	seq     func() uint64
 
 	ctx    context.Context // of the requests
@@ -81,7 +82,7 @@ type webhooks struct {
 	mu      sync.Mutex
 	targets map[string]*webhookTarget
 	flying  int              // requests now
-	blocked []*webhookTarget // wait for one of webhookTotal
+	blocked []*webhookTarget // wait for one of total
 	first   map[string]chan error
 	stopped bool
 	sending sync.WaitGroup
@@ -104,7 +105,7 @@ func newWebhooks(client *http.Client, store *MessageStore, metrics *Metrics, log
 	if maxAge <= 0 {
 		maxAge = time.Hour
 	}
-	w := &webhooks{client: client, store: store, metrics: metrics, logger: logger, maxAge: maxAge, pause: webhookPause, seq: seq,
+	w := &webhooks{client: client, store: store, metrics: metrics, logger: logger, maxAge: maxAge, pause: webhookPause, total: webhookTotal, seq: seq,
 		targets: map[string]*webhookTarget{}, first: map[string]chan error{}}
 	w.ctx, w.cancel = context.WithCancel(context.Background())
 	w.end = sync.OnceFunc(w.stop)
@@ -235,7 +236,7 @@ func (w *webhooks) pump(t *webhookTarget) {
 			w.wakeAt(t, t.paused)
 			return
 		}
-		if w.flying >= webhookTotal {
+		if w.flying >= w.total {
 			if !t.blocked {
 				t.blocked = true
 				w.blocked = append(w.blocked, t)
@@ -372,15 +373,16 @@ func (w *webhooks) send(t *webhookTarget, c *queuedCallback) {
 			w.expire(t, err)
 		}
 	}
-	w.pump(t)
-	w.forget(t)
-	for len(w.blocked) > 0 && w.flying < webhookTotal && !w.stopped {
+	// Those that wait for a free request come first, in turn; then this one.
+	for len(w.blocked) > 0 && w.flying < w.total && !w.stopped {
 		b := w.blocked[0]
 		w.blocked, b.blocked = w.blocked[1:], false
 		if w.targets[b.name] == b {
 			w.pump(b)
 		}
 	}
+	w.pump(t)
+	w.forget(t)
 }
 
 // expire gives up what is too old for a target that fails, without an attempt
@@ -508,9 +510,22 @@ func (s *MessageStore) replace(old []string, key string, v any) error {
 	return batch.Commit(pebble.NoSync)
 }
 
-// takeOver moves the receipt callbacks that a gateway up to 0.5 was retrying
-// ("callback-retry:") into the queue.
+// takeOver moves what earlier versions were sending again into the queue: MO
+// ("mo-callback:") and, up to 0.5, receipts ("callback-retry:").
 func (w *webhooks) takeOver() error {
+	if err := w.store.ScanPrefix("mo-callback:", func(key string, data []byte) error {
+		var mo struct {
+			URL     string          `json:"url"`
+			Payload json.RawMessage `json:"payload"`
+		}
+		if err := json.Unmarshal(data, &mo); err != nil {
+			return nil
+		}
+		c := &queuedCallback{URL: mo.URL, Payload: mo.Payload, Queued: time.Now()}
+		return w.store.replace([]string{key}, w.newKey(targetOf(c.URL), c.Queued), c)
+	}); err != nil {
+		return err
+	}
 	return w.store.ScanPrefix("callback-retry:", func(key string, data []byte) error {
 		var cb CallbackRecord
 		if err := json.Unmarshal(data, &cb); err != nil {
