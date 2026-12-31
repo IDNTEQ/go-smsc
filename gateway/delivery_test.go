@@ -32,6 +32,7 @@ type submitted struct {
 
 type answer struct {
 	wait   time.Duration // before the response
+	later  time.Duration // between the response and the receipt
 	status uint32
 	tlvs   smpp.TLVSet
 	silent bool // no response
@@ -117,6 +118,7 @@ func (s *deliveringSMSC) serve(c net.Conn) {
 				s.write(c, smpp.CmdSubmitSMResp, a.status, seq, append([]byte{0}, a.tlvs.Encode()...))
 			default:
 				s.write(c, smpp.CmdSubmitSMResp, 0, seq, append([]byte(id), 0))
+				time.Sleep(a.later)
 				s.write(c, smpp.CmdDeliverSM, 0, 1000+seq, receipt(dst, src, id, "DELIVRD", nil))
 			}
 		}

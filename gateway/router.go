@@ -25,6 +25,10 @@ type correlation struct {
 	NorthConnID string // Which engine submitted this
 	MSISDN      string // Destination MSISDN (for affinity)
 	SubmittedAt time.Time
+
+	// receiptDue is when a pool answered that the message was delivered, in Unix
+	// nanoseconds, until the receipt it still owes has come; 0 for none.
+	receiptDue atomic.Int64
 }
 
 // Router is the core routing component of the SMSC Gateway.
@@ -708,6 +712,7 @@ func (r *Router) receiptCorrelation(d *smpp.Deliver, smscID, status string, star
 // with the SMSC id replaced by the gateway id. later: it does not go out now
 // but waits in the store for the retry loops.
 func (r *Router) routeReceipt(d *smpp.Deliver, start time.Time, smscID, status string, corr *correlation, later bool) error {
+	defer corr.receiptDue.Store(0)
 	sourceAddr, destAddr, esmClass := d.SourceAddr, d.DestAddr, d.ESMClass
 
 	// Translate the message ID in the receipt from SMSC ID to gateway ID.

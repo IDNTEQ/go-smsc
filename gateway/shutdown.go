@@ -101,8 +101,41 @@ func (pm *PoolManager) StopSending() {
 	}
 }
 
+// receiptGrace is how long after the answer of a pool with
+// response_after_delivery its receipt can still be on the way.
+const receiptGrace = 3 * time.Second
+
+// awaitReceipts waits for the receipts that come right behind the last
+// answers. A protocol gateway has no store: a receipt that finds the
+// connection closed does not come again, and the client would never get one.
+func (r *Router) awaitReceipts(limit <-chan time.Time, enough <-chan struct{}) {
+	tick := time.NewTicker(20 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		due := 0
+		oldest := time.Now().Add(-receiptGrace).UnixNano()
+		r.smscCorrelation.Range(func(_ string, c *correlation) bool {
+			if c.receiptDue.Load() > oldest {
+				due++
+			}
+			return true
+		})
+		if due == 0 {
+			return
+		}
+		select {
+		case <-tick.C:
+			continue
+		case <-limit:
+		case <-enough:
+		}
+		r.logger.Warn("not waiting any longer for receipts of delivered messages", zap.Int("messages", due))
+		return
+	}
+}
+
 // Drain hands no more messages to the pools and waits until those with them
-// have their result, at most this long or until enough is closed. It returns
+// have their result and the receipt that follows it, at most this long or until enough is closed. It returns
 // false if some were left; it has logged which clients and pools they are for.
 // The others stay in the store. Close the pools afterwards.
 func (r *Router) Drain(atMost time.Duration, enough <-chan struct{}) bool {
@@ -125,6 +158,7 @@ func (r *Router) Drain(atMost time.Duration, enough <-chan struct{}) bool {
 	select {
 	case <-done:
 		r.logger.Info("nothing is with a pool any more")
+		r.awaitReceipts(limit.C, enough)
 		return true
 	case <-limit.C:
 		why = "at the limit"
