@@ -335,6 +335,40 @@ func TestStopDoesNotStartDeliveries(t *testing.T) {
 	}
 }
 
+// The gateway is killed between the answer of the next hop and its receipt,
+// which does not come again. After the restart the client gets an UNKNOWN one,
+// once, and the message is not sent again.
+func TestReceiptLostInACrash(t *testing.T) {
+	hop := newNextHop(t, 0)
+	p := newProcess(t, hop, 30, 100)
+	p.start()
+	a := p.bind("a")
+	for i := range 3 {
+		a.submit(fmt.Sprintf("49160000%02d", i))
+	}
+	waitUntil(t, "answered", func() bool { return strings.Count(p.log(), "submit forwarded") == 3 })
+	time.Sleep(200 * time.Millisecond) // on the disk
+	if err := p.cmd.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	<-p.exited
+	p.start()
+	a = p.bind("a")
+	waitUntil(t, "receipts", func() bool { return len(a.receipts) >= 3 })
+	time.Sleep(2 * time.Second)
+	if len(a.receipts) != 3 {
+		t.Fatalf("%d receipts", len(a.receipts))
+	}
+	for range 3 {
+		if stat := <-a.receipts; stat != "UNKNOWN" {
+			t.Fatalf("receipt %s", stat)
+		}
+	}
+	if n, copies := hop.count(); n != 3 || copies != 3 {
+		t.Fatalf("%d messages, %d copies", n, copies)
+	}
+}
+
 // A signal during the start ends it, also while a pool is connecting.
 func TestStopDuringTheStart(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0") // takes connections, never answers a bind

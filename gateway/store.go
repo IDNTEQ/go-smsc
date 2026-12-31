@@ -64,6 +64,9 @@ type PendingSubmit struct {
 	// Only in an active record: how far the delivery has come.
 	Sent      bool          `json:"sent,omitempty"`        // the SMSC may have the message
 	SmscMsgID string        `json:"smsc_msg_id,omitempty"` // it was delivered
+	// ReceiptDue: it was delivered, and the receipt that its pool sends right
+	// behind the answer, only once, has not come yet (lost_receipts.go).
+	ReceiptDue bool `json:"receipt_due,omitempty"`
 	Final     *finalReceipt `json:"final,omitempty"`       // it was given up
 	// Tried are the pools that said, in the current attempt, that they do not
 	// serve the destination (notServedError).
@@ -92,7 +95,7 @@ type PendingDeliver struct {
 //   - "submit-lane:{pool}:{due}:{id}"   -> PendingSubmit waiting for room at its next hop (lanes.go)
 //   - "submit-wait:{msisdn}:{id}"       -> key of a held message in the retry queue
 //   - "mo-callback:{received}-{n}"      -> pendingMOCallback (MO an HTTP target has not taken yet)
-//   - "submit-active:{id}"              -> PendingSubmit an accepted message that is not in the retry queue and has no result yet
+//   - "submit-active:{id}"              -> PendingSubmit an accepted message that is not in the retry queue and has no result yet, or whose pool still owes the receipt
 //
 // Counts are approximate; atomic counters track entry counts so
 // MessageCount()/PendingRetryCount() are O(1) instead of full prefix scans.

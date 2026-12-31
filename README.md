@@ -137,7 +137,8 @@ the next hops. Clients stay bound, so receipts and MO still reach them.
   pool with `response_after_delivery` their outcome is unknown: the client gets an `UNKNOWN` receipt and they are not sent
   again ([delivery retries](docs/delivery-retry.md)). A message for any other pool is sent again, as after any lost
   connection.
-- **A second signal** ends the wait and exits at once. Everything is in the store.
+- **A second signal** ends the wait and exits at once. Everything is in the store. If the receipt of a delivered message was
+  still on its way, the client gets an `UNKNOWN` one after the restart ([delivery retries](docs/delivery-retry.md#stop-and-crash)).
 
 After the wait the gateway needs up to 15 seconds to close everything, and it must not be killed before that:
 
