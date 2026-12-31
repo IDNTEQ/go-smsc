@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -220,8 +221,20 @@ func (r *Router) deliverSouth(sub Submitter, pol *DeliveryPolicy, p *PendingSubm
 		}
 	}
 	defer release()
-	_ = r.metrics.Stage.attempt(resp, err, !pol.ReceiptLater, path) // back-pressure is outcomeThrottled below
 	result, se := deliveryOutcome(resp, err)
+	if ns != nil && result == outcomePermanent {
+		if down := r.downPool(p); down != "" {
+			// The final word belongs to a pool that cannot be asked now.
+			alerted := r.endAttempt(p.MSISDN, start)
+			r.noSouth(pol, p, &noWay{"pool_down", fmt.Sprintf("pool %s does not serve the destination (%s) and pool %s is not connected",
+				p.Pool, ns.Reason, down)})
+			if alerted {
+				r.releaseHeld(p.MSISDN)
+			}
+			return
+		}
+	}
+	_ = r.metrics.Stage.attempt(resp, err, !pol.ReceiptLater, path) // back-pressure is outcomeThrottled below
 	if err != nil && result == outcomeTemporary && r.Stopping() {
 		r.endAttempt(p.MSISDN, start)
 		r.putBack(p)
@@ -487,6 +500,25 @@ func (r *Router) nextSouth(p *PendingSubmit, reason string) (Submitter, *Deliver
 		zap.String("gw_msg_id", p.GwMsgID), zap.String("dest", p.MSISDN),
 		zap.String("from", from), zap.String("to", via.Pool), zap.String("reason", reason))
 	return sub, r.poolManager.Policy(via.Pool), true
+}
+
+// downPool returns a pool of the message's route that was not asked in this
+// attempt because it is not connected, "" for none.
+func (r *Router) downPool(p *PendingSubmit) string {
+	if r.poolManager == nil || r.mtRoutes == nil {
+		return ""
+	}
+	route := r.mtRoutes.Match(p.MSISDN)
+	if route == nil {
+		return ""
+	}
+	known := r.poolManager.Names()
+	for _, rp := range route.Pools {
+		if !p.Tried[rp.Name] && slices.Contains(known, rp.Name) && !r.poolManager.Health(rp.Name).Healthy {
+			return rp.Name
+		}
+	}
+	return ""
 }
 
 // noWay says why a message cannot go south now.

@@ -40,7 +40,7 @@ type pathSubmitter interface {
 // notServedError is a response of a submitter that does not serve the
 // destination at all, e.g. the 5G module for a subscriber the UDM does not
 // know, or a network gateway pool with fallback_on: the router tries the route's next pool in the same attempt. Without
-// one it ends the attempt with the wrapped response.
+// one it ends the attempt with the wrapped response; with one that is not connected a permanent failure waits.
 type notServedError struct {
 	*smpp.StatusError
 	Reason string
