@@ -336,8 +336,8 @@ func TestStopDoesNotStartDeliveries(t *testing.T) {
 }
 
 // The gateway is killed between the answer of the next hop and its receipt,
-// which does not come again. After the restart the client gets an UNKNOWN one,
-// once, and the message is not sent again.
+// which does not come again. After the restart the client gets a DELIVRD one of
+// the gateway, once, and the message is not sent again.
 func TestReceiptLostInACrash(t *testing.T) {
 	hop := newNextHop(t, 0)
 	p := newProcess(t, hop, 30, 100)
@@ -360,7 +360,7 @@ func TestReceiptLostInACrash(t *testing.T) {
 		t.Fatalf("%d receipts", len(a.receipts))
 	}
 	for range 3 {
-		if stat := <-a.receipts; stat != "UNKNOWN" {
+		if stat := <-a.receipts; stat != "DELIVRD" {
 			t.Fatalf("receipt %s", stat)
 		}
 	}

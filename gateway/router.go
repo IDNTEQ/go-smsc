@@ -1162,20 +1162,27 @@ func (r *Router) sendUndelivered(p *PendingSubmit, reason string) {
 	r.sendFinalReceipt(p, finalReceipt{Stat: "UNDELIV", Err: "001", Reason: reason})
 }
 
-// sendFinalReceipt ends a message that was not delivered: log, REST status and
-// callback, or a receipt to the engine, under the gateway message id it
-// received in submit_sm_resp.
+// sendFinalReceipt ends a message for which no receipt of an SMSC comes: log,
+// REST status and callback, or a receipt to the engine, under the gateway
+// message id it received in submit_sm_resp.
 func (r *Router) sendFinalReceipt(p *PendingSubmit, f finalReceipt) {
 	connID, gwMsgID, destAddr, sourceAddr := p.ConnID, p.GwMsgID, p.MSISDN, p.SourceAddr
 	defer r.endDelivery(gwMsgID)
-	receipt := fmt.Sprintf("id:%s sub:001 dlvrd:000 submit date:0000000000 done date:0000000000 stat:%s err:%s text:", gwMsgID, f.Stat, f.Err)
+	status, dlvrd, done := "failed", "000", "0000000000"
+	if f.Stat == "DELIVRD" {
+		status, dlvrd = "delivered", "001"
+	}
+	if !f.Done.IsZero() {
+		done = f.Done.UTC().Format("0601021504")
+	}
+	receipt := fmt.Sprintf("id:%s sub:001 dlvrd:%s submit date:0000000000 done date:%s stat:%s err:%s text:", gwMsgID, dlvrd, done, f.Stat, f.Err)
 
 	r.metrics.SyntheticDLRTotal.Inc()
 
-	// Update message log to failed.
+	// Update message log.
 	if r.store != nil {
 		_ = r.store.UpdateMessageLog(gwMsgID, func(e *MessageLogEntry) {
-			e.Status = "failed"
+			e.Status = status
 			e.DLRStatus = f.Stat
 			e.Reason = f.Reason
 		})
@@ -1185,14 +1192,15 @@ func (r *Router) sendFinalReceipt(p *PendingSubmit, f finalReceipt) {
 	if connID == "rest-api" {
 		if r.store != nil {
 			_ = r.store.UpdateMessageStatus(gwMsgID, func(st *MessageStatus) {
-				st.Status = "failed"
+				st.Status = status
 				st.DLRStatus = f.Stat
 				st.Reason = f.Reason
 			})
 		}
 		r.deliverDLRCallback(gwMsgID, f.Stat, destAddr, sourceAddr, false)
 		r.gwCorrelation.Delete(gwMsgID)
-		r.logger.Info("synthetic failure DLR for REST submission",
+		r.logger.Info("synthetic DLR for REST submission",
+			zap.String("status", f.Stat),
 			zap.String("gw_msg_id", gwMsgID),
 			zap.String("dest", destAddr),
 		)
@@ -1204,13 +1212,15 @@ func (r *Router) sendFinalReceipt(p *PendingSubmit, f finalReceipt) {
 	delivered, _ := r.deliverWithGrace(connID, body, destAddr, 0x04, destAddr, sourceAddr, fmt.Sprintf("synth-%s", gwMsgID), true)
 
 	if delivered {
-		r.logger.Info("synthetic failure DLR sent",
+		r.logger.Info("synthetic DLR sent",
+			zap.String("status", f.Stat),
 			zap.String("gw_msg_id", gwMsgID),
 			zap.String("conn_id", connID),
 			zap.String("dest", destAddr),
 		)
 	} else {
-		r.logger.Warn("synthetic failure DLR buffered (engine unavailable)",
+		r.logger.Warn("synthetic DLR buffered (engine unavailable)",
+			zap.String("status", f.Stat),
 			zap.String("gw_msg_id", gwMsgID),
 			zap.String("conn_id", connID),
 		)

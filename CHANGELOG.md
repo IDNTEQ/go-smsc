@@ -9,8 +9,9 @@
   out after the restart. A second signal exits at once. Set Docker's stop timeout to 75 s.
 - A stop also waits for the receipts that follow the last results of a pool with `response_after_delivery`. Such a pool sends
   a receipt only once, so a client could miss the receipts of the last messages before a stop.
-- If the gateway is cut off between the answer of a pool with `response_after_delivery` and its receipt, the client gets an
-  `UNKNOWN` receipt 10 seconds after the restart, unless the pool's own still comes. Before, it got none.
+- If the gateway is cut off between the answer of a pool with `response_after_delivery` and its receipt, the client gets a
+  receipt from the gateway 10 seconds after the restart, unless the pool's own still comes. It is `DELIVRD`, as the pool had
+  answered. Before, the client got none.
 - Library: `Router.Drain`, `Router.InProgress` and `Server.StopAccepting`; `Server.Stop` no longer waits.
 
 ### Receipts

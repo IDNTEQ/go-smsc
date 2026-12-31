@@ -66,8 +66,11 @@ type PendingSubmit struct {
 	SmscMsgID string `json:"smsc_msg_id,omitempty"` // it was delivered
 	// ReceiptDue: it was delivered, and the receipt that its pool sends right
 	// behind the answer, only once, has not come yet (lost_receipts.go).
-	ReceiptDue bool          `json:"receipt_due,omitempty"`
-	Final      *finalReceipt `json:"final,omitempty"` // it was given up
+	ReceiptDue bool `json:"receipt_due,omitempty"`
+	// DeliveredAt is when the pool with response_after_delivery answered that
+	// the message was delivered.
+	DeliveredAt time.Time     `json:"delivered_at,omitzero"`
+	Final       *finalReceipt `json:"final,omitempty"` // it was given up
 	// Tried are the pools that said, in the current attempt, that they do not
 	// serve the destination (notServedError).
 	Tried map[string]bool `json:"tried,omitempty"`

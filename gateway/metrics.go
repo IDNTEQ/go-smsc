@@ -111,7 +111,7 @@ func NewMetrics(instance string) *Metrics {
 		}, []string{"filter"}),
 		SyntheticDLRTotal: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "smscgw_synthetic_dlr_total",
-			Help: "Total synthetic failure DLRs generated after exhausting retries",
+			Help: "Total receipts that the gateway made itself",
 		}),
 		DLRHeldTotal: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "smscgw_dlr_held_total",
