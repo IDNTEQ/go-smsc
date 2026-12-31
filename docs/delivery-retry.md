@@ -153,6 +153,16 @@ that was being delivered it depends on the pool:
 - Other pools send it again, as they do when a submit gets no answer. The SMSC can then have two
   copies.
 
+A pool with `response_after_delivery` sends the receipt of a delivered message right behind its answer, and only once. If
+the gateway stopped or crashed between the two, or before the client or the store had the receipt, it waits 10 seconds
+after the restart for the pool's own receipt. Then the client gets an `UNKNOWN` one, and a receipt that comes later still is
+dropped. The message is not sent again. Its `reason` says that the next hop had reported the delivery. After a crash in the
+moment in which a receipt was being handed over, the client can get a second one for the same message id. If a pool sends
+no receipts at all, this concerns only the messages of the last two minutes before the stop.
+
+Other pools are SMSCs: they keep a receipt that the gateway did not confirm and send it again, and it can come hours
+later. The gateway knows the message for `GW_MESSAGE_TTL_HOURS` (24) and sends no receipt of its own. SMPP has no time limit for receipts.
+
 The store is written to the disk every 10 ms. A crash can lose what was accepted in that time.
 
 ## Metrics

@@ -29,6 +29,8 @@ type correlation struct {
 	// receiptDue is when a pool answered that the message was delivered, in Unix
 	// nanoseconds, until the receipt it still owes has come; 0 for none.
 	receiptDue atomic.Int64
+
+	recovered bool // endLostReceipts ends the wait for the receipt
 }
 
 // Router is the core routing component of the SMSC Gateway.
@@ -86,6 +88,8 @@ type Router struct {
 	// Receipts that came before their submit's SMSC id was stored.
 	early            *earlyReceipts
 	earlyReceiptWait time.Duration
+	lostReceiptWait  time.Duration
+	lost             lostReceipts  // lost_receipts.go
 	releasing        chan struct{} // a slot per released receipt on its way north
 
 	// Accepted messages on their way to the lane of their next hop (lanes.go).
@@ -152,6 +156,7 @@ func NewRouter(store *MessageStore, metrics *Metrics, cfg Config, logger *zap.Lo
 		early:             newEarlyReceipts(),
 		releasing:         make(chan struct{}, maxReleasing),
 		earlyReceiptWait:  time.Duration(cfg.EarlyReceiptWaitMs) * time.Millisecond,
+		lostReceiptWait:   defaultLostReceiptWait,
 		rateLimitTPS:      cfg.RateLimitTPS,
 		maxSubmitRetries:  cfg.MaxSubmitRetries,
 		forwardCh:         make(chan forwardTask, queueSize),
@@ -616,7 +621,9 @@ func (r *Router) forwarded(corr *correlation, smscMsgID string, p *PendingSubmit
 			Payload:     p.RawBody,
 			SubmittedAt: corr.SubmittedAt,
 		})
-		r.store.EndDelivery(corr.GwMsgID)
+		if !p.ReceiptDue {
+			r.store.EndDelivery(corr.GwMsgID)
+		}
 
 		// Update durable status for REST query.
 		if corr.NorthConnID == "rest-api" {
@@ -712,6 +719,11 @@ func (r *Router) receiptCorrelation(d *smpp.Deliver, smscID, status string, star
 // with the SMSC id replaced by the gateway id. later: it does not go out now
 // but waits in the store for the retry loops.
 func (r *Router) routeReceipt(d *smpp.Deliver, start time.Time, smscID, status string, corr *correlation, later bool) error {
+	if !r.lost.routing(corr.GwMsgID) {
+		r.dropUnknownReceipt(d, smscID, status, 0) // the client has its final receipt
+		return nil
+	}
+	defer r.lost.routed(corr.GwMsgID)
 	defer corr.receiptDue.Store(0)
 	sourceAddr, destAddr, esmClass := d.SourceAddr, d.DestAddr, d.ESMClass
 
@@ -756,6 +768,7 @@ func (r *Router) routeReceipt(d *smpp.Deliver, start time.Time, smscID, status s
 		if r.store != nil {
 			_ = r.store.DeleteSubmit(smscID)
 		}
+		r.endDelivery(corr.GwMsgID)
 		r.metrics.DLRTotal.WithLabelValues(status, "true").Inc()
 		r.metrics.DeliverLatency.Observe(time.Since(start).Seconds())
 		r.logReceipt(smscID, status, corr, "callback")
@@ -765,12 +778,15 @@ func (r *Router) routeReceipt(d *smpp.Deliver, start time.Time, smscID, status s
 	// SMPP-originated submissions: deliver DLR back to engine via SMPP.
 	delivered := false
 	if later && r.store != nil {
-		if err := r.store.EnqueueRetry(corr.GwMsgID, &PendingDeliver{TargetConnID: connID, MSISDN: corr.MSISDN, PDUBody: body,
+		if err = r.store.EnqueueRetry(corr.GwMsgID, &PendingDeliver{TargetConnID: connID, MSISDN: corr.MSISDN, PDUBody: body,
 			ESMClass: esmClass, SourceAddr: sourceAddr, DestAddr: destAddr, EnqueuedAt: time.Now()}); err != nil {
 			r.logger.Error("cannot store a receipt", zap.String("gw_msg_id", corr.GwMsgID), zap.Error(err))
 		}
 	} else {
-		delivered, _ = r.deliverWithGrace(connID, body, corr.MSISDN, esmClass, sourceAddr, destAddr, corr.GwMsgID, true)
+		delivered, err = r.deliverWithGrace(connID, body, corr.MSISDN, esmClass, sourceAddr, destAddr, corr.GwMsgID, true)
+	}
+	if err == nil {
+		r.endDelivery(corr.GwMsgID) // the client or the store has the receipt
 	}
 
 	if delivered {
@@ -1020,6 +1036,7 @@ func (r *Router) CleanupCorrelations(ctx context.Context, maxAge time.Duration) 
 	for {
 		select {
 		case <-ticker.C:
+			r.stopAwaitingReceipts()
 			cutoff := time.Now().Add(-maxAge)
 
 			// Phase 1: collect expired keys.

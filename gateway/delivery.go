@@ -244,8 +244,11 @@ func (r *Router) deliverSouth(sub Submitter, pol *DeliveryPolicy, p *PendingSubm
 	if result == outcomeDelivered {
 		r.endAttempt(p.MSISDN, start)
 		sent.SmscMsgID = resp.MessageID
+		if sm, err := parseSubmitSM(p.RawBody); err == nil {
+			sent.ReceiptDue = !pol.ReceiptLater && wantsReceipt(sm.RegisteredDelivery, true)
+		}
 		_ = r.recordDelivery(&sent)
-		r.delivered(&sent, !pol.ReceiptLater)
+		r.delivered(&sent)
 		return
 	}
 
@@ -298,17 +301,14 @@ func (r *Router) deliverSouth(sub Submitter, pol *DeliveryPolicy, p *PendingSubm
 	}
 }
 
-// delivered handles the success of a message. receiptNow: the pool sends the
-// receipt right behind this answer, and only once.
-func (r *Router) delivered(p *PendingSubmit, receiptNow bool) {
+// delivered handles the success of a message.
+func (r *Router) delivered(p *PendingSubmit) {
 	corr, ok := r.gwCorrelation.Get(p.GwMsgID)
 	if !ok {
 		corr = &correlation{GwMsgID: p.GwMsgID, NorthConnID: p.ConnID, MSISDN: p.MSISDN, SubmittedAt: time.Now()}
 	}
-	if receiptNow {
-		if sm, err := parseSubmitSM(p.RawBody); err == nil && wantsReceipt(sm.RegisteredDelivery, true) {
-			corr.receiptDue.Store(time.Now().UnixNano())
-		}
+	if p.ReceiptDue {
+		corr.receiptDue.Store(time.Now().UnixNano())
 	}
 	r.forwarded(corr, p.SmscMsgID, p)
 }
@@ -682,12 +682,21 @@ func (r *Router) StopDeliveries() {
 // known it is reported, possibly for the second time. The outcome of any other
 // message that a delivery policy sent is unknown. Other pools do not record
 // that a message was sent: it is sent again, as after a submit without an
-// answer. Call it before the first message can arrive.
+// answer. A message whose receipt was on its way gets one a little later
+// (lost_receipts.go). Call it before the first message can arrive.
 func (r *Router) RecoverDeliveries() error {
 	active, err := r.store.ActiveDeliveries()
 	// Side by side: each result is synced to the disk, and thousands one after
 	// the other would hold up the start for minutes.
 	var wg sync.WaitGroup
+	var lost []*PendingSubmit
+	for _, p := range active {
+		if p.Final == nil && p.SmscMsgID != "" && p.ReceiptDue {
+			corr := &correlation{GwMsgID: p.GwMsgID, NorthConnID: p.ConnID, MSISDN: p.MSISDN, SubmittedAt: time.Now(), recovered: true}
+			r.gwCorrelation.Set(p.GwMsgID, corr)
+			lost = append(lost, p)
+		}
+	}
 	var failed error
 	var once sync.Once
 	slots := make(chan struct{}, recoverParallel)
@@ -701,6 +710,10 @@ func (r *Router) RecoverDeliveries() error {
 		})
 	}
 	wg.Wait()
+	if len(lost) > 0 {
+		r.logger.Warn("receipts were on their way when the gateway stopped", zap.Int("messages", len(lost)))
+		time.AfterFunc(r.lostReceiptWait, func() { r.endLostReceipts(lost) })
+	}
 	return cmp.Or(err, failed)
 }
 
@@ -712,7 +725,7 @@ func (r *Router) recoverDelivery(p *PendingSubmit) error {
 	case p.Final != nil:
 		r.sendFinalReceipt(p, *p.Final)
 	case p.SmscMsgID != "":
-		r.delivered(p, false)
+		r.delivered(p)
 	case p.Sent:
 		r.giveUp(p, "UNKNOWN", nil, "the SMSC gateway restarted during the delivery")
 	default:
