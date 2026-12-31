@@ -39,8 +39,8 @@ These decide the design. "Sent" means: a `submit_sm` or a 5G request may have le
 2. **An accepted message is not lost.** The client gets its `submit_sm_resp` when the message is on two servers. Today
    a crash can lose the last 10 ms.
 3. **Unknown is reported, not guessed.** A message that was sent and has no answer when its instance dies ends with an
-   `UNKNOWN` receipt. The application decides whether to send it again. The number is limited by the window: at most
-   `window_size` per connection of the lost instance.
+   `UNKNOWN` receipt. The application decides whether to send it again. The number is limited: per connection of the
+   lost instance at most two windows (`window_size`), one with the next hop and one whose answers are not stored yet.
 4. **A receipt can come twice, never not at all.** SMPP cannot ask a client whether it processed a `deliver_sm`. A client
    recognises a second receipt by the message id, as today.
 
@@ -117,6 +117,9 @@ The instance that accepts a message is its owner and sends it. No message takes 
 
 - Before sending: `UPDATE messages SET state = sent WHERE id = ANY(...) AND owner = me AND state = waiting RETURNING id`.
   Only what comes back is sent.
+- A place in the window is free again when the answer comes, not when it is stored, or small windows would wait for the
+  database. So an instance also counts what it marked as sent and has no stored result for, and marks nothing more at two
+  windows per connection. That is the limit for `UNKNOWN` after a crash, also when the database was slow or away before it.
 - An instance extends its claim every 3 seconds for 15 seconds, by the clock of the database. When the claim has ended,
   another instance removes the row in `instances` and takes over the messages in the same transaction: those that were
   not sent become free, those that were sent get their `UNKNOWN` or `DELIVRD` receipt.
@@ -270,7 +273,7 @@ into the new one. Waiting messages are not converted.
 
 With real processes, a real PostgreSQL pair and a next hop that counts copies per message. Each test ends with
 the same three checks: no message was sent twice, every accepted message has a final receipt, and the number of `UNKNOWN` is not
-above the windows of the lost instance.
+above two windows per connection of the lost instance.
 
 1. `kill -9` of one of two instances under load, 50 times at random moments.
 2. **Loss of a whole server**: one server with an instance and the primary database is cut off and never comes back. Its disk is not used again.
@@ -299,6 +302,6 @@ above the windows of the lost instance.
 | | Question | Proposal |
 |---|---|---|
 | D1 | Is PostgreSQL required for everybody, with Pebble gone? | Yes. Two stores would be the kind of double path we do not want |
-| D2 | An SMSC that accepts first and did not answer, because of a crash, a lost connection or a timeout: today the message is sent again and the SMSC may have it twice. Keep that? | No: `UNKNOWN` for all pools. One rule, never twice. The cost: such messages, at most `window_size` per crash and connection (10 by default), need a decision by the application |
+| D2 | An SMSC that accepts first and did not answer, because of a crash, a lost connection or a timeout: today the message is sent again and the SMSC may have it twice. Keep that? | No: `UNKNOWN` for all pools. One rule, never twice. The cost: such messages, at most two windows per crash and connection (20 by default), need a decision by the application |
 | D3 | Does a refused connection for up to 15 seconds after a crash matter, for a pool with a single permitted bind? | Keep 15 seconds. Shorter claims take over from instances that only paused |
 | D4 | Convert waiting messages from Pebble? | No: let the queue run empty before the move |
