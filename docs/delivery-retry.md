@@ -88,8 +88,10 @@ same route.
 
 Only failures of the lookup, before anything was sent to the handset, count. A failed delivery, an answer
 of the handset and an unknown outcome (a timeout, a broken connection, `command_status` 0x00000400)
-never move a message to another pool: the handset could get it twice. Without a next pool that is up the
-result stays what it was. `smscgw_path_fallback_total{from, to, reason}` counts the hand-overs, and a
+never move a message to another pool: the handset could get it twice. Without a next pool in
+the route the result stays what it was. If there is one but it is not connected (its gateway restarts, for example),
+nobody can say yet that the message cannot be delivered: it waits and is tried again every 30 seconds until its deadline,
+from the first pool on. `smscgw_path_fallback_total{from, to, reason}` counts the hand-overs, and a
 later attempt starts with the first pool again.
 
 Example: 4G over Diameter, MAP for subscribers that are only on 2G or 3G.

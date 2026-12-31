@@ -2,8 +2,10 @@ package gateway
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -135,6 +137,79 @@ func TestFallbackFromDiameterToMAP(t *testing.T) {
 			}
 			if v := testutil.ToFloat64(g.router.metrics.PathFallback.WithLabelValues("sb", "ss7", FallbackNotDiameter)); v != c.fallback {
 				t.Errorf("fallback counted %v", v)
+			}
+		})
+	}
+}
+
+// switchSubmitter is a next hop that is down until up is set.
+type switchSubmitter struct {
+	up   atomic.Bool
+	sent atomic.Int32
+}
+
+func (s *switchSubmitter) SubmitRaw([]byte) (*smpp.SubmitResponse, error) {
+	return &smpp.SubmitResponse{MessageID: fmt.Sprint("n", s.sent.Add(1))}, nil
+}
+func (s *switchSubmitter) ActiveConnections() int { return 1 }
+func (s *switchSubmitter) IsHealthy() bool        { return s.up.Load() }
+func (s *switchSubmitter) Close() error           { return nil }
+
+// The first pool does not know the subscriber and the second one is not
+// connected: the message waits and goes out when the second pool is back. With
+// no second pool in the route, or one that was removed, the failure is final.
+func TestFallbackWaitsForAPoolThatIsDown(t *testing.T) {
+	unknownUser := answer{status: smpp.StatusInvDstAdr, tlvs: failureCause(1, classPermanent, 6, 5001)}
+	for _, c := range []struct {
+		name  string
+		next  string // "down", "removed" or "" for no second pool in the route
+		waits bool
+	}{
+		{"next pool down", "down", true},
+		{"next pool removed", "removed", false},
+		{"no next pool", "", false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			dia := startDeliveringSMSC(t)
+			dia.plans[testDest] = []answer{unknownUser, unknownUser, unknownUser}
+			g := deliveryGateway(t, dia, SouthboundPoolConfig{Path: PathDiameter, FallbackOn: []string{FallbackUnknownUser}})
+			pools := []RoutePool{{Name: "sb"}}
+			if c.next != "" {
+				pools = append(pools, RoutePool{Name: "ss7"})
+			}
+			next := &switchSubmitter{}
+			if c.next == "down" {
+				if err := g.router.poolManager.AddPolicySubmitter("ss7", next, &DeliveryPolicy{MaxAge: time.Hour, RetrySchedule: []time.Duration{time.Hour}}, 1); err != nil {
+					t.Fatal(err)
+				}
+			}
+			g.router.SetMTRoutes([]*MTRoute{{Prefix: "*", Strategy: "failover", Pools: pools}})
+			id := g.submit(t, testDest)
+			if c.waits {
+				waitUntil(t, "the message is held", func() bool {
+					n, err := g.router.store.ReleaseSubmitRetries(testDest, time.Now().Add(time.Hour)) // later: it stays held
+					return err == nil && n == 1
+				})
+				if n := next.sent.Load(); n != 0 {
+					t.Fatalf("%d messages to a pool that is down", n)
+				}
+				next.up.Store(true)
+				if _, err := g.router.store.ReleaseSubmitRetries(testDest, time.Now()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if c.waits {
+				waitUntil(t, "the message goes over the second pool", func() bool { return next.sent.Load() == 1 })
+				if v := testutil.ToFloat64(g.router.metrics.SubmitTotal.WithLabelValues("failed_permanent")); v != 0 {
+					t.Errorf("counted %v permanent failures", v)
+				}
+				if got := g.collect(1, 200*time.Millisecond); len(got) != 0 {
+					t.Errorf("receipts %v", got) // the second pool has not sent one
+				}
+				return
+			}
+			if d := g.collect(1, 10*time.Second)[id]; d == nil || !strings.Contains(string(d.Payload), "stat:UNDELIV") {
+				t.Errorf("receipt %v, want UNDELIV", d)
 			}
 		})
 	}
