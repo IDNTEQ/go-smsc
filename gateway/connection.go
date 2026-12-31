@@ -21,8 +21,10 @@ type Connection struct {
 	SystemID  string
 	BindMode  smpp.BindMode // bind mode negotiated during bind
 	conn      net.Conn
-	writeMu   sync.Mutex
+	writeMu   sync.Mutex    // one write at a time
 	writeWait time.Duration // how long a write may take
+	nextMu    sync.Mutex
+	next      *writeGroup // PDUs for the next write, nil for none
 	bound     atomic.Bool
 	seqNum    atomic.Uint32
 	createdAt time.Time
@@ -344,19 +346,46 @@ func (c *Connection) SendDeliverSM(body []byte) (uint32, error) {
 	return seq, nil
 }
 
-// WritePDU encodes and writes a PDU to the engine, serialized via mutex. An
-// engine that does not read for writeWait loses its session: part of the PDU
+// writeGroup is what goes out in one write.
+type writeGroup struct {
+	data    []byte
+	written chan struct{} // closed when err is set
+	err     error
+}
+
+// WritePDU sends a PDU to the engine and returns when it is written. PDUs that
+// come during a write go out together in the next one, so that the reader of the
+// session, which answers each submit_sm, does not queue behind every receipt.
+// An engine that does not read for writeWait loses its session: part of the PDU
 // may be on the wire, and the writer must not wait for it forever.
 func (c *Connection) WritePDU(pdu *smpp.PDU) error {
 	data := smpp.EncodePDU(pdu)
+	c.nextMu.Lock()
+	g := c.next
+	first := g == nil
+	if first {
+		g = &writeGroup{written: make(chan struct{})}
+		c.next = g
+	}
+	g.data = append(g.data, data...)
+	c.nextMu.Unlock()
+	if !first {
+		<-g.written
+		return g.err
+	}
+
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
+	c.nextMu.Lock()
+	c.next = nil // complete
+	c.nextMu.Unlock()
 	_ = c.conn.SetWriteDeadline(time.Now().Add(c.writeWait))
-	_, err := c.conn.Write(data)
-	if err != nil {
+	_, g.err = c.conn.Write(g.data)
+	close(g.written)
+	if g.err != nil {
 		_ = c.conn.Close()
 	}
-	return err
+	return g.err
 }
 
 // Close closes the underlying TCP connection.

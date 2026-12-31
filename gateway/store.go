@@ -387,8 +387,13 @@ func (s *MessageStore) RecordDelivery(p *PendingSubmit) error {
 	return s.db.Set(p.activeKey(), data, opts)
 }
 
-// EndDelivery removes the record of RecordDelivery or DrainSubmitRetries.
+// EndDelivery removes the record of RecordDelivery or DrainSubmitRetries. The
+// removal waits for the disk, so it looks first: the record of a message that an
+// SMSC only accepted is long gone when the receipt comes.
 func (s *MessageStore) EndDelivery(gwMsgID string) {
+	if there, err := s.DeliveryRecorded(gwMsgID); err == nil && !there {
+		return
+	}
 	defer s.unsynced.Store(true)
 	_ = s.DeleteKey(string((&PendingSubmit{GwMsgID: gwMsgID}).activeKey()))
 }

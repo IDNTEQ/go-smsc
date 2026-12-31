@@ -28,6 +28,8 @@
 - The receipts go-smsc makes itself (`UNKNOWN`, `EXPIRED`, `DELETED`, a refused submit) had the addresses of the message the
   wrong way round. Now the source is the subscriber and the destination the sender, each with its TON and NPI, as SMPP
   asks and as in the receipts of an SMSC.
+- Receipts slow down the messages of a client less when the gateway is at its limit. PDUs that come during a write to a
+  client go out together in the next one, so the answer to a `submit_sm` no longer queues behind every receipt.
 
 ### HTTP callback queue
 

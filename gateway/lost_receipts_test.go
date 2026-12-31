@@ -167,3 +167,25 @@ func TestReceiptDueRecordEnds(t *testing.T) {
 	}
 	g.router.smscCorrelation.Delete("D-2") // the cleanup waits for every correlation
 }
+
+// The receipt of a message that an SMSC only accepted ends a record that is
+// long gone: nothing is written, and the receipt does not wait for the disk.
+func TestStore_EndDeliveryWithoutRecord(t *testing.T) {
+	store := openTestStore(t)
+	p := &PendingSubmit{GwMsgID: "GW-1"}
+	if err := store.RecordDelivery(p); err != nil {
+		t.Fatal(err)
+	}
+	store.EndDelivery(p.GwMsgID)
+	if there, err := store.DeliveryRecorded(p.GwMsgID); err != nil || there {
+		t.Fatalf("still recorded: %v, %v", there, err)
+	}
+	for store.unsynced.Load() {
+		time.Sleep(time.Millisecond)
+	}
+	before := store.db.Metrics().WAL.BytesIn
+	store.EndDelivery(p.GwMsgID)
+	if after := store.db.Metrics().WAL.BytesIn; after != before || store.unsynced.Load() {
+		t.Errorf("ending it again wrote %d bytes", after-before)
+	}
+}
