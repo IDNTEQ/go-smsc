@@ -97,7 +97,8 @@ type PendingDeliver struct {
 //   - "submit-retry:{due}:{id}"         -> PendingSubmit (southbound retry queue)
 //   - "submit-lane:{pool}:{due}:{id}"   -> PendingSubmit waiting for room at its next hop (lanes.go)
 //   - "submit-wait:{msisdn}:{id}"       -> key of a held message in the retry queue
-//   - "mo-callback:{received}-{n}"      -> pendingMOCallback (MO an HTTP target has not taken yet)
+//   - "callback:{id}"                   -> CallbackRecord, the callback URL of a message without a receipt yet
+//   - "webhook:{target}:{due}:{n}"      -> queuedCallback an HTTP target has not taken yet (webhooks.go)
 //   - "submit-active:{id}"              -> PendingSubmit an accepted message that is not in the retry queue and has no result yet, or whose pool still owes the receipt
 //
 // Counts are approximate; atomic counters track entry counts so
@@ -907,18 +908,23 @@ func (s *MessageStore) GetMessageStatus(gwMsgID string) (*MessageStatus, error) 
 
 // MessageLogEntry represents a logged message for search and tracking.
 type MessageLogEntry struct {
-	GwMsgID    string    `json:"gw_msg_id"`
-	SmscMsgID  string    `json:"smsc_msg_id,omitempty"`
-	ConnID     string    `json:"conn_id"`
-	SourceAddr string    `json:"source_addr"`
-	DestAddr   string    `json:"dest_addr"`
-	Status     string    `json:"status"` // accepted, forwarded, delivered, failed, rejected
-	DLRStatus  string    `json:"dlr_status,omitempty"`
-	Reason     string    `json:"reason,omitempty"` // why the last attempt failed, or why it was refused
-	Route      string    `json:"route,omitempty"`  // MT route prefix, once forwarded
-	Pool       string    `json:"pool,omitempty"`   // next-hop pool, once forwarded
-	CreatedAt  time.Time `json:"created_at"`
-	UpdatedAt  time.Time `json:"updated_at"`
+	GwMsgID    string `json:"gw_msg_id"`
+	SmscMsgID  string `json:"smsc_msg_id,omitempty"`
+	ConnID     string `json:"conn_id"`
+	SourceAddr string `json:"source_addr"`
+	DestAddr   string `json:"dest_addr"`
+	Status     string `json:"status"` // accepted, forwarded, delivered, failed, rejected
+	DLRStatus  string `json:"dlr_status,omitempty"`
+	Reason     string `json:"reason,omitempty"` // why the last attempt failed, or why it was refused
+	Route      string `json:"route,omitempty"`  // MT route prefix, once forwarded
+	Pool       string `json:"pool,omitempty"`   // next-hop pool, once forwarded
+	// Callback is the state of the receipt's HTTP callback: waiting,
+	// delivered or failed; "" without one. CallbackReason is why its last
+	// attempt failed.
+	Callback       string    `json:"callback,omitempty"`
+	CallbackReason string    `json:"callback_reason,omitempty"`
+	CreatedAt      time.Time `json:"created_at"`
+	UpdatedAt      time.Time `json:"updated_at"`
 }
 
 // MessageFilter specifies criteria for querying message logs.

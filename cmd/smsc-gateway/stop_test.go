@@ -32,7 +32,9 @@ type nextHop struct {
 	got   map[string]int // submit_sm by destination
 	delay time.Duration  // before the answer; negative: none
 
-	receipts bool // a receipt follows each answer, once
+	receipts bool     // a receipt follows each answer, once
+	held     []func() // the receipts, if hold is set
+	hold     bool
 }
 
 func newNextHop(t *testing.T, delay time.Duration) *nextHop {
@@ -82,9 +84,20 @@ func (h *nextHop) serve(c net.Conn) {
 					reply(cmd, seq, []byte(id))
 					if h.receipts {
 						text := "id:" + id[:len(id)-1] + " sub:001 dlvrd:001 submit date:0000000000 done date:0000000000 stat:DELIVRD err:000 text:"
-						mu.Lock()
-						defer mu.Unlock()
-						_, _ = c.Write(rawPDU(smpp.CmdDeliverSM, 0, seq, gateway.BuildDeliverSMBody(dest, "OTA", 0x04, []byte(text))))
+						send := func() {
+							mu.Lock()
+							defer mu.Unlock()
+							_, _ = c.Write(rawPDU(smpp.CmdDeliverSM, 0, seq, gateway.BuildDeliverSMBody(dest, "OTA", 0x04, []byte(text))))
+						}
+						h.mu.Lock()
+						hold := h.hold
+						if hold {
+							h.held = append(h.held, send)
+						}
+						h.mu.Unlock()
+						if !hold {
+							send()
+						}
 					}
 				})
 			}

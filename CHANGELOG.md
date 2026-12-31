@@ -29,6 +29,16 @@
   wrong way round. Now the source is the subscriber and the destination the sender, each with its TON and NPI, as SMPP
   asks and as in the receipts of an SMSC.
 
+### HTTP callback queue
+
+- A webhook that hangs or is slow no longer holds up receipts and MO messages of others. Each callback kept one of the 100
+  workers of a southbound connection for up to 10 seconds, and the retries of all receipts went out one after the other.
+  Now every target has its own queue in the store ([docs/tuning.md](docs/tuning.md#slow-and-hanging-webhooks)).
+- A receipt callback that was being retried when the gateway stopped is no longer lost.
+- The message log shows the state of a receipt's callback: `callback` and `callback_reason`.
+- `smscgw_callbacks_waiting`. Callbacks that 0.5 was retrying are taken over.
+- Library: `Router.RunCallbackRetryLoop` is gone. `RecoverDeliveries` starts what waited, `StopDeliveries` ends it.
+
 ### 5G service based SMS
 
 - go-smsc can be the SMS-GMSC and SMS-IWMSC of a 5G core (TS 23.540, Release 18): the built-in

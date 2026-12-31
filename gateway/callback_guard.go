@@ -256,8 +256,8 @@ func (p *CallbackPolicy) Client(timeout time.Duration) *http.Client {
 			return checked.DialContext(ctx, network, addr)
 		},
 		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          100,
-		MaxIdleConnsPerHost:   10,
+		MaxIdleConns:          200,
+		MaxIdleConnsPerHost:   webhookMax,
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   5 * time.Second,
 		ResponseHeaderTimeout: timeout,

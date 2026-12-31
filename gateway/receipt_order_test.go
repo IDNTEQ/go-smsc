@@ -5,8 +5,6 @@ import (
 	"context"
 	"fmt"
 	"net"
-	"net/http"
-	"net/http/httptest"
 	"sync"
 	"testing"
 	"time"
@@ -439,67 +437,29 @@ func TestExpiryDoesNotTakeInflightReceipt(t *testing.T) {
 	}
 }
 
-// TestReleasedReceiptDoesNotHoldTheForwardWorker: a client that is slow to take
-// a receipt released by its submit does not keep the forward worker from
-// sending the next message; with all release slots taken the receipt waits in
-// the store.
+// TestReleasedReceiptDoesNotHoldTheForwardWorker: with all release slots taken,
+// the forward worker still sends the next message, and a receipt released by its
+// submit waits in the store.
 func TestReleasedReceiptDoesNotHoldTheForwardWorker(t *testing.T) {
-	calls, unblock := make(chan string, 10), make(chan struct{})
-	hook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		calls <- req.URL.Path
-		<-unblock
-	}))
-	defer hook.Close()
-	defer close(unblock)
-	r := NewRouter(openTestStore(t), newTestMetrics(), Config{ForwardQueueSize: 10, CallbackAllow: []string{"127.0.0.1"}}, zaptest.NewLogger(t))
+	r := NewRouter(openTestStore(t), newTestMetrics(), Config{ForwardQueueSize: 10}, zaptest.NewLogger(t))
 	r.SetServer(NewServer(Config{}, nil, newTestMetrics(), zap.NewNop()))
 	t.Cleanup(r.StopDeliveries) // before the store closes
 	south := &overtakingSubmitter{router: r, status: "DELIVRD"}
 	routeAllTo(t, r, south)
-	sent := func() int { south.mu.Lock(); defer south.mu.Unlock(); return south.n }
-	send := func(id, conn string) {
-		if err := r.store.SetJSON("callback:"+id, &CallbackRecord{GwMsgID: id, CallbackURL: hook.URL + "/" + id}); err != nil {
-			t.Fatal(err)
-		}
-		r.enqueueForward(forwardTask{msg: &PendingSubmit{GwMsgID: id, ConnID: conn, MSISDN: "4917", SourceAddr: "1",
-			RawBody: BuildSubmitSMBody("1", "4917", []byte("hi")), EnqueuedAt: time.Now()}})
-	}
-	r.StartForwardWorkers(1)
-	send("GW-1", "rest-api")
-	if got := <-calls; got != "/GW-1" {
-		t.Fatalf("callback %s", got)
-	}
-	for range maxReleasing - 1 {
+	for range maxReleasing {
 		r.releasing <- struct{}{}
 	}
-	send("GW-2", "rest-api")
-	send("GW-3", "engine")
-	waitUntil(t, "messages behind the slow receipt sent", func() bool { return sent() == 3 })
-	waitUntil(t, "receipt for the engine in the store", func() bool { return r.store.PendingRetryCount() == 1 })
-	var cb CallbackRecord
-	waitUntil(t, "the callback in the store", func() bool {
-		return r.store.GetJSON("callback:GW-2", &cb) == nil && cb.Payload != nil
-	})
-	if err := r.store.GetJSON("callback:GW-2", &cb); err != nil || cb.Payload == nil || cb.Payload.Status != "DELIVRD" || cb.Retries != 0 {
-		t.Errorf("stored callback %+v, %v", cb, err)
+	r.StartForwardWorkers(1)
+	start := time.Now()
+	for i := range 5 {
+		r.enqueueForward(forwardTask{msg: &PendingSubmit{GwMsgID: fmt.Sprint("GW-", i), ConnID: "engine", MSISDN: "4917", SourceAddr: "1",
+			RawBody: BuildSubmitSMBody("1", "4917", []byte("hi")), EnqueuedAt: time.Now()}})
 	}
-	waitUntil(t, "the entry of the retry loop", func() bool {
-		n := 0
-		_ = r.store.ScanPrefix("callback-retry:", func(string, []byte) error { n++; return nil })
-		return n == 1
-	})
-	time.Sleep(20 * time.Millisecond) // it is due
-	var drain sync.WaitGroup
-	t.Cleanup(drain.Wait)
-	drain.Go(r.drainCallbackRetries)
-	select {
-	case got := <-calls:
-		if got != "/GW-2" {
-			t.Errorf("callback %s", got)
-		}
-	case <-time.After(5 * time.Second):
-		t.Error("the stored callback is not sent")
+	waitUntil(t, "messages behind the waiting receipt sent", func() bool { south.mu.Lock(); defer south.mu.Unlock(); return south.n == 5 })
+	if took := time.Since(start); took > releaseWait {
+		t.Errorf("after %s", took)
 	}
+	waitUntil(t, "the receipts in the store", func() bool { return r.store.PendingRetryCount() == 5 })
 }
 
 // TestRefusalsOfTwoSenders: refused submits of two senders to one handset. The

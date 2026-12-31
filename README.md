@@ -311,6 +311,18 @@ curl -X POST http://localhost:8080/api/v1/sms/batch \
 # 503: the callback hosts could not be looked up within 10 seconds; no message was accepted
 ```
 
+With a `callback_url` (per message or per batch) the receipt is sent there as a `POST`:
+
+```json
+{"event":"dlr","id":"GW-...","status":"DELIVRD","to":"+27821234567","from":"MyApp","reference":"...","timestamp":"..."}
+```
+
+Answer 2xx within 10 seconds, best before you process it. Anything else is an error, and the callback comes again after 5
+seconds, 30 seconds and 3 minutes, over a restart too. After the fourth failed attempt it is given up. A callback can come
+twice, so use the `id` to recognise it. The order is not guaranteed. The message log shows the state as `callback` (`waiting`,
+`delivered`, `failed`) and the last error as `callback_reason`. What a slow or hanging target means for the others is in
+[docs/tuning.md](docs/tuning.md#slow-and-hanging-webhooks).
+
 ### Device route
 
 A device is a desktop app that plays the phone for a SIM in a local card reader. It keeps one
@@ -390,7 +402,7 @@ version is set; the error names all of them at once, without their values.
 | `GW_SUBMIT_RETRY_INTERVAL_SEC` | `10` | Wait before a failed submit is sent again |
 | `GW_RETRY_INTERVAL_SEC` | `5` | How often receipts and MO waiting for a client are tried again |
 | `GW_RETRY_DRAIN_LIMIT` | `200` | How many of them per client and try. While a client takes them, the next ones follow at once |
-| `GW_MAX_RETRY_AGE_MIN` | `60` | How long they are kept. Also how long an MO is sent again to an HTTP target that does not take it |
+| `GW_MAX_RETRY_AGE_MIN` | `60` | How long they are kept. Also how long HTTP callbacks wait for a target that fails; an MO is sent again until then |
 | `GW_RECONNECT_GRACE_SEC` | `60` | How long an MO waits for its client to bind again before another client gets it |
 | `GW_REJECT_RECEIPT_WAIT_MS` | `3000` | After a permanent refusal: wait for the SMSC's failure receipt before the gateway makes one |
 | `GW_EARLY_RECEIPT_WAIT_MS` | `5000` | How long a receipt that overtook its `submit_sm_resp` is held |
