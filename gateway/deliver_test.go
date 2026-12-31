@@ -250,6 +250,29 @@ func TestMOWaitsForItsClient(t *testing.T) {
 	}
 }
 
+// MO without a client, and those of one that is away for good, follow each other
+// as fast as another client takes them, next to many receipts that must wait.
+func TestStoredMOForAnyClient(t *testing.T) {
+	g := startNorth(t, answerWait, "a:pw")
+	for i := range 3000 {
+		for _, pd := range []*PendingDeliver{{TargetConnID: "gone", ESMClass: 0x04}, {}, {TargetConnID: "gone"}} {
+			pd.EnqueuedAt, pd.PDUBody = time.Now(), BuildDeliverSMBody("1", "2", pd.ESMClass, fmt.Append(nil, pd.TargetConnID, i))
+			if err := g.store.EnqueueRetry(fmt.Sprint(pd.TargetConnID, pd.ESMClass, i), pd); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	a := g.bind("a").thaw(0)
+	start := time.Now()
+	waitUntil(t, "all MO", func() bool { n, _ := a.count(); return n == 6000 })
+	if took := time.Since(start); took > 8*time.Second { // 30 batches; one each interval is 30 s
+		t.Errorf("6000 MO took %s", took)
+	}
+	if n := g.store.PendingRetryCount(); n > 3000+sessionWindow {
+		t.Errorf("%d stored, want the 3000 receipts", n)
+	}
+}
+
 // A session that has missed an answer gets nothing before a sign of life, then
 // one deliver_sm at a time until it answers one.
 func TestSessionThatMissedAnAnswer(t *testing.T) {
@@ -269,7 +292,10 @@ func TestSessionThatMissedAnAnswer(t *testing.T) {
 	}
 	c.lastActivity.Store(time.Now().Add(time.Second).UnixNano())
 	probe := c.expect(false, time.Hour, nil)
-	if probe == nil || c.hasRoom() {
+	if probe == nil {
+		t.Fatal("no room after a sign of life")
+	}
+	if c.hasRoom() {
 		t.Error("not one at a time")
 	}
 	c.answered(probe.seq, smpp.StatusOK)

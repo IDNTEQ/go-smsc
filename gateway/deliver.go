@@ -261,7 +261,9 @@ func (f *follow) idle() <-chan struct{} {
 //
 // A receipt goes to the client that submitted the message and to no other. An
 // MO (mo) goes to another one when its own has been away for longer than
-// GW_RECONNECT_GRACE_SEC, or when it has none (connID is "").
+// GW_RECONNECT_GRACE_SEC, or when it has none (connID is ""). One without a
+// client of its own stays so in the store: if the first one does not answer, any
+// other may have it.
 func (r *Router) sendNorth(connID, id string, pd *PendingDeliver, mo bool, wait time.Duration, then func(delivered bool)) error {
 	pd.TargetConnID, pd.EnqueuedAt = connID, time.Now()
 	stored := &storedDeliver{key: retryKey(id, pd), PendingDeliver: *pd}
@@ -279,7 +281,7 @@ func (r *Router) sendNorth(connID, id string, pd *PendingDeliver, mo bool, wait 
 		d, err = r.server.deliver(connID, pd.PDUBody, true, late)
 	}
 	if mo && errors.Is(err, errNoReceiver) {
-		if at, away := r.server.DisconnectedAt(connID); !away || time.Since(at) >= r.reconnectGrace {
+		if r.mayGoToAny(connID) {
 			d, err = r.server.deliver(r.server.RoundRobinConnID(), pd.PDUBody, true, late)
 		}
 	}
@@ -365,7 +367,7 @@ func (r *Router) settle(client string, d *storedDeliver, err error) {
 	q.release(d.key)
 	switch {
 	case err == nil:
-		if q.hasLeftOver(client) {
+		if q.takeLeftOver(client) {
 			q.pokeSoon()
 		}
 	case !isNack(err):

@@ -63,10 +63,14 @@ func (q *redelivery) leftOver(client string) {
 	q.left[client] = true
 }
 
-func (q *redelivery) hasLeftOver(client string) bool {
+// takeLeftOver reports whether there was such a note, and removes it: a pass
+// follows.
+func (q *redelivery) takeLeftOver(client string) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	return q.left[client]
+	left := q.left[client]
+	delete(q.left, client)
+	return left
 }
 
 // pokeSoon starts a pass shortly. Each pass reads the whole queue, so not every
@@ -120,23 +124,35 @@ func (r *Router) deliverTarget(p *PendingDeliver) string {
 	if p.TargetConnID != "" && r.server.canReceive(p.TargetConnID) {
 		return p.TargetConnID
 	}
-	if smpp.IsDLR(p.ESMClass) {
-		return ""
-	}
-	if at, away := r.server.DisconnectedAt(p.TargetConnID); away && time.Since(at) < r.reconnectGrace {
+	if smpp.IsDLR(p.ESMClass) || !r.mayGoToAny(p.TargetConnID) {
 		return ""
 	}
 	return r.server.RoundRobinConnID()
 }
 
-// waitingClients returns how much is stored for each client that can receive and
-// has no pass running.
+// mayGoToAny reports whether the MO of a client go to any other one now: it is
+// away for longer than the grace, or it is "", for an MO without a client.
+func (r *Router) mayGoToAny(client string) bool {
+	if r.server.canReceive(client) {
+		return false
+	}
+	at, away := r.server.DisconnectedAt(client)
+	return !away || time.Since(at) >= r.reconnectGrace
+}
+
+// waitingClients returns how much is stored that can go now, by the client it is
+// stored for: receipts and MO of one that can receive and has no pass running,
+// and MO that may go to any.
 func (r *Router) waitingClients() map[string]int {
-	stored := r.store.receiptQueues()
+	stored, mo := r.store.receiptQueues()
+	anyone := r.server.RoundRobinConnID() != ""
 	q := &r.redelivery
 	for client := range stored {
 		if !r.server.canReceive(client) {
 			delete(stored, client)
+			if n := mo[client]; n > 0 && anyone && r.mayGoToAny(client) {
+				stored[client] = n
+			}
 			continue
 		}
 		q.mu.Lock()
@@ -166,19 +182,24 @@ func (r *Router) startPasses(maxAge time.Duration, clients map[string]int) {
 	toEnd := clients == nil
 	more := func() bool { return toEnd || len(clients) > 0 }
 	list, err := r.store.StoredDelivers(maxAge, more, func(d *storedDeliver) bool {
+		to := r.deliverTarget(&d.PendingDeliver)
+		if to == "" {
+			return false
+		}
 		if n, ok := clients[d.TargetConnID]; ok {
 			if clients[d.TargetConnID] = n - 1; n <= 1 {
 				delete(clients, d.TargetConnID)
 			}
 		}
-		to := r.deliverTarget(&d.PendingDeliver)
-		if to == "" || due[to] >= q.batch {
+		if due[to] >= q.batch {
+			delete(clients, d.TargetConnID) // an MO for any client: they are served
 			return false
 		}
 		q.mu.Lock()
 		taken := q.claimed[d.key]
 		if _, busy := q.busy[to]; busy && !taken {
 			q.busy[to], taken = true, true
+			delete(clients, d.TargetConnID)
 		}
 		q.mu.Unlock()
 		if taken {
@@ -204,7 +225,6 @@ func (r *Router) startPasses(maxAge time.Duration, clients map[string]int) {
 		}
 		q.mu.Lock()
 		q.busy[to] = false
-		delete(q.left, to)
 		q.mu.Unlock()
 		go func() {
 			defer r.deliveries.Done()

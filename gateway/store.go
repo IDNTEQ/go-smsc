@@ -256,7 +256,7 @@ func (s *MessageStore) EnqueueRetry(id string, pending *PendingDeliver) error {
 		return err
 	}
 	s.retryCount.Add(1)
-	s.accounts.add(pending.TargetConnID, queueReceipts, 1)
+	s.accounts.addDeliver(pending, 1)
 	return nil
 }
 
@@ -329,7 +329,7 @@ func (s *MessageStore) DropDeliver(d *storedDeliver) error {
 		return err
 	}
 	s.retryCount.Add(-1)
-	s.accounts.add(d.TargetConnID, queueReceipts, -1)
+	s.accounts.addDeliver(&d.PendingDeliver, -1)
 	return nil
 }
 
