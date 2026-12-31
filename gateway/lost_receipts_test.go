@@ -188,3 +188,23 @@ func TestStore_EndDeliveryWithoutRecord(t *testing.T) {
 		t.Error("ending it again wrote to the store")
 	}
 }
+
+// What a receipt changes goes to the disk by itself, also when no other
+// message comes after it.
+func TestStore_ReceiptIsSynced(t *testing.T) {
+	store := openTestStore(t)
+	for name, write := range map[string]func() error{
+		"DeleteSubmit":     func() error { return store.DeleteSubmit("S-1") },
+		"UpdateMessageLog": func() error { return store.UpdateMessageLog("GW-1", func(*MessageLogEntry) {}) },
+	} {
+		for store.unsynced.Load() {
+			time.Sleep(time.Millisecond)
+		}
+		if err := write(); err != nil {
+			t.Fatal(err)
+		}
+		if !store.unsynced.Load() {
+			t.Errorf("%s: nobody syncs it", name)
+		}
+	}
+}

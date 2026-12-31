@@ -233,6 +233,7 @@ func (s *MessageStore) GetSubmit(smppMsgID string) (*SubmitRecord, error) {
 
 // DeleteSubmit removes a submit record keyed by SMSC message ID.
 func (s *MessageStore) DeleteSubmit(smscMsgID string) error {
+	defer s.unsynced.Store(true)
 	key := []byte("msg:" + smscMsgID)
 	if err := s.db.Delete(key, pebble.NoSync); err != nil {
 		return err
@@ -978,6 +979,7 @@ func (s *MessageStore) SetLogHook(h func(prev string, e *MessageLogEntry)) { s.l
 // applies the updater function, and saves the entry back. An update that would
 // take the status back (statusRank) is left out.
 func (s *MessageStore) UpdateMessageLog(gwMsgID string, updater func(*MessageLogEntry)) error {
+	defer s.unsynced.Store(true)
 	defer s.lockRecord(gwMsgID).Unlock()
 	// Lookup the log key via secondary index.
 	idxKey := []byte("logidx:" + gwMsgID)
