@@ -37,7 +37,7 @@ func TestReceiptsLostInACrash(t *testing.T) {
 	}
 	late("S-comes")
 	got := g.collect(2, 5*time.Second)
-	for id, stat := range map[string]string{"GW-comes": "DELIVRD", "GW-lost": "UNKNOWN"} {
+	for id, stat := range map[string]string{"GW-comes": "DELIVRD", "GW-lost": "DELIVRD"} {
 		if got[id] == nil || !strings.Contains(string(got[id].Payload), "stat:"+stat) {
 			t.Errorf("%s: %v, want %s", id, got[id], stat)
 		}
@@ -76,12 +76,62 @@ func TestLostReceiptClaims(t *testing.T) {
 		t.Fatal("the receipt was usable")
 	}
 	stat := func(id string) string { st, _ := store.GetMessageStatus(id); return st.DLRStatus }
-	waitUntil(t, "an UNKNOWN receipt", func() bool { return stat("unusable") == "UNKNOWN" })
+	waitUntil(t, "the receipt of the gateway", func() bool { return stat("unusable") == "DELIVRD" })
 	store.EndDelivery("on its way")
 	r.lost.routed("on its way")
 	r.StopDeliveries()
 	if s := stat("on its way"); s != "" {
 		t.Errorf("a second receipt %s", s)
+	}
+}
+
+// After a crash the client hears what the pool had said about each message:
+// delivered, failed, or nothing.
+func TestReceiptsAfterACrashSayWhatIsKnown(t *testing.T) {
+	at := time.Date(2026, 12, 31, 7, 5, 0, 0, time.UTC)
+	refused := &finalReceipt{Stat: "UNDELIV", Err: "001", Reason: "absent subscriber"}
+	g := startReceiptGateway(t, context.Background(), Config{}, func(r *Router) {
+		t.Cleanup(r.StopDeliveries)
+		r.lostReceiptWait = 200 * time.Millisecond
+		for _, p := range []PendingSubmit{
+			{GwMsgID: "delivered", SmscMsgID: "S-1", ReceiptDue: true, DeliveredAt: at},
+			{GwMsgID: "failed", Final: refused},
+			{GwMsgID: "unanswered"},
+		} {
+			p.ConnID, p.MSISDN, p.SourceAddr, p.Sent = "engine", testDest, "OTA", true
+			p.RawBody = smpp.EncodeSubmitSM("OTA", 5, 0, testDest, 1, 1, 0, 0, 0, 1, []byte("hi"))
+			if err := r.store.LogMessage(&MessageLogEntry{GwMsgID: p.GwMsgID, ConnID: p.ConnID, DestAddr: testDest, Status: "accepted"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := r.store.RecordDelivery(&p); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+	if err := g.router.RecoverDeliveries(); err != nil {
+		t.Fatal(err)
+	}
+	got := g.collect(3, 10*time.Second)
+	for id, want := range map[string]string{
+		"delivered":  "dlvrd:001 submit date:0000000000 done date:2612310705 stat:DELIVRD err:000",
+		"failed":     "dlvrd:000 submit date:0000000000 done date:0000000000 stat:UNDELIV err:001",
+		"unanswered": "dlvrd:000 submit date:0000000000 done date:0000000000 stat:UNKNOWN err:001",
+	} {
+		if got[id] == nil || !strings.Contains(string(got[id].Payload), want) {
+			t.Errorf("%s: %+v, want %s", id, got[id], want)
+		}
+	}
+	log, err := g.router.store.QueryMessages(MessageFilter{Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range log {
+		if want := map[bool]string{true: "delivered", false: "failed"}[e.GwMsgID == "delivered"]; e.Status != want {
+			t.Errorf("log of %s: %s", e.GwMsgID, e.Status)
+		}
+	}
+	if len(log) != 3 {
+		t.Errorf("%d log entries", len(log))
 	}
 }
 

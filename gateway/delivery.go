@@ -243,7 +243,7 @@ func (r *Router) deliverSouth(sub Submitter, pol *DeliveryPolicy, p *PendingSubm
 
 	if result == outcomeDelivered {
 		r.endAttempt(p.MSISDN, start)
-		sent.SmscMsgID = resp.MessageID
+		sent.SmscMsgID, sent.DeliveredAt = resp.MessageID, time.Now()
 		if sm, err := parseSubmitSM(p.RawBody); err == nil {
 			sent.ReceiptDue = !pol.ReceiptLater && wantsReceipt(sm.RegisteredDelivery, true)
 		}
@@ -313,9 +313,13 @@ func (r *Router) delivered(p *PendingSubmit) {
 	r.forwarded(corr, p.SmscMsgID, p)
 }
 
-// giveUp ends a message with a receipt.
+// giveUp ends a message that was not delivered, or maybe not, with a receipt.
 func (r *Router) giveUp(p *PendingSubmit, stat string, se *smpp.StatusError, reason string) {
-	f := failureReceipt(stat, se, reason)
+	r.finish(p, failureReceipt(stat, se, reason))
+}
+
+// finish ends a message with a receipt of the gateway.
+func (r *Router) finish(p *PendingSubmit, f finalReceipt) {
 	ended := *p
 	ended.Final = &f
 	_ = r.recordDelivery(&ended)
@@ -740,6 +744,7 @@ type finalReceipt struct {
 	Err    string // three characters
 	Reason string
 	TLVs   smpp.TLVSet
+	Done   time.Time `json:"done,omitzero"` // zero: not known
 }
 
 // failureReceipt builds the receipt for a message that is given up. se is the

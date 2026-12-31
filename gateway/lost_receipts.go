@@ -11,8 +11,9 @@ import (
 // and only once. If the gateway is cut off between the two, or before the
 // client or the store has the receipt, nobody sends it again. So the delivery
 // record stays until then (PendingSubmit.ReceiptDue). After the restart the
-// receipt has lostReceiptWait to come after all; then the client gets an
-// UNKNOWN one. The message is not sent again.
+// receipt has lostReceiptWait to come after all; then the client gets
+// one from the gateway: DELIVRD, because that is what the pool had answered.
+// The message is not sent again.
 
 const (
 	// defaultLostReceiptWait is how long after a restart a receipt that was on
@@ -69,7 +70,7 @@ func (l *lostReceipts) end(gwMsgID string) bool {
 	return true
 }
 
-// endLostReceipts sends an UNKNOWN receipt for each message whose own receipt
+// endLostReceipts sends a DELIVRD receipt for each message whose own receipt
 // has not come. What a stop keeps it from stays recorded for the next start.
 func (r *Router) endLostReceipts(lost []*PendingSubmit) {
 	slots := make(chan struct{}, recoverParallel)
@@ -100,7 +101,8 @@ func (r *Router) endLostReceipts(lost []*PendingSubmit) {
 				r.smscCorrelation.Delete(p.SmscMsgID)
 				_ = r.store.DeleteSubmit(p.SmscMsgID)
 			}
-			r.giveUp(p, "UNKNOWN", nil, "the next hop reported the delivery, but the SMSC gateway stopped before the receipt came")
+			r.finish(p, finalReceipt{Stat: "DELIVRD", Err: "000", Done: p.DeliveredAt,
+				Reason: "the next hop reported the delivery; the SMSC gateway stopped before the receipt came and made this one"})
 		})
 	}
 }

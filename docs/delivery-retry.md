@@ -155,8 +155,9 @@ that was being delivered it depends on the pool:
 
 A pool with `response_after_delivery` sends the receipt of a delivered message right behind its answer, and only once. If
 the gateway stopped or crashed between the two, or before the client or the store had the receipt, it waits 10 seconds
-after the restart for the pool's own receipt. Then the client gets an `UNKNOWN` one, and a receipt that comes later still is
-dropped. The message is not sent again. Its `reason` says that the next hop had reported the delivery. After a crash in the
+after the restart for the pool's own receipt. Then the client gets one from the gateway: `DELIVRD`, as the pool had answered,
+with the time of that answer as `done date`. It has no vendor parameters such as an OTA proof of receipt. A receipt that comes
+later still is dropped, and the message is not sent again. Its `reason` says that the gateway made the receipt. After a crash in the
 moment in which a receipt was being handed over, the client can get a second one for the same message id. If a pool sends
 no receipts at all, this concerns only the messages of the last two minutes before the stop.
 
