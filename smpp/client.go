@@ -104,6 +104,11 @@ var connectionLost = &PDU{CommandID: CmdGenericNack, CommandStatus: StatusSysErr
 const (
 	bindTimeout      = 15 * time.Second
 	operationTimeout = 30 * time.Second
+
+	// unbindGrace is how long an unbind from the SMSC waits for the answers to
+	// what was sent before it. An SMSC that unbinds has little left to answer,
+	// and closes the connection itself when the unbind_resp takes too long.
+	unbindGrace = time.Second
 )
 
 // Client is an SMPP client (ESME) to one SMSC.
@@ -205,6 +210,13 @@ func (c *Client) Connect(ctx context.Context) error {
 	defer c.mu.Unlock()
 
 	if old := c.sess.Load(); old != nil {
+		if old.isLeaving() { // ends within unbindGrace
+			select {
+			case <-old.done:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
 		if !old.isEnded() {
 			return fmt.Errorf("already bound")
 		}
@@ -281,7 +293,7 @@ var errClosed = errors.New("closed")
 // IsBound returns whether the client is currently bound to the SMSC.
 func (c *Client) IsBound() bool {
 	s := c.sess.Load()
-	return s != nil && !s.isEnded()
+	return s != nil && !s.isEnded() && !s.isLeaving()
 }
 
 // NegotiatedVersion returns the SMPP interface version negotiated during bind.
@@ -473,6 +485,7 @@ type session struct {
 	pendingMu sync.Mutex
 	pending   map[uint32]chan *PDU
 	ended     bool // under pendingMu: no new requests
+	leaving   bool // under pendingMu: the SMSC unbinds; no new requests, the sent ones may still be answered
 
 	deliverQ      chan deliverMessage
 	backpressured atomic.Bool // the reader waits for room in deliverQ
@@ -555,7 +568,7 @@ func (s *session) call(req *PDU, timeout time.Duration, cancel <-chan struct{}) 
 func (s *session) register(seq uint32) (chan *PDU, bool) {
 	s.pendingMu.Lock()
 	defer s.pendingMu.Unlock()
-	if s.ended {
+	if s.ended || s.leaving {
 		return nil, false
 	}
 	ch := make(chan *PDU, 1)
@@ -587,6 +600,42 @@ func (s *session) stopped(ctx context.Context) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+// leave answers an unbind from the SMSC and ends the session. A request that
+// crossed the unbind can still get its answer, so it waits for those first:
+// without one nobody knows whether the SMSC took the message.
+func (s *session) leave(seq uint32) {
+	defer s.wg.Done()
+	deadline := time.NewTimer(unbindGrace)
+	defer deadline.Stop()
+	tick := time.NewTicker(5 * time.Millisecond)
+	defer tick.Stop()
+	for waiting := true; waiting && s.waiting() > 0; {
+		select {
+		case <-tick.C:
+		case <-deadline.C:
+			waiting = false
+		case <-s.done:
+			return
+		}
+	}
+	_ = s.write(&PDU{CommandID: CmdUnbindResp, CommandStatus: StatusOK, SequenceNumber: seq})
+	s.end(errors.New("unbound by the SMSC"))
+}
+
+// waiting returns the number of requests without a response.
+func (s *session) waiting() int {
+	s.pendingMu.Lock()
+	defer s.pendingMu.Unlock()
+	return len(s.pending)
+}
+
+// isLeaving reports whether the SMSC has unbound the session.
+func (s *session) isLeaving() bool {
+	s.pendingMu.Lock()
+	defer s.pendingMu.Unlock()
+	return s.leaving
 }
 
 // isEnded reports whether end was called.
@@ -714,8 +763,14 @@ func (s *session) dispatch(pdu *PDU) {
 		_ = s.write(&PDU{CommandID: CmdEnquireLinkResp, CommandStatus: StatusOK, SequenceNumber: pdu.SequenceNumber})
 
 	case CmdUnbind:
-		_ = s.write(&PDU{CommandID: CmdUnbindResp, CommandStatus: StatusOK, SequenceNumber: pdu.SequenceNumber})
-		s.end(errors.New("unbound by the SMSC"))
+		s.pendingMu.Lock()
+		again := s.leaving
+		s.leaving = true
+		s.pendingMu.Unlock()
+		if !again {
+			s.wg.Add(1)
+			go s.leave(pdu.SequenceNumber)
+		}
 
 	default:
 		if pdu.CommandID&CmdGenericNack != 0 {
