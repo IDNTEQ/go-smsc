@@ -7,6 +7,8 @@
 - A stop waits up to 60 s (`GW_DRAIN_TIMEOUT_SEC`, was 10) for messages that are with a next hop, for REST and retried ones
   too, and logs at the limit which clients and pools still had some. What is not with a next hop yet stays stored and goes
   out after the restart. A second signal exits at once. Set Docker's stop timeout to 75 s.
+- A stop also waits for the receipts that follow the last results of a pool with `response_after_delivery`. Such a pool sends
+  a receipt only once, so a client could miss the receipts of the last messages before a stop.
 - Library: `Router.Drain`, `Router.InProgress` and `Server.StopAccepting`; `Server.Stop` no longer waits.
 
 ### Receipts

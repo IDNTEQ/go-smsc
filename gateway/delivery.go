@@ -245,7 +245,7 @@ func (r *Router) deliverSouth(sub Submitter, pol *DeliveryPolicy, p *PendingSubm
 		r.endAttempt(p.MSISDN, start)
 		sent.SmscMsgID = resp.MessageID
 		_ = r.recordDelivery(&sent)
-		r.delivered(&sent)
+		r.delivered(&sent, !pol.ReceiptLater)
 		return
 	}
 
@@ -298,11 +298,17 @@ func (r *Router) deliverSouth(sub Submitter, pol *DeliveryPolicy, p *PendingSubm
 	}
 }
 
-// delivered handles the success of a message.
-func (r *Router) delivered(p *PendingSubmit) {
+// delivered handles the success of a message. receiptNow: the pool sends the
+// receipt right behind this answer, and only once.
+func (r *Router) delivered(p *PendingSubmit, receiptNow bool) {
 	corr, ok := r.gwCorrelation.Get(p.GwMsgID)
 	if !ok {
 		corr = &correlation{GwMsgID: p.GwMsgID, NorthConnID: p.ConnID, MSISDN: p.MSISDN, SubmittedAt: time.Now()}
+	}
+	if receiptNow {
+		if sm, err := parseSubmitSM(p.RawBody); err == nil && wantsReceipt(sm.RegisteredDelivery, true) {
+			corr.receiptDue.Store(time.Now().UnixNano())
+		}
 	}
 	r.forwarded(corr, p.SmscMsgID, p)
 }
@@ -706,7 +712,7 @@ func (r *Router) recoverDelivery(p *PendingSubmit) error {
 	case p.Final != nil:
 		r.sendFinalReceipt(p, *p.Final)
 	case p.SmscMsgID != "":
-		r.delivered(p)
+		r.delivered(p, false)
 	case p.Sent:
 		r.giveUp(p, "UNKNOWN", nil, "the SMSC gateway restarted during the delivery")
 	default:
