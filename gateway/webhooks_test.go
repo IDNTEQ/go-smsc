@@ -350,6 +350,11 @@ func TestCallbacksOfEarlierVersions(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// One with the content of its first attempt and no result in the status yet.
+	if err := store.SetJSON("callback-retry:2:GW-new", map[string]any{"gw_msg_id": "GW-new", "callback_url": target.URL,
+		"payload": DLRCallbackPayload{Event: "dlr", ID: "GW-new", Status: "UNDELIV"}}); err != nil {
+		t.Fatal(err)
+	}
 	if err := store.SetMessageStatus(&MessageStatus{GwMsgID: "GW-old", To: "491700000002", From: "SHOP", Status: "failed", DLRStatus: "EXPIRED"}); err != nil {
 		t.Fatal(err)
 	}
@@ -357,17 +362,20 @@ func TestCallbacksOfEarlierVersions(t *testing.T) {
 		t.Fatal(err)
 	}
 	webhookRouter(t, store).webhooks.resume()
-	waitUntil(t, "the callbacks", func() bool { _, got := target.counts(); return got == 2 })
+	waitUntil(t, "the callbacks", func() bool { _, got := target.counts(); return got == 3 })
 	target.mu.Lock()
 	defer target.mu.Unlock()
-	receipt, mo := target.got[0], target.got[1]
-	if receipt["event"] != "dlr" {
-		receipt, mo = mo, receipt
+	got := map[any]map[string]any{}
+	for _, m := range target.got {
+		got[m["id"]] = m // an MO has none
 	}
-	if mo["body"] != "hello" {
-		t.Errorf("MO %v", mo)
+	if got[nil]["body"] != "hello" {
+		t.Errorf("MO %v", got[nil])
 	}
-	if m := receipt; m["status"] != "EXPIRED" || m["to"] != "491700000002" || m["reference"] != "ref" {
+	if got["GW-new"]["status"] != "UNDELIV" {
+		t.Errorf("callback %v", got["GW-new"])
+	}
+	if m := got["GW-old"]; m["status"] != "EXPIRED" || m["to"] != "491700000002" || m["reference"] != "ref" {
 		t.Errorf("callback %v", m)
 	}
 }

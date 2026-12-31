@@ -527,9 +527,19 @@ func (w *webhooks) takeOver() error {
 		return err
 	}
 	return w.store.ScanPrefix("callback-retry:", func(key string, data []byte) error {
-		var cb CallbackRecord
+		var cb struct {
+			CallbackRecord
+			Payload json.RawMessage `json:"payload"` // not up to 0.5
+		}
 		if err := json.Unmarshal(data, &cb); err != nil {
 			return nil
+		}
+		move := func(c *queuedCallback) error {
+			c.Queued = time.Now()
+			return w.store.replace([]string{key, "callback:" + cb.GwMsgID}, w.newKey(targetOf(c.URL), c.Queued), c)
+		}
+		if len(cb.Payload) > 0 {
+			return move(&queuedCallback{URL: cb.CallbackURL, GwMsgID: cb.GwMsgID, Payload: cb.Payload})
 		}
 		st, err := w.store.GetMessageStatus(cb.GwMsgID)
 		if err != nil {
@@ -539,11 +549,10 @@ func (w *webhooks) takeOver() error {
 			w.logger.Error("callback given up: the result of the message is unknown", zap.String("gw_msg_id", cb.GwMsgID))
 			return w.store.replace([]string{key, "callback:" + cb.GwMsgID}, "", nil)
 		}
-		c, err := receiptCallback(&cb, st.DLRStatus, st.To, st.From, st.UpdatedAt)
+		c, err := receiptCallback(&cb.CallbackRecord, st.DLRStatus, st.To, st.From, st.UpdatedAt)
 		if err != nil {
 			return err
 		}
-		c.Queued = time.Now()
-		return w.store.replace([]string{key, "callback:" + cb.GwMsgID}, w.newKey(targetOf(c.URL), c.Queued), c)
+		return move(c)
 	})
 }
