@@ -131,7 +131,7 @@ the next hops. Clients stay bound, so receipts and MO still reach them.
 
 - **With a next hop, no result yet:** the gateway waits, at most `GW_DRAIN_TIMEOUT_SEC` (60). One delivery through a protocol
   gateway such as ss7-gateway takes up to 50 seconds. Its receipt follows the result and is sent only once, so the gateway
-  waits for that too, at most 10 seconds.
+  waits for that too, at most 3 seconds.
 - **Not with a next hop yet:** they stay in the store and go out after the restart.
 - **At the limit** the log says for which clients and pools messages were still in progress, how many, and since when. For a
   pool with `response_after_delivery` their outcome is unknown: the client gets an `UNKNOWN` receipt and they are not sent

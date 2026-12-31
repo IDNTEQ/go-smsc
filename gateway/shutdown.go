@@ -103,7 +103,7 @@ func (pm *PoolManager) StopSending() {
 
 // receiptGrace is how long after the answer of a pool with
 // response_after_delivery its receipt can still be on the way.
-const receiptGrace = 10 * time.Second
+const receiptGrace = 3 * time.Second
 
 // awaitReceipts waits for the receipts that come right behind the last
 // answers. A protocol gateway has no store: a receipt that finds the
