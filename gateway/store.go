@@ -104,6 +104,7 @@ type PendingDeliver struct {
 // Counts are approximate; atomic counters track entry counts so
 // MessageCount()/PendingRetryCount() are O(1) instead of full prefix scans.
 type MessageStore struct {
+	pg     *pgStore // PROTOTYPE (pgbench_store.go): the path of a message is there
 	db     *pebble.DB
 	logger *zap.Logger
 
@@ -169,6 +170,10 @@ func NewMessageStore(dataDir string, logger *zap.Logger) (*MessageStore, error) 
 		_ = db.Close()
 		return nil, fmt.Errorf("read the paused accounts: %w", err)
 	}
+	if s.pg, err = openPGStore(logger); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("PostgreSQL: %w", err)
+	}
 	s.syncer.Add(1)
 	go s.syncLoop()
 	return s, nil
@@ -214,6 +219,9 @@ func (s *MessageStore) StoreSubmit(record *SubmitRecord) error {
 
 // GetSubmit retrieves a submit record by SMPP message ID.
 func (s *MessageStore) GetSubmit(smppMsgID string) (*SubmitRecord, error) {
+	if s.pg != nil {
+		return s.pg.find(smppMsgID)
+	}
 	key := []byte("msg:" + smppMsgID)
 	data, closer, err := s.db.Get(key)
 	if err != nil {
@@ -233,6 +241,9 @@ func (s *MessageStore) GetSubmit(smppMsgID string) (*SubmitRecord, error) {
 
 // DeleteSubmit removes a submit record keyed by SMSC message ID.
 func (s *MessageStore) DeleteSubmit(smscMsgID string) error {
+	if s.pg != nil {
+		return nil // EndDelivery
+	}
 	defer s.unsynced.Store(true)
 	key := []byte("msg:" + smscMsgID)
 	if err := s.db.Delete(key, pebble.NoSync); err != nil {
@@ -372,10 +383,23 @@ func (p *PendingSubmit) queue() int {
 
 func (p *PendingSubmit) activeKey() []byte { return []byte("submit-active:" + p.GwMsgID) }
 
+// AcceptDelivery records a new message. The function it returns waits until
+// the message is stored.
+func (s *MessageStore) AcceptDelivery(p *PendingSubmit) func() error {
+	if s.pg != nil {
+		return s.pg.accept(p)
+	}
+	err := s.RecordDelivery(p)
+	return func() error { return err }
+}
+
 // RecordDelivery records how far the delivery has come, for ActiveDeliveries.
 // That a message is about to be sent is on the disk when this returns:
 // otherwise a crash could lead to a second copy.
 func (s *MessageStore) RecordDelivery(p *PendingSubmit) error {
+	if s.pg != nil {
+		return nil // AcceptDelivery, markSent, answered and EndDelivery
+	}
 	data, err := json.Marshal(p)
 	if err != nil {
 		return fmt.Errorf("marshal pending submit: %w", err)
@@ -392,6 +416,10 @@ func (s *MessageStore) RecordDelivery(p *PendingSubmit) error {
 // removal waits for the disk, so it looks first: the record of a message that an
 // SMSC only accepted is long gone when the receipt comes.
 func (s *MessageStore) EndDelivery(gwMsgID string) {
+	if s.pg != nil {
+		s.pg.end(gwMsgID)
+		return
+	}
 	if there, err := s.DeliveryRecorded(gwMsgID); err == nil && !there {
 		return
 	}
@@ -428,6 +456,14 @@ func (s *MessageStore) ActiveDeliveries() ([]*PendingSubmit, error) {
 // EnqueueSubmitRetry puts a message into the retry queue. Its active record
 // ends in the same write.
 func (s *MessageStore) EnqueueSubmitRetry(pending *PendingSubmit) error {
+	if s.pg != nil {
+		s.countQueued(pending, 1)
+		err := s.pg.park(pending)
+		if err != nil {
+			s.countQueued(pending, -1)
+		}
+		return err
+	}
 	data, err := json.Marshal(pending)
 	if err != nil {
 		return fmt.Errorf("marshal pending submit: %w", err)
@@ -518,13 +554,28 @@ func (s *MessageStore) ReleaseSubmitRetries(msisdn string, due time.Time) (int, 
 // EnqueueSubmitRetry. Pass limit <= 0 for unlimited. A paused account's
 // messages stay in the queue until it is resumed.
 func (s *MessageStore) DrainSubmitRetries(limit int) ([]*PendingSubmit, error) {
+	if s.pg != nil {
+		return s.takePG("", limit)
+	}
 	return s.drainSubmits(submitRetryPrefix, limit)
 }
 
 // DrainLane does the same for the messages that wait for room at a next hop.
 // Those of a paused account go to the general queue.
 func (s *MessageStore) DrainLane(pool string, limit int) ([]*PendingSubmit, error) {
+	if s.pg != nil {
+		return s.takePG(pool, limit)
+	}
 	return s.drainSubmits(lanePrefix(pool), limit)
+}
+
+func (s *MessageStore) takePG(lane string, limit int) ([]*PendingSubmit, error) {
+	list, err := s.pg.take(lane, limit)
+	for _, p := range list {
+		s.countQueued(p, -1)
+		p.Lane = ""
+	}
+	return list, err
 }
 
 func (s *MessageStore) drainSubmits(prefix string, limit int) ([]*PendingSubmit, error) {
@@ -775,6 +826,9 @@ func (s *MessageStore) Close() error {
 	s.closed = true
 	close(s.stop)
 	s.syncer.Wait()
+	if s.pg != nil {
+		s.pg.close()
+	}
 	return s.db.Close()
 }
 
@@ -947,6 +1001,12 @@ type MessageFilter struct {
 // LogMessage persists a message log entry. Sets CreatedAt if zero, UpdatedAt to now.
 // Also stores a secondary index logidx:{gwMsgID} for efficient ID lookups.
 func (s *MessageStore) LogMessage(entry *MessageLogEntry) error {
+	if s.pg != nil {
+		if entry.Status != "accepted" { // that one comes with the message
+			s.pg.rejected(entry)
+		}
+		return nil
+	}
 	now := time.Now()
 	if entry.CreatedAt.IsZero() {
 		entry.CreatedAt = now
@@ -979,6 +1039,13 @@ func (s *MessageStore) SetLogHook(h func(prev string, e *MessageLogEntry)) { s.l
 // applies the updater function, and saves the entry back. An update that would
 // take the status back (statusRank) is left out.
 func (s *MessageStore) UpdateMessageLog(gwMsgID string, updater func(*MessageLogEntry)) error {
+	if s.pg != nil {
+		var e MessageLogEntry
+		if updater(&e); e.Status == "delivered" || e.Status == "failed" {
+			s.pg.log(gwMsgID, &e)
+		}
+		return nil
+	}
 	defer s.unsynced.Store(true)
 	defer s.lockRecord(gwMsgID).Unlock()
 	// Lookup the log key via secondary index.

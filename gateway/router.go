@@ -307,6 +307,9 @@ func (r *Router) parkPaused(p *PendingSubmit) bool {
 
 // nextMsgID generates a unique gateway message ID.
 func (r *Router) nextMsgID() string {
+	if r.store != nil && r.store.pg != nil {
+		return newPGID()
+	}
 	return fmt.Sprintf("GW-%d", r.msgSeq.Add(1))
 }
 
@@ -439,7 +442,23 @@ func (r *Router) handleSubmit(c *Connection, connID string, seqNum uint32, body 
 
 	// What is acknowledged must survive a crash, so it is stored first.
 	msg := &PendingSubmit{GwMsgID: gwMsgID, ConnID: connID, MSISDN: destAddr, SourceAddr: sourceAddr, RawBody: body, EnqueuedAt: start}
-	if err := r.recordDelivery(msg); err != nil {
+	stored := func() error { return nil }
+	if r.store != nil {
+		stored = r.store.AcceptDelivery(msg)
+		if r.store.pg != nil {
+			// The session reads on while the batch is written.
+			go r.accepted(c, connID, seqNum, msg, start, stored)
+			return
+		}
+	}
+	r.accepted(c, connID, seqNum, msg, start, stored)
+}
+
+// accepted answers a message once it is stored and passes it on.
+func (r *Router) accepted(c *Connection, connID string, seqNum uint32, msg *PendingSubmit, start time.Time, stored func() error) {
+	gwMsgID, destAddr, sourceAddr := msg.GwMsgID, msg.MSISDN, msg.SourceAddr
+	if err := stored(); err != nil {
+		r.logger.Error("cannot record a delivery", zap.String("gw_msg_id", gwMsgID), zap.Error(err))
 		r.metrics.SubmitTotal.WithLabelValues("store_error").Inc()
 		r.metrics.Stage.count(stageFailed)
 		if c != nil {
@@ -542,6 +561,10 @@ func (r *Router) noSouth(pol *DeliveryPolicy, p *PendingSubmit, why *noWay) {
 // submit_sm body goes south byte for byte.
 func (r *Router) send(sub Submitter, pol *DeliveryPolicy, p *PendingSubmit) {
 	first := p.RetryCount == 0 && p.NextAttempt.IsZero()
+	if r.store != nil && r.store.pg != nil && !r.store.pg.markSent(p.GwMsgID) {
+		r.logger.Error("not sent: the message is not ours any more", zap.String("gw_msg_id", p.GwMsgID))
+		return
+	}
 	if !first {
 		r.metrics.SubmitRetryTotal.Inc()
 	}
@@ -612,7 +635,12 @@ func (r *Router) forwardPlain(sub Submitter, p *PendingSubmit) {
 // gateway id correlation published, so a receipt that follows at once finds
 // everything in place; a receipt that came even earlier is routed now.
 func (r *Router) forwarded(corr *correlation, smscMsgID string, p *PendingSubmit) {
-	if r.store != nil {
+	if r.store != nil && r.store.pg != nil {
+		// Ordered before whatever a receipt stores. This worker takes its next
+		// message only when the answer is stored: with one worker for each
+		// place in two windows, that bounds what a crash leaves unknown.
+		defer r.store.pg.answered(corr.GwMsgID, smscMsgID, p)()
+	} else if r.store != nil {
 		_ = r.store.StoreSubmit(&SubmitRecord{
 			GwMsgID:     corr.GwMsgID,
 			SmscMsgID:   smscMsgID,

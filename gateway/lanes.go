@@ -194,6 +194,9 @@ func (r *Router) openLane(name string, sub Submitter, slots int, pol *DeliveryPo
 	workers := min(slots, maxLaneWorkers)
 	if _, ok := sub.(reserver); ok {
 		workers += spareWorkers
+		if r.store != nil && r.store.pg != nil {
+			workers = 2 * slots // PROTOTYPE: messages marked as sent without a stored answer
+		}
 	}
 	for range workers {
 		go r.laneWorker(l)
