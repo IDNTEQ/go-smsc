@@ -1,7 +1,6 @@
 package gateway
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -696,7 +695,7 @@ func (w *writer) queueClients(b *pgx.Batch, accepted []*change) {
 			continue
 		}
 		n := pgText(x.p.MSISDN)
-		if o := last[n]; o == nil || bytes.Compare(o.id[:], x.id[:]) < 0 {
+		if o := last[n]; o == nil || x.p.EnqueuedAt.After(o.p.EnqueuedAt) {
 			last[n] = x
 		}
 	}

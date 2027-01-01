@@ -646,10 +646,10 @@ func TestInstances_ClientsOfTheSameNumbers(t *testing.T) {
 	}
 	wg.Wait()
 
+	now := time.Now()
 	var accepted []*change
 	for i, client := range []string{"first", "second", "third"} {
-		accepted = append(accepted, &change{id: newUUIDv7(time.Now().Add(time.Duration(i) * time.Millisecond)),
-			p: &PendingSubmit{ConnID: client, MSISDN: "4918"}})
+		accepted = append(accepted, &change{p: &PendingSubmit{ConnID: client, MSISDN: "4918", EnqueuedAt: now.Add(time.Duration(i))}})
 	}
 	for range 3 {
 		accepted = append(accepted[1:], accepted[0])
