@@ -48,7 +48,7 @@ func TestDeviceStore_TokenHashedOnly(t *testing.T) {
 		}
 	}
 
-	// Reload from Pebble.
+	// Reload from the store.
 	ds2, err := NewDeviceStore(ms)
 	if err != nil {
 		t.Fatal(err)

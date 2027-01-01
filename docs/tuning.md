@@ -40,7 +40,7 @@ there is no limit, for example for an SMSC of your own.
 | `connections` (pool) | 1 | SMPP sessions; the window counts per connection | the operator allows more, and one lost connection must not stop the traffic | binds are refused | a bind past the agreed number is refused, or cuts off another one |
 | `response_timeout_sec` (pool) | 30; 120 with `response_after_delivery` | how long a message waits for its answer | answers come later than that | a dead next hop must be noticed sooner | too short: a message that was delivered counts as failed or unknown, and other pools send it again |
 | `enquire_link_sec` (pool) | 15 | time between two `enquire_link` per connection; 5 to 600 | the operator asks for fewer | the operator or a firewall drops quiet connections sooner | too long: a dead connection is found late. See [Keep-alive](#keep-alive) |
-| `GW_FORWARD_QUEUE_SIZE` | 10,000 | messages in memory per next hop. More wait on the disk; none is lost | rarely | memory is short | memory: about 1 KB per message |
+| `GW_FORWARD_QUEUE_SIZE` | 10,000 | messages in memory per next hop. More wait in the database; none is lost | rarely | memory is short | memory: about 1 KB per message |
 | `GW_5G_WINDOW` | 5,000 | deliveries in progress in the 5G core | it holds messages back | the UDM or SMSF answers 429 or 503 | as `window_size` |
 | `GW_5G_MT_TIMEOUT` | 60 s | wait for the SMSF or IP-SM-GW | phones answer later | | too short: unknown outcomes |
 | `max_tps` (client account) | no limit | what one client may send per second, over all its sessions. More gets `ESME_RTHROTTLED` | the client needs more | one client crowds out the others | |
@@ -140,7 +140,7 @@ another client. They no longer decide how long receipts wait.
 
 | Limit | What go-smsc does |
 |---|---|
-| `window_size`, `max_tps` of a pool, `GW_5G_WINDOW` | the message waits, in memory or on the disk |
+| `window_size`, `max_tps` of a pool, `GW_5G_WINDOW` | the message waits, in memory or in the database |
 | The next hop answers `ESME_RTHROTTLED` or `ESME_RMSGQFUL` | the message is sent again after 5 seconds, for up to 24 hours. It does not count as an attempt |
 | `max_tps` of a client, `GW_RATE_LIMIT_TPS` | the client gets `ESME_RTHROTTLED`; nothing is stored |
 | `max_binds` | the bind gets `ESME_RBINDFAIL` |
@@ -164,7 +164,7 @@ pool shows the same. In Prometheus:
    from this operator.
 2. Messages wait and the limit is `window`: look at the answer time. If it is normal, raise the
    window. If it has grown, the next hop is slow and a larger window only makes its queue longer.
-3. Messages wait and no limit is named: go-smsc itself is busy. Look at the CPU and the disk.
+3. Messages wait and no limit is named: go-smsc itself is busy. Look at its CPU, and at the CPU and the disk of PostgreSQL.
 4. Nothing waits: the bottleneck is in front of go-smsc, often the client's own window.
 
 ## Recipes
@@ -213,10 +213,7 @@ Measured with `kill -9`, a pool with `response_after_delivery` and answers after
 
 A planned stop is not a crash: go-smsc then waits for the messages in flight ([stopping](../README.md#stopping)).
 
-Messages that wait for room in the window are not among them. Whatever the window, a crash can also lose the messages
-accepted in the last 10 ms or so, without a receipt: they were not on the disk yet
-([delivery-retry.md](delivery-retry.md)). In front of an SMSC that accepts first, a window of
-1,000 left 1,000 messages at the SMSC twice.
+Messages that wait for room in the window are not among them: they are sent after the restart.
 
 ### The network answers slowly
 

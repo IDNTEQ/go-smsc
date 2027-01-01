@@ -8,13 +8,10 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
-
-	"go.uber.org/zap"
 
 	"github.com/idnteq/go-smsc/gateway"
 	"github.com/idnteq/go-smsc/smpp"
@@ -71,10 +68,7 @@ func TestHangingWebhook(t *testing.T) {
 	hop.receipts, hop.hold = true, true
 	p := newProcess(t, hop, 5, 500)
 	p.env = append(p.env, "GW_CALLBACK_ALLOW=127.0.0.1", "GW_FORWARD_WORKERS=20")
-	store, err := gateway.NewMessageStore(filepath.Join(p.dir, "data"), zap.NewNop())
-	if err != nil {
-		t.Fatal(err)
-	}
+	store := openStore(t, p.database)
 	key, err := gateway.NewAPIKeyStore(store).Create("test", 0)
 	if err != nil {
 		t.Fatal(err)

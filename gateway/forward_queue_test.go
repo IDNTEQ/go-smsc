@@ -15,7 +15,9 @@ import (
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest"
 
+	"github.com/idnteq/go-smsc/internal/pgtest"
 	"github.com/idnteq/go-smsc/smpp"
+	"github.com/jackc/pgx/v5"
 )
 
 // countingSubmitter accepts messages after a short time and counts the copies.
@@ -64,11 +66,36 @@ func forwardQueueRouter(t *testing.T, south *countingSubmitter, cfg Config) *Rou
 }
 
 func testMessage(n int) *PendingSubmit {
-	return &PendingSubmit{GwMsgID: fmt.Sprint("GW-", n), ConnID: "engine", MSISDN: fmt.Sprint(99900000 + n),
+	return &PendingSubmit{GwMsgID: gwID(fmt.Sprint("GW-", n)), ConnID: "engine", MSISDN: fmt.Sprint(99900000 + n),
 		RawBody: binary.BigEndian.AppendUint32(nil, uint32(n)), EnqueuedAt: time.Now()}
 }
 
-func forward(r *Router, n int) { r.enqueueForward(forwardTask{msg: testMessage(n)}) }
+// forward accepts messages and sends them on their way, in this order.
+func forward(t testing.TB, r *Router, numbers ...int) {
+	t.Helper()
+	list := make([]*PendingSubmit, len(numbers))
+	for i, n := range numbers {
+		list[i] = testMessage(n)
+	}
+	enqueue(t, r, list...)
+}
+
+func enqueue(t testing.TB, r *Router, list ...*PendingSubmit) {
+	t.Helper()
+	storeNew(t, r.store, list...)
+	for _, p := range list {
+		r.enqueueForward(forwardTask{msg: p})
+	}
+}
+
+// firstN returns 0 to n-1.
+func firstN(n int) []int {
+	out := make([]int, n)
+	for i := range out {
+		out[i] = i
+	}
+	return out
+}
 
 // What does not fit in the forward queue follows as fast as the SMSC takes it,
 // once each, and does not use up its retries.
@@ -76,9 +103,7 @@ func TestForwardQueueOverflow(t *testing.T) {
 	const messages = 5000
 	south := &countingSubmitter{}
 	r := forwardQueueRouter(t, south, Config{ForwardQueueSize: 100, MaxSubmitRetries: 1, SubmitRetryInterval: time.Hour})
-	for n := range messages {
-		forward(r, n)
-	}
+	forward(t, r, firstN(messages)...)
 	waitUntil(t, "overflow in the store", func() bool { return r.SubmitRetryCount() > messages-2000 })
 	r.StartForwardWorkers(50)
 	waitUntil(t, "all messages sent", func() bool { return south.total() >= messages && r.SubmitRetryCount() == 0 })
@@ -93,7 +118,7 @@ func TestFailedSubmitWaits(t *testing.T) {
 	south := &countingSubmitter{failures: 1}
 	r := forwardQueueRouter(t, south, Config{MaxSubmitRetries: 3, SubmitRetryInterval: 300 * time.Millisecond})
 	r.StartForwardWorkers(1)
-	forward(r, 1)
+	forward(t, r, 1)
 	waitUntil(t, "second attempt", func() bool { return south.total() == 2 })
 	if wait := south.sent[1][1].Sub(south.sent[1][0]); wait < 300*time.Millisecond {
 		t.Fatalf("sent again after %s", wait)
@@ -127,27 +152,18 @@ func TestCrashHelper(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	store, err := NewMessageStore(filepath.Join(dir, "store"), zap.NewNop())
-	if err != nil {
-		t.Fatal(err)
-	}
+	store := openStore(t, os.Getenv("CRASH_DATABASE"), zap.NewNop())
 	r := NewRouter(store, newTestMetrics(), Config{ForwardQueueSize: 500}, zap.NewNop())
 	routeAllTo(t, r, &fileSubmitter{countingSubmitter{sent: map[uint32][]time.Time{}}, f})
-	for n := range crashMessages { // the first 500 wait in the queue, the others in the store
-		p := testMessage(n)
-		if err := r.recordDelivery(p); err != nil { // as when a message is accepted
-			t.Fatal(err)
-		}
-		r.enqueueForward(forwardTask{msg: p})
-	}
+	forward(t, r, firstN(crashMessages)...) // the first 500 wait in the queue, the others in the store
 	r.StartForwardWorkers(5)
 	r.RunSubmitRetryLoop(context.Background(), time.Millisecond)
 }
 
 func TestNoMessageIsLostInACrash(t *testing.T) {
-	dir := t.TempDir()
+	dir, url := t.TempDir(), pgtest.URL(t)
 	cmd := exec.Command(os.Args[0], "-test.run=^TestCrashHelper$")
-	cmd.Env = append(os.Environ(), "CRASH_DIR="+dir)
+	cmd.Env = append(os.Environ(), "CRASH_DIR="+dir, "CRASH_DATABASE="+url)
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -169,11 +185,7 @@ func TestNoMessageIsLostInACrash(t *testing.T) {
 		t.Fatalf("%d octets sent before the crash, %v", len(before), err)
 	}
 
-	store, err := NewMessageStore(filepath.Join(dir, "store"), zap.NewNop())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = store.Close() })
+	store := openStore(t, url, zap.NewNop())
 	south := restartRouter(t, store)
 	copies := map[uint32]int{}
 	for b := before; len(b) >= 4; b = b[4:] {
@@ -193,7 +205,11 @@ func TestNoMessageIsLostInACrash(t *testing.T) {
 	// What has no stored result is reported as unknown, whether it was sent or
 	// the crash came right before.
 	unknown, sentUnknown := 0, 0
-	if _, err := store.StoredDelivers(time.Hour, func() bool { return true }, func(d *storedDeliver) bool {
+	stored, err := store.StoredDelivers("engine", false, []string{}, 10*crashMessages)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range stored {
 		if strings.Contains(string(d.PDUBody), "stat:UNKNOWN") {
 			unknown++
 			var n uint32
@@ -201,9 +217,6 @@ func TestNoMessageIsLostInACrash(t *testing.T) {
 				sentUnknown++
 			}
 		}
-		return false
-	}); err != nil {
-		t.Fatal(err)
 	}
 	t.Logf("%d sent before the crash, %d unknown, %d of these were sent", len(before)/4, unknown, sentUnknown)
 	if n := len(copies) + unknown - sentUnknown; n != crashMessages {
@@ -215,17 +228,12 @@ func TestNoMessageIsLostInACrash(t *testing.T) {
 // next start, once.
 func TestStopWithABacklog(t *testing.T) {
 	const messages = 5000
-	store := openTestStore(t)
+	url := pgtest.URL(t)
+	store := openStore(t, url, zap.NewNop())
 	first := &countingSubmitter{sent: map[uint32][]time.Time{}}
 	r := NewRouter(store, newTestMetrics(), Config{ForwardQueueSize: 300}, zaptest.NewLogger(t))
 	routeAllTo(t, r, first)
-	for n := range messages {
-		p := testMessage(n)
-		if err := r.recordDelivery(p); err != nil {
-			t.Fatal(err)
-		}
-		r.enqueueForward(forwardTask{msg: p})
-	}
+	forward(t, r, firstN(messages)...)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { r.RunSubmitRetryLoop(ctx, time.Millisecond); close(done) }()
@@ -238,6 +246,8 @@ func TestStopWithABacklog(t *testing.T) {
 		t.Fatal("no backlog")
 	}
 
+	_ = store.Close()
+	store = openStore(t, url, zap.NewNop())
 	second := restartRouter(t, store)
 	waitUntil(t, "the rest sent", func() bool { return first.total()+second.total() >= messages && len(activeIDs(t, store)) == 0 })
 	for n := range uint32(messages) {
@@ -266,11 +276,22 @@ func restartRouter(t *testing.T, store *MessageStore) *countingSubmitter {
 
 // activeIDs returns the messages of the store that have no result yet.
 func activeIDs(t *testing.T, store *MessageStore) []string {
-	var ids []string
-	for _, prefix := range []string{"submit-active:", submitRetryPrefix, submitLanePrefix} {
-		if err := store.ScanPrefix(prefix, func(key string, _ []byte) error { ids = append(ids, key); return nil }); err != nil {
-			t.Fatal(err)
-		}
+	t.Helper()
+	if err := store.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	// One that the next hop accepted waits for its receipt only.
+	rows, err := store.db.Query(t.Context(), "SELECT id FROM messages WHERE state < 2 OR final IS NOT NULL OR receipt_due")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (string, error) {
+		var u msgUUID
+		err := row.Scan(&u)
+		return idString(u), err
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 	return ids
 }
@@ -281,15 +302,14 @@ func activeIDs(t *testing.T, store *MessageStore) []string {
 func TestPauseHoldsMessagesInTheForwardQueue(t *testing.T) {
 	south := &countingSubmitter{}
 	r := forwardQueueRouter(t, south, Config{ForwardQueueSize: 100, MaxSubmitRetries: 1, SubmitRetryInterval: time.Hour})
-	for n := range 5 {
-		forward(r, n)
-	}
+	forward(t, r, firstN(5)...)
 	held := testMessage(5)
 	held.NextAttempt, held.Deadline = time.Now(), time.Now().Add(time.Hour)
 	if err := r.store.SetPaused("engine", true); err != nil {
 		t.Fatal(err)
 	}
 	r.StartForwardWorkers(2)
+	storeNew(t, r.store, held)
 	r.retryHeld([]*PendingSubmit{held})
 	waitUntil(t, "all messages back in the store", func() bool { return r.SubmitRetryCount() == 6 })
 	if n := south.total(); n != 0 {

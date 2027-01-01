@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"errors"
+	"fmt"
 	"slices"
 	"sort"
 	"sync"
@@ -41,6 +42,7 @@ type earlyReceipt struct {
 	status string // receipt stat
 	start  time.Time
 	timer  *time.Timer
+	looked bool // its message is not in the store
 }
 
 type earlyReceipts struct {
@@ -48,8 +50,7 @@ type earlyReceipts struct {
 	mu   sync.Mutex
 	byID map[string]*earlyReceipt
 	// SMSC ids whose submit is being recorded (forwarded) but whose
-	// correlation is not published yet; their Pebble record may already be
-	// visible and must not be used.
+	// correlation is not published yet.
 	recording map[string]struct{}
 	// Submits on their way south (SubmitRaw running), by handset address:
 	// a held failure receipt for that address may be one of theirs.
@@ -76,7 +77,7 @@ func newEarlyReceipts() *earlyReceipts {
 // counts as recording until correlate. Either way a receipt that overtakes
 // the response is not taken for a refused submit to the same handset.
 // It also returns the delivery path the submit took (stage metrics).
-func (r *Router) submitSouth(sub Submitter, p *PendingSubmit, body []byte, sending func()) (*smpp.SubmitResponse, string, func(), error) {
+func (r *Router) submitSouth(sub Submitter, p *PendingSubmit, body []byte) (*smpp.SubmitResponse, string, func(), error) {
 	dest := p.MSISDN
 	r.early.mu.Lock()
 	r.early.inflight[dest]++
@@ -93,20 +94,25 @@ func (r *Router) submitSouth(sub Submitter, p *PendingSubmit, body []byte, sendi
 	var resp *smpp.SubmitResponse
 	var err error
 	path := PathSMPP
-	if sending == nil {
-		sending = func() {}
-	}
+	// Stored as sent only when it is its turn: a crash while it waits for
+	// room in the window leaves no doubt about it.
 	if _, waits := sub.(reserver); !waits {
-		sending()
+		if err := r.markSent(p); err != nil {
+			return nil, path, release, err
+		}
 	}
 	switch s := sub.(type) {
 	case reserver:
 		path = s.Path()
-		var send func([]byte) (*smpp.SubmitResponse, error)
-		if send, err = s.Reserve(func() bool { return r.hasOtherPool(p) }); err == nil {
-			sending()
-			resp, err = send(body)
+		var place reserved
+		if place, err = s.Reserve(func() bool { return r.hasOtherPool(p) }); err != nil {
+			break
 		}
+		if err = r.markSent(p); err != nil {
+			place.Release()
+			break
+		}
+		resp, err = place.SubmitRaw(body)
 	case pathSubmitter:
 		resp, path, err = s.SubmitPath(body)
 	case pathed:
@@ -124,34 +130,99 @@ func (r *Router) submitSouth(sub Submitter, p *PendingSubmit, body []byte, sendi
 }
 
 // unknownReceipt is called for a receipt whose SMSC id has no in-memory
-// correlation. It returns the correlation from the Pebble store (crash
-// recovery) or one published meanwhile; otherwise it holds the receipt and
-// returns nil.
-func (r *Router) unknownReceipt(d *smpp.Deliver, smscID, status string, start time.Time) *correlation {
+// correlation. While a submit to its handset is on its way the receipt is held,
+// and nil is returned: its answer most likely comes now. Otherwise, as after a
+// restart, the message is looked for in the store, and the receipt is held only
+// when it is not there. An error means that the store does not answer.
+func (r *Router) unknownReceipt(d *smpp.Deliver, smscID, status string, start time.Time) (*correlation, error) {
+	e := &earlyReceipt{d: d, status: status, start: start, looked: r.store == nil}
+	if corr, held := r.holdReceipt(smscID, e, !e.looked); corr != nil || held {
+		return corr, nil
+	}
+	record, err := r.findSubmit(smscID)
+	if err != nil || record != nil {
+		return record, err
+	}
+	e.looked = true
+	corr, _ := r.holdReceipt(smscID, e, false)
+	return corr, nil
+}
+
+// findSubmit looks in the store for the message of an SMSC id.
+func (r *Router) findSubmit(smscID string) (*correlation, error) {
+	record, err := r.store.FindSubmit(smscID)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", errNotKept, err)
+	}
+	if record == nil {
+		return nil, nil
+	}
+	return &correlation{
+		GwMsgID:     record.GwMsgID,
+		NorthConnID: record.NorthConnID,
+		MSISDN:      record.MSISDN,
+		CallbackURL: record.CallbackURL,
+		Reference:   record.Reference,
+	}, nil
+}
+
+// holdReceipt returns the correlation of a receipt if it was published
+// meanwhile. Otherwise it holds the receipt (or drops it when there are too
+// many); with onlyOwn, only one that may belong to a submit in progress.
+func (r *Router) holdReceipt(smscID string, e *earlyReceipt, onlyOwn bool) (*correlation, bool) {
 	r.early.mu.Lock()
 	defer r.early.mu.Unlock()
 	if corr, ok := r.smscCorrelation.Get(smscID); ok {
-		return corr
+		return corr, false
 	}
-	if _, busy := r.early.recording[smscID]; !busy && r.store != nil {
-		if record, _ := r.store.GetSubmit(smscID); record != nil {
-			return &correlation{
-				GwMsgID:     record.GwMsgID,
-				NorthConnID: record.NorthConnID,
-				MSISDN:      record.MSISDN,
-			}
-		}
+	if onlyOwn && !r.mayBeOwnLocked(smscID, e) {
+		return nil, false
 	}
 	if _, dup := r.early.byID[smscID]; dup || len(r.early.byID) >= maxEarlyReceipts {
-		r.dropUnknownReceipt(d, smscID, status, 0)
-		return nil
+		r.dropUnknownReceipt(e.d, smscID, e.status, 0)
+		return nil, true
 	}
-	e := &earlyReceipt{d: d, status: status, start: start}
-	e.timer = time.AfterFunc(r.earlyReceiptWait, func() { r.expireEarlyReceipt(smscID, e) })
+	if e.looked {
+		e.timer = time.AfterFunc(r.earlyReceiptWait, func() { r.expireEarlyReceipt(smscID, e) })
+	} else {
+		e.timer = time.AfterFunc(r.lookAfter(), func() { r.lookForHeld(smscID, e) })
+	}
 	r.early.byID[smscID] = e
 	r.metrics.DLRHeldTotal.Inc()
 	r.logger.Debug("receipt with an unknown id, held", zap.String("smsc_msg_id", smscID))
-	return nil
+	return nil, true
+}
+
+// lookAfter is how long a receipt waits for the answer of its submit before the
+// store is asked.
+func (r *Router) lookAfter() time.Duration { return min(500*time.Millisecond, r.earlyReceiptWait/2) }
+
+// lookForHeld looks in the store for the message of a held receipt: the submit
+// to its handset that was on its way was another one.
+func (r *Router) lookForHeld(smscID string, e *earlyReceipt) {
+	if !r.beginDelivery() {
+		return
+	}
+	defer r.deliveries.Done()
+	corr, err := r.findSubmit(smscID)
+	r.early.mu.Lock()
+	if r.early.byID[smscID] != e {
+		r.early.mu.Unlock()
+		return
+	}
+	switch {
+	case err != nil:
+		e.timer.Reset(time.Second)
+	case corr != nil:
+		delete(r.early.byID, smscID)
+	default:
+		e.looked = true
+		e.timer = time.AfterFunc(max(0, r.earlyReceiptWait-time.Since(e.start)), func() { r.expireEarlyReceipt(smscID, e) })
+	}
+	r.early.mu.Unlock()
+	if corr != nil {
+		r.releaseReceipt(e, smscID, corr)
+	}
 }
 
 // correlate publishes an SMSC id -> gateway id correlation and routes a
@@ -237,7 +308,7 @@ func (r *Router) expireEarlyReceipt(smscID string, e *earlyReceipt) {
 	// too; their timers have not run yet.
 	due := []heldReceipt{{smscID, e}}
 	for k, h := range r.early.byID {
-		if h == e || h.start.After(e.start) || r.mayBeOwnLocked(k, h) {
+		if h == e || !h.looked || h.start.After(e.start) || r.mayBeOwnLocked(k, h) {
 			continue
 		}
 		due = append(due, heldReceipt{k, h})
@@ -345,15 +416,13 @@ func (r *Router) routeRefusedReceipt(e *earlyReceipt, smscID string, rs *rejecte
 		zap.String("smsc_msg_id", smscID),
 		zap.String("status", e.status),
 	)
-	err := r.routeReceipt(e.d, e.start, smscID, e.status, &correlation{GwMsgID: rs.gwMsgID, NorthConnID: rs.connID, MSISDN: rs.destAddr}, false)
+	err := r.routeReceipt(e.d, e.start, smscID, e.status, newCorrelation(rs.msg), false)
 	if errors.Is(err, errNotKept) {
 		return // the record stays
 	}
 	if err != nil { // e.g. too long with the gateway's id
 		r.sendFinalReceipt(rs.msg, rs.receipt())
-		return
 	}
-	r.endDelivery(rs.gwMsgID)
 }
 
 func (r *Router) dropUnknownReceipt(d *smpp.Deliver, smscID, status string, held time.Duration) {

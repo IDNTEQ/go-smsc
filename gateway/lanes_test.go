@@ -14,6 +14,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"go.uber.org/zap/zaptest"
 
+	"github.com/idnteq/go-smsc/internal/pgtest"
 	"github.com/idnteq/go-smsc/smpp"
 )
 
@@ -64,10 +65,14 @@ func twoHops(t *testing.T, cfg Config) (r *Router, stuck *stuckSubmitter, good *
 	return r, stuck, good
 }
 
-func toStuck(n int) *PendingSubmit {
-	m := testMessage(n)
-	m.MSISDN = fmt.Sprintf("991%07d", n)
-	return m
+// toStuck returns n messages to the pool that does not answer.
+func toStuck(n int) []*PendingSubmit {
+	list := make([]*PendingSubmit, n)
+	for i := range list {
+		list[i] = testMessage(i)
+		list[i].MSISDN = fmt.Sprintf("991%07d", i)
+	}
+	return list
 }
 
 // A next hop that does not answer holds up its own messages, not those of
@@ -75,17 +80,13 @@ func toStuck(n int) *PendingSubmit {
 func TestStuckNextHopDoesNotHoldUpOthers(t *testing.T) {
 	r, stuck, good := twoHops(t, Config{ForwardQueueSize: 200})
 	const bad = 2000
-	for n := range bad {
-		r.enqueueForward(forwardTask{msg: toStuck(n)})
-	}
+	enqueue(t, r, toStuck(bad)...)
 	waitUntil(t, "the stuck pool's messages parked", func() bool {
 		return stuck.count() == builtInSlots && r.store.LaneWaiting("stuck") == bad-builtInSlots-200
 	})
 	start := time.Now()
 	const messages = 500
-	for n := range messages {
-		forward(r, 10000+n)
-	}
+	forward(t, r, firstN(10000 + messages)[10000:]...)
 	waitUntil(t, "the other pool's messages sent", func() bool { return good.total() == messages })
 	if d := time.Since(start); d > 3*time.Second {
 		t.Errorf("the healthy pool's messages took %s", d)
@@ -128,9 +129,7 @@ func TestLaneOfARemovedPool(t *testing.T) {
 			r, stuck, good := twoHops(t, Config{ForwardQueueSize: 100})
 			r.SetMTRoutes([]*MTRoute{{Prefix: "991", Strategy: "failover", Pools: []RoutePool{{Name: "stuck"}, {Name: "south"}}}})
 			const messages = 1000
-			for n := range messages {
-				r.enqueueForward(forwardTask{msg: toStuck(n)})
-			}
+			enqueue(t, r, toStuck(messages)...)
 			waitUntil(t, "messages parked", func() bool { return r.store.LaneWaiting("stuck") == messages-builtInSlots-100 })
 			if err := stop(r, stuck); err != nil {
 				t.Fatal(err)
@@ -150,9 +149,7 @@ func TestPauseAndPurgeOfALane(t *testing.T) {
 	r, stuck, _ := twoHops(t, Config{ForwardQueueSize: 100})
 	r.SetServer(NewServer(Config{}, nil, newTestMetrics(), zaptest.NewLogger(t)))
 	const messages = 1000
-	for n := range messages {
-		r.enqueueForward(forwardTask{msg: toStuck(n)})
-	}
+	enqueue(t, r, toStuck(messages)...)
 	waitUntil(t, "messages parked", func() bool { return r.store.LaneWaiting("stuck") == messages-builtInSlots-100 })
 	if err := r.store.SetPaused("engine", true); err != nil {
 		t.Fatal(err)
@@ -170,18 +167,15 @@ func TestPauseAndPurgeOfALane(t *testing.T) {
 // Messages waiting for a next hop survive a restart, also when that next hop
 // no longer exists.
 func TestLaneSurvivesARestart(t *testing.T) {
-	store := openTestStore(t)
+	url := pgtest.URL(t)
+	store := openStore(t, url, zaptest.NewLogger(t))
 	for n := range 3 {
 		m := testMessage(n)
 		m.Lane = "gone:pool"
-		if err := store.EnqueueSubmitRetry(m); err != nil {
-			t.Fatal(err)
-		}
+		storeWaiting(t, store, m)
 	}
-	store.laneCount = map[string]int{}
-	if err := store.countSubmitQueues(); err != nil {
-		t.Fatal(err)
-	}
+	_ = store.Close()
+	store = openStore(t, url, store.logger)
 	if n := store.LaneWaiting("gone:pool"); n != 3 {
 		t.Fatalf("%d counted, want 3", n)
 	}
@@ -222,7 +216,7 @@ func TestThrottledMessageKeepsItsRetries(t *testing.T) {
 	t.Cleanup(cancel)
 	go r.RunSubmitRetryLoop(ctx, 20*time.Millisecond)
 	r.StartForwardWorkers(1)
-	forward(r, 1)
+	forward(t, r, 1)
 	waitUntil(t, "the message to wait", func() bool { return r.store.SubmitQueues()[queueRetry] == 1 })
 	waitUntil(t, "the second attempt", func() bool { return r.totalForwarded.Load() == 1 })
 }
@@ -260,9 +254,7 @@ func TestLaneCountUnderLoad(t *testing.T) {
 			for n := range each {
 				m := testMessage(w*each + n)
 				m.Lane = "south"
-				if err := store.EnqueueSubmitRetry(m); err != nil {
-					t.Error(err)
-				}
+				storeWaiting(t, store, m)
 			}
 		})
 	}
@@ -305,7 +297,7 @@ func TestHeldMessageKeepsItsPolicyInALane(t *testing.T) {
 	r.StartForwardWorkers(1)
 	m := testMessage(1)
 	m.Deadline = time.Now().Add(time.Hour)
-	r.enqueueForward(forwardTask{msg: m})
+	enqueue(t, r, m)
 	waitUntil(t, "the message given up", func() bool { return testutil.ToFloat64(r.metrics.SyntheticDLRTotal) == 1 })
 	time.Sleep(100 * time.Millisecond)
 	if n := south.total(); n != 1 {

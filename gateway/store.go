@@ -1,364 +1,443 @@
 package gateway
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"maps"
-	"net/url"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/cockroachdb/pebble"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"go.uber.org/zap"
 
 	"github.com/idnteq/go-smsc/smpp"
 )
 
-// SubmitRecord represents a submitted message stored in the Pebble KV store.
-// Both GwMsgID (returned to engine) and SmscMsgID (from downstream SMSC)
-// are persisted so crash recovery can reconstruct DLR correlation correctly.
-type SubmitRecord struct {
-	GwMsgID     string    `json:"gw_msg_id"`   // Gateway-generated ID (sent to engine)
-	SmscMsgID   string    `json:"smsc_msg_id"` // Downstream SMSC ID (for DLR correlation)
-	NorthConnID string    `json:"north_conn_id"`
-	MSISDN      string    `json:"msisdn"`
-	SourceAddr  string    `json:"source_addr"`
-	Payload     []byte    `json:"payload"`
-	SubmittedAt time.Time `json:"submitted_at"`
+// MessageStore keeps everything that has to survive a restart in PostgreSQL:
+// the accepted messages and what becomes of them, receipts and callbacks that
+// wait, the message log, the CDRs, the audit log and the settings. The tables
+// are in schema/. A change of a message goes through the writer
+// (store_writer.go); a message is accepted when its transaction is committed.
+type MessageStore struct {
+	db       *pgxpool.Pool // queries, settings
+	wdb      *pgxpool.Pool // the writer and the claim
+	w        *writer
+	logger   *zap.Logger
+	instance string // name
+	id       int32  // owner of this gateway's messages, new at every start
+
+	lost     chan struct{} // closed: another gateway has the messages
+	lostOnce sync.Once
+	closing  func() // ends what waits for the database
+	closed   <-chan struct{}
+	cancel   context.CancelFunc
+	claims   sync.WaitGroup
+	close    func() error
+
+	// What waits, counted as it changes.
+	retryCount   atomic.Int64             // receipts and MO
+	submitQueued [queueCount]atomic.Int64 // messages, by PendingSubmit.queue
+	laneMu       sync.Mutex
+	laneCount    map[string]int // messages waiting for room, by next hop
+	accounts     accountQueues  // queue_accounts.go
+
+	// Messages whose end is on its way to the database, by gateway id and by
+	// SMSC id. A second receipt must not find them there.
+	ending *ShardMap[struct{}]
+
+	cdrs atomic.Pointer[CDRLog]
+
+	keepMu sync.Mutex // keepPartitions
+
+	sizes struct {
+		messages, log atomic.Int64
+	}
 }
 
-// PendingSubmit represents a southbound submit_sm that failed and is queued
-// for retry. After MaxSubmitRetries, a synthetic failure DLR is sent to the
-// engine so the card doesn't stay stuck in awaiting_dlr.
+// ErrNotFound: there is no value with that key.
+var ErrNotFound = errors.New("not found")
+
+// queryTimeout bounds one query outside the writer.
+const queryTimeout = 15 * time.Second
+
+// SubmitRecord is a message the next hop accepted, for its receipt.
+type SubmitRecord struct {
+	GwMsgID     string
+	SmscMsgID   string
+	NorthConnID string
+	MSISDN      string
+	SourceAddr  string
+	CallbackURL string
+	Reference   string
+}
+
+// PendingSubmit is an accepted message on its way south.
 type PendingSubmit struct {
-	GwMsgID    string    `json:"gw_msg_id"`
-	ConnID     string    `json:"conn_id"`
-	MSISDN     string    `json:"msisdn"`
-	SourceAddr string    `json:"source_addr"`
-	RawBody    []byte    `json:"raw_body"` // full submit_sm body, forwarded byte-for-byte
-	RetryCount int       `json:"retry_count"`
-	EnqueuedAt time.Time `json:"enqueued_at"`
+	GwMsgID    string
+	ConnID     string
+	MSISDN     string
+	SourceAddr string
+	RawBody    []byte // full submit_sm body, forwarded byte for byte
+	RetryCount int
+	EnqueuedAt time.Time // when it was accepted, or when its next attempt is due
 	// Set for a message held by a delivery policy (delivery.go).
-	NextAttempt time.Time `json:"next_attempt,omitzero"`
-	Deadline    time.Time `json:"deadline,omitzero"`
+	NextAttempt time.Time
+	Deadline    time.Time
 	// LastError is the last negative response, for the receipt at the end.
-	LastError *smpp.StatusError `json:"last_error,omitempty"`
+	LastError *smpp.StatusError
+	// Reason is why the last attempt failed, for the message log.
+	Reason string
 	// Route and Pool: the MT route prefix and the pool of the last attempt.
-	Route string `json:"route,omitempty"`
-	Pool  string `json:"pool,omitempty"`
+	Route string
+	Pool  string
 	// AwaitHandset: the last attempt found the handset unavailable
 	// (delivery_failure_reason 0); the message waits for it to come back.
-	AwaitHandset bool `json:"await_handset,omitempty"`
+	AwaitHandset bool
 	// Lane is the next hop the message waits for room at (lanes.go); empty in
 	// the general queue.
-	Lane string `json:"lane,omitempty"`
+	Lane string
 	// ThrottledSince: the SMSC has refused the message as one too many since
 	// then (waitThrottled).
-	ThrottledSince time.Time `json:"throttled_since,omitzero"`
-	// Only in an active record: how far the delivery has come.
-	Sent      bool   `json:"sent,omitempty"`        // the SMSC may have the message
-	SmscMsgID string `json:"smsc_msg_id,omitempty"` // it was delivered
+	ThrottledSince time.Time
+	// Of a message from the REST API.
+	CallbackURL string
+	Reference   string
+	KeyID       string
+
+	Sent      bool   // the SMSC may have the message
+	SmscMsgID string // the next hop accepted it
 	// ReceiptDue: it was delivered, and the receipt that its pool sends right
 	// behind the answer, only once, has not come yet (lost_receipts.go).
-	ReceiptDue bool `json:"receipt_due,omitempty"`
+	ReceiptDue bool
 	// DeliveredAt is when the pool with response_after_delivery answered that
 	// the message was delivered.
-	DeliveredAt time.Time     `json:"delivered_at,omitzero"`
-	Final       *finalReceipt `json:"final,omitempty"` // it was given up
+	DeliveredAt time.Time
+	Final       *finalReceipt // it was given up
 	// Tried are the pools that said, in the current attempt, that they do not
 	// serve the destination (notServedError).
-	Tried map[string]bool `json:"tried,omitempty"`
+	Tried map[string]bool
 	// inLane: a lane's worker sends the message (lanes.go).
 	inLane bool
+}
+
+// progress is the part of a waiting message that only the gateway reads.
+type progress struct {
+	RetryCount     int               `json:"retry_count,omitempty"`
+	EnqueuedAt     time.Time         `json:"enqueued_at"`
+	NextAttempt    time.Time         `json:"next_attempt,omitzero"`
+	Deadline       time.Time         `json:"deadline,omitzero"`
+	LastError      *smpp.StatusError `json:"last_error,omitempty"`
+	Route          string            `json:"route,omitempty"`
+	Pool           string            `json:"pool,omitempty"`
+	AwaitHandset   bool              `json:"await_handset,omitempty"`
+	ThrottledSince time.Time         `json:"throttled_since,omitzero"`
+}
+
+func (p *PendingSubmit) progress() (string, error) {
+	data, err := json.Marshal(&progress{p.RetryCount, p.EnqueuedAt, p.NextAttempt, p.Deadline, p.LastError, p.Route, p.Pool, p.AwaitHandset, p.ThrottledSince})
+	return string(data), err
 }
 
 // PendingDeliver represents a DLR/MO that couldn't be delivered to an engine
 // (e.g. disconnected) and is queued for retry.
 type PendingDeliver struct {
-	TargetConnID string    `json:"target_conn_id"`
-	MSISDN       string    `json:"msisdn"`
-	PDUBody      []byte    `json:"pdu_body"`
-	ESMClass     byte      `json:"esm_class"`
-	SourceAddr   string    `json:"source_addr"`
-	DestAddr     string    `json:"dest_addr"`
-	EnqueuedAt   time.Time `json:"enqueued_at"`
+	TargetConnID string
+	MSISDN       string
+	PDUBody      []byte
+	ESMClass     byte
+	SourceAddr   string
+	DestAddr     string
+	EnqueuedAt   time.Time
 }
 
-// MessageStore provides disk-backed message storage using Pebble.
-// Key namespaces:
-//   - "msg:{smppMsgID}"                  -> SubmitRecord (message cache)
-//   - "retry:{timestamp}:{id}"          -> PendingDeliver (northbound retry queue)
-//   - "submit-retry:{due}:{id}"         -> PendingSubmit (southbound retry queue)
-//   - "submit-lane:{pool}:{due}:{id}"   -> PendingSubmit waiting for room at its next hop (lanes.go)
-//   - "submit-wait:{msisdn}:{id}"       -> key of a held message in the retry queue
-//   - "callback:{id}"                   -> CallbackRecord, the callback URL of a message without a receipt yet
-//   - "webhook:{target}:{due}:{n}"      -> queuedCallback an HTTP target has not taken yet (webhooks.go)
-//   - "submit-active:{id}"              -> PendingSubmit an accepted message that is not in the retry queue and has no result yet, or whose pool still owes the receipt
-//
-// Counts are approximate; atomic counters track entry counts so
-// MessageCount()/PendingRetryCount() are O(1) instead of full prefix scans.
-type MessageStore struct {
-	db     *pebble.DB
-	logger *zap.Logger
+func (d *PendingDeliver) isMO() bool { return !smpp.IsDLR(d.ESMClass) }
 
-	// Incremental counters -- updated on write/delete, read via Load().
-	msgCount     atomic.Int64             // msg: entries (approximate)
-	retryCount   atomic.Int64             // retry: entries (approximate)
-	submitQueued [queueCount]atomic.Int64 // submit-retry: entries by PendingSubmit.queue
-	logCount     atomic.Int64             // log: entries (approximate)
-
-	// submitRetryMu: draining the submit retry queue and moving messages in it
-	// exclude each other.
-	submitRetryMu sync.Mutex
-
-	// Messages waiting for room at a next hop, by its name (submit-lane:).
-	laneMu    sync.Mutex
-	laneCount map[string]int
-	dropMu    sync.Mutex // DropDeliver looks before it counts
-
-	// Queues per account (queue_accounts.go).
-	accounts accountQueues
-
-	// recordMu serialises the changes of one message's log entry and REST
-	// status, by its gateway id: two receipts for a message, or a receipt and
-	// the submit's own result, must see each other's change.
-	recordMu [numShards]sync.Mutex
-
-	// logHook sees every message log entry that is written, with the status
-	// it had before ("" for a new entry); the CDRs come from it (cdr.go). For
-	// an update it runs under the message's recordMu.
-	logHook atomic.Pointer[func(prev string, e *MessageLogEntry)]
-
-	unsynced atomic.Bool // there are writes for syncLoop
-	closeMu  sync.Mutex  // Close against Sync
-	closed   bool
-	stop     chan struct{}
-	syncer   sync.WaitGroup
-}
-
-// NewMessageStore opens a Pebble database at the given directory.
-func NewMessageStore(dataDir string, logger *zap.Logger) (*MessageStore, error) {
-	opts := &pebble.Options{
-		// Use modest cache; most reads are hot-path lookups that hit block cache
-		Cache: pebble.NewCache(64 << 20), // 64MB
-	}
-	defer opts.Cache.Unref()
-
-	db, err := pebble.Open(dataDir, opts)
+// NewMessageStore opens the store in the PostgreSQL database that url names,
+// and brings its schema up to date. instance is the name of this gateway: one
+// that starts with the same name again takes over its messages at once,
+// another one when their claim has ended.
+func NewMessageStore(ctx context.Context, url, instance string, logger *zap.Logger) (*MessageStore, error) {
+	wdb, db, err := dbPools(ctx, url, writers)
 	if err != nil {
-		return nil, fmt.Errorf("open pebble store at %s: %w", dataDir, err)
+		return nil, err
 	}
-
-	s := &MessageStore{db: db, logger: logger, stop: make(chan struct{}), laneCount: map[string]int{}}
+	bg, cancel := context.WithCancel(context.Background())
+	s := &MessageStore{db: db, wdb: wdb, logger: logger, instance: instance, lost: make(chan struct{}), cancel: cancel,
+		laneCount: map[string]int{}, ending: NewShardMap[struct{}]()}
 	s.accounts.init()
-	if err := s.countSubmitQueues(); err != nil {
-		_ = db.Close()
-		return nil, fmt.Errorf("count the submit retry queue: %w", err)
+	s.close = sync.OnceValue(s.end)
+	if err := s.open(ctx); err != nil {
+		cancel()
+		db.Close()
+		wdb.Close()
+		return nil, fmt.Errorf("PostgreSQL: %w", err)
 	}
-	if err := s.countReceiptQueue(); err != nil {
-		_ = db.Close()
-		return nil, fmt.Errorf("count the receipt queue: %w", err)
+	closing, closeNow := context.WithCancel(context.Background())
+	s.closing, s.closed = closeNow, closing.Done()
+	s.w = newWriter(wdb, s.id, logger)
+	s.w.cdrs = func() bool { return s.cdrs.Load().enabled() }
+	s.w.claimLost = s.loseClaim
+	s.w.back = func() { // the idle connections are those from before
+		db.Reset()
+		wdb.Reset()
 	}
-	if err := s.loadPaused(); err != nil {
-		_ = db.Close()
-		return nil, fmt.Errorf("read the paused accounts: %w", err)
-	}
-	s.syncer.Add(1)
-	go s.syncLoop()
+	s.claims.Add(1)
+	go func() {
+		defer s.claims.Done()
+		s.extendClaims(bg)
+	}()
 	return s, nil
 }
 
-// syncInterval is how much of the last writes a crash can lose. Pebble keeps
-// up to 32 KB of them in memory until something asks for a sync.
-const syncInterval = 10 * time.Millisecond
-
-// syncLoop brings the writes of the delivery records to the disk.
-func (s *MessageStore) syncLoop() {
-	defer s.syncer.Done()
-	ticker := time.NewTicker(syncInterval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ticker.C:
-			if s.unsynced.Swap(false) {
-				if err := s.db.LogData(nil, pebble.Sync); err != nil {
-					s.logger.Error("cannot sync the store", zap.Error(err))
-				}
-			}
-		case <-s.stop:
-			return
-		}
-	}
-}
-
-// StoreSubmit persists the record of a submit the SMSC accepted, by the id it
-// gave. It is written at once: the router publishes the correlation after it,
-// and the receipt's DeleteSubmit must not be overtaken.
-func (s *MessageStore) StoreSubmit(record *SubmitRecord) error {
-	data, err := json.Marshal(record)
-	if err != nil {
-		return fmt.Errorf("marshal submit record: %w", err)
-	}
-	if err := s.db.Set([]byte("msg:"+record.SmscMsgID), data, pebble.NoSync); err != nil {
+func (s *MessageStore) open(ctx context.Context) error {
+	if err := checkServer(ctx, s.db, s.logger); err != nil {
 		return err
 	}
-	s.msgCount.Add(1)
-	return nil
-}
-
-// GetSubmit retrieves a submit record by SMPP message ID.
-func (s *MessageStore) GetSubmit(smppMsgID string) (*SubmitRecord, error) {
-	key := []byte("msg:" + smppMsgID)
-	data, closer, err := s.db.Get(key)
-	if err != nil {
-		if err == pebble.ErrNotFound {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("get submit record: %w", err)
-	}
-	defer func() { _ = closer.Close() }()
-
-	var record SubmitRecord
-	if err := json.Unmarshal(data, &record); err != nil {
-		return nil, fmt.Errorf("unmarshal submit record: %w", err)
-	}
-	return &record, nil
-}
-
-// DeleteSubmit removes a submit record keyed by SMSC message ID.
-func (s *MessageStore) DeleteSubmit(smscMsgID string) error {
-	defer s.unsynced.Store(true)
-	key := []byte("msg:" + smscMsgID)
-	if err := s.db.Delete(key, pebble.NoSync); err != nil {
+	if err := migrate(ctx, s.db, s.logger); err != nil {
 		return err
 	}
-	s.msgCount.Add(-1)
-	return nil
-}
-
-// retryKey is the key of a pending deliver. It sorts by time.
-func retryKey(id string, pending *PendingDeliver) string {
-	return fmt.Sprintf("retry:%020d:%s", pending.EnqueuedAt.UnixNano(), id)
-}
-
-// EnqueueRetry stores a pending deliver for later retry.
-func (s *MessageStore) EnqueueRetry(id string, pending *PendingDeliver) error {
-	data, err := json.Marshal(pending)
-	if err != nil {
-		return fmt.Errorf("marshal pending deliver: %w", err)
-	}
-	defer s.unsynced.Store(true)
-	if err := s.db.Set([]byte(retryKey(id, pending)), data, pebble.NoSync); err != nil {
+	if err := s.keepPartitions(ctx, "message_log", 0, day/4); err != nil {
 		return err
 	}
-	s.retryCount.Add(1)
-	s.accounts.addDeliver(pending, 1)
-	return nil
+	if err := s.keepPartitions(ctx, "cdrs", 0, day); err != nil {
+		return err
+	}
+	if err := s.claim(ctx); err != nil {
+		return err
+	}
+	return s.count(ctx)
 }
 
-// storedDeliver is an entry of the queue of receipts and MO.
-type storedDeliver struct {
-	key string
-	PendingDeliver
-}
-
-var errEnough = errors.New("enough")
-
-// StoredDelivers returns the receipts and MO that take accepts, oldest first,
-// and removes those older than maxAge. It reads on while more says so. The
-// entries stay in the store until DropDeliver.
-func (s *MessageStore) StoredDelivers(maxAge time.Duration, more func() bool, take func(*storedDeliver) bool) ([]*storedDeliver, error) {
-	stale := time.Now().Add(-maxAge)
-	var out, old []*storedDeliver
-	err := s.ScanPrefix("retry:", func(key string, data []byte) error {
-		if !more() {
-			return errEnough
-		}
-		d := &storedDeliver{key: key}
-		if err := json.Unmarshal(data, &d.PendingDeliver); err != nil {
-			return nil
-		}
-		switch {
-		case d.EnqueuedAt.Before(stale):
-			old = append(old, d)
-		case take(d):
-			out = append(out, d)
-		}
+// count counts what waits when the store opens.
+func (s *MessageStore) count(ctx context.Context) error {
+	rows, err := s.db.Query(ctx, "SELECT account, lane, queue, count(*) FROM messages WHERE waits GROUP BY 1, 2, 3")
+	if err != nil {
+		return err
+	}
+	var account, lane string
+	var queue, n int
+	if _, err := pgx.ForEachRow(rows, []any{&account, &lane, &queue, &n}, func() error {
+		s.countWaiting(account, lane, queue, n)
+		return nil
+	}); err != nil {
+		return err
+	}
+	if rows, err = s.db.Query(ctx, "SELECT account, mo, count(*) FROM to_clients GROUP BY 1, 2"); err != nil {
+		return err
+	}
+	var mo bool
+	if _, err := pgx.ForEachRow(rows, []any{&account, &mo, &n}, func() error {
+		s.retryCount.Add(int64(n))
+		s.accounts.addDelivers(account, mo, n)
+		return nil
+	}); err != nil {
+		return err
+	}
+	return s.ScanPrefix(pausedPrefix, func(key string, _ []byte) error {
+		s.accounts.pause[strings.TrimPrefix(key, pausedPrefix)] = true
 		return nil
 	})
-	if errors.Is(err, errEnough) {
-		err = nil
+}
+
+func (s *MessageStore) query() (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.Background(), queryTimeout)
+}
+
+// Down returns since when the database has not taken writes, and why; zero if
+// it does.
+func (s *MessageStore) Down() (time.Time, error) { return s.w.state() }
+
+// ---- the way of a message ----
+
+func uuidOf(id string) msgUUID {
+	u, ok := parseMsgID(id)
+	if !ok {
+		panic("not a message id: " + id)
 	}
-	for _, d := range old {
-		if err := s.DropDeliver(d); err != nil {
-			return out, err
+	return u
+}
+
+// Accept stores a new message. done gets the result when it is committed; it
+// must not wait for anything. After an error the message is not stored.
+func (s *MessageStore) Accept(p *PendingSubmit, done func(error)) {
+	s.w.put(&change{kind: changeAccept, id: uuidOf(p.GwMsgID), p: p, done: done})
+}
+
+// MarkSent stores that a message is about to be sent. Only when it returns nil
+// may the message be sent: with errNotOurs another instance has it. While the
+// database is away it waits.
+func (s *MessageStore) MarkSent(p *PendingSubmit) error {
+	return s.w.write(&change{kind: changeSent, id: uuidOf(p.GwMsgID), again: p.Sent})
+}
+
+// Unsent stores that a message of MarkSent was not sent after all and is sent
+// some other way.
+func (s *MessageStore) Unsent(p *PendingSubmit) error {
+	return s.w.write(&change{kind: changeUnsent, id: uuidOf(p.GwMsgID)})
+}
+
+// Answered stores that the next hop accepted a message (SmscMsgID, Route, Pool,
+// ReceiptDue). stored is called when that is done; nobody has to wait for it.
+func (s *MessageStore) Answered(p *PendingSubmit, stored func()) {
+	s.w.put(&change{kind: changeAnswered, id: uuidOf(p.GwMsgID), p: p, at: cmp.Or(p.DeliveredAt, time.Now()), lazy: true,
+		cost: s.cdrs.Load().costOf(p.ConnID, CDRSubmit), done: func(err error) {
+			if err != nil && !errors.Is(err, errStoreClosed) {
+				s.logger.Error("the answer to a message is not stored", zap.String("gw_msg_id", p.GwMsgID), zap.Error(err))
+			}
+			stored()
+		}})
+}
+
+// NoReceipt ends the wait for the receipt of a message with ReceiptDue.
+func (s *MessageStore) NoReceipt(gwMsgID string) {
+	s.w.put(&change{kind: changeNoReceipt, id: uuidOf(gwMsgID), lazy: true})
+}
+
+// SetFinal stores the result of a message before its client hears of it, so
+// that it hears the same after a crash.
+func (s *MessageStore) SetFinal(p *PendingSubmit) error {
+	return s.w.write(&change{kind: changeFinal, id: uuidOf(p.GwMsgID), p: p})
+}
+
+// result is how a message ended.
+type result struct {
+	id, account string
+	smscID      string
+	stat        string          // of the receipt
+	reason      *string         // nil: that of the last attempt stays
+	http        *queuedCallback // the callback that reports it
+}
+
+// logStatus is the status in the message log for that of a receipt.
+func logStatus(stat string) string {
+	if stat == "DELIVRD" {
+		return "delivered"
+	}
+	return "failed"
+}
+
+// End moves a message to the log, with its result. stored (may be nil) is
+// called when that is done.
+func (s *MessageStore) End(r result, stored func(error)) {
+	e := &ended{smscID: r.smscID, status: logStatus(r.stat), dlr: r.stat, reason: r.reason, http: r.http}
+	if e.status == "delivered" {
+		e.deliveredCost = s.cdrs.Load().costOf(r.account, CDRDelivery)
+	}
+	keys := []string{r.id}
+	if r.smscID != "" {
+		keys = append(keys, "smsc:"+r.smscID)
+	}
+	for _, k := range keys {
+		s.ending.Set(k, struct{}{})
+	}
+	s.w.put(&change{kind: changeEnd, id: uuidOf(r.id), at: time.Now(), end: e, lazy: stored == nil, done: func(err error) {
+		for _, k := range keys {
+			s.ending.Delete(k)
+		}
+		if stored != nil {
+			stored(err)
+		} else if err != nil && !errors.Is(err, errStoreClosed) {
+			s.logger.Error("the end of a message is not stored", zap.String("gw_msg_id", r.id), zap.Error(err))
+		}
+	}})
+}
+
+// FindSubmit returns the message that the next hop gave an id, nil for none.
+func (s *MessageStore) FindSubmit(smscID string) (*SubmitRecord, error) {
+	if _, ok := s.ending.Get("smsc:" + smscID); ok { // before the query: the end can be stored meanwhile
+		return nil, nil
+	}
+	ctx, cancel := s.query()
+	defer cancel()
+	r := &SubmitRecord{SmscMsgID: smscID}
+	var id msgUUID
+	// MATERIALIZED, or PostgreSQL may walk through all messages in the order of their ids.
+	err := s.db.QueryRow(ctx, `WITH m AS MATERIALIZED (SELECT id, account, msisdn, source, callback_url, reference FROM messages WHERE smsc_id = $1 AND smsc_id <> '')
+		SELECT * FROM m ORDER BY id DESC LIMIT 1`, pgText(smscID)).
+		Scan(&id, &r.NorthConnID, &r.MSISDN, &r.SourceAddr, &r.CallbackURL, &r.Reference)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	r.GwMsgID = idString(id)
+	return r, err
+}
+
+const submitColumns = "id, account, msisdn, source, route, pool, smsc_id, reason, callback_url, reference, key_id, body, state, receipt_due, held, due, answered_at, progress, final, lane"
+
+func scanSubmit(row pgx.CollectableRow) (*PendingSubmit, error) {
+	p := &PendingSubmit{}
+	var id msgUUID
+	var state int
+	var held bool
+	var due, answered *time.Time
+	var prog, final []byte
+	if err := row.Scan(&id, &p.ConnID, &p.MSISDN, &p.SourceAddr, &p.Route, &p.Pool, &p.SmscMsgID, &p.Reason, &p.CallbackURL, &p.Reference, &p.KeyID,
+		&p.RawBody, &state, &p.ReceiptDue, &held, &due, &answered, &prog, &final, &p.Lane); err != nil {
+		return nil, err
+	}
+	p.GwMsgID, p.EnqueuedAt, p.Sent = idString(id), idTime(id), state > 0
+	if strings.ContainsRune(p.SourceAddr+p.MSISDN, '\uFFFD') && len(p.RawBody) > 0 {
+		p.SourceAddr, p.MSISDN = ParseSubmitSMAddresses(p.RawBody) // another character set
+	}
+	if prog != nil {
+		var g progress
+		if err := json.Unmarshal(prog, &g); err != nil {
+			return nil, fmt.Errorf("message %s: %w", p.GwMsgID, err)
+		}
+		p.RetryCount, p.EnqueuedAt, p.NextAttempt, p.Deadline, p.LastError = g.RetryCount, g.EnqueuedAt, g.NextAttempt, g.Deadline, g.LastError
+		p.AwaitHandset, p.ThrottledSince = g.AwaitHandset, g.ThrottledSince
+		p.Route, p.Pool = cmp.Or(p.Route, g.Route), cmp.Or(p.Pool, g.Pool)
+	}
+	if held && due != nil {
+		p.NextAttempt = *due // an alert moves it
+	}
+	if answered != nil {
+		p.DeliveredAt = *answered
+	}
+	if final != nil {
+		p.Final = &finalReceipt{}
+		if err := json.Unmarshal(final, p.Final); err != nil {
+			return nil, fmt.Errorf("message %s: %w", p.GwMsgID, err)
 		}
 	}
-	return out, err
+	return p, nil
 }
 
-// HasDeliver reports whether an entry of StoredDelivers is still there.
-func (s *MessageStore) HasDeliver(d *storedDeliver) (bool, error) {
-	_, closer, err := s.db.Get([]byte(d.key))
-	if errors.Is(err, pebble.ErrNotFound) {
+// ActiveDeliveries returns the messages that an earlier start left without a
+// result although they may have been sent, or whose client has not got its
+// receipt. Call it before the first delivery.
+func (s *MessageStore) ActiveDeliveries() ([]*PendingSubmit, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*queryTimeout)
+	defer cancel()
+	rows, err := s.db.Query(ctx, "SELECT "+submitColumns+" FROM messages WHERE owner = $1 AND (state = 1 OR final IS NOT NULL OR receipt_due) ORDER BY id", s.id)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, scanSubmit)
+}
+
+// AwaitsReceipt reports whether a message with ReceiptDue has not ended yet.
+func (s *MessageStore) AwaitsReceipt(gwMsgID string) (due bool, err error) {
+	if _, ok := s.ending.Get(gwMsgID); ok {
 		return false, nil
-	} else if err != nil {
-		return false, err
 	}
-	return true, closer.Close()
+	ctx, cancel := s.query()
+	defer cancel()
+	err = s.db.QueryRow(ctx, "SELECT EXISTS (SELECT FROM messages WHERE id = $1 AND receipt_due)", uuidOf(gwMsgID)).Scan(&due)
+	return due, err
 }
 
-// DropDeliver removes an entry of StoredDelivers. One that is gone already, for
-// example because it expired while its client was answering, is not counted
-// again.
-func (s *MessageStore) DropDeliver(d *storedDeliver) error {
-	s.dropMu.Lock()
-	defer s.dropMu.Unlock()
-	_, closer, err := s.db.Get([]byte(d.key))
-	if errors.Is(err, pebble.ErrNotFound) {
-		return nil
-	} else if err != nil {
-		return err
-	}
-	_ = closer.Close()
-	if err := s.db.Delete([]byte(d.key), pebble.NoSync); err != nil {
-		return err
-	}
-	s.retryCount.Add(-1)
-	s.accounts.addDeliver(&d.PendingDeliver, -1)
-	return nil
-}
+// ---- messages that wait ----
 
-const (
-	submitRetryPrefix = "submit-retry:"
-	submitLanePrefix  = "submit-lane:"
-)
-
-// lanePrefix is the key prefix of the messages waiting for room at a next hop.
-func lanePrefix(pool string) string { return submitLanePrefix + url.QueryEscape(pool) + ":" }
-
-// retryKeys returns the keys of a queued submit: its place in the queue, by
-// the time it is due, and for a held message the one to find it by handset.
-func (p *PendingSubmit) retryKeys() (queue, wait []byte) {
-	due := p.EnqueuedAt
-	if !p.NextAttempt.IsZero() {
-		due = p.NextAttempt
-		wait = []byte("submit-wait:" + waitKeyDigits(p.MSISDN) + ":" + p.GwMsgID)
-	}
-	prefix := submitRetryPrefix
-	if p.Lane != "" {
-		prefix = lanePrefix(p.Lane)
-	}
-	return []byte(fmt.Sprintf("%s%020d:%s", prefix, due.UnixNano(), p.GwMsgID)), wait
-}
-
-// queue is what a message in the submit retry queue waits for.
+// What a message waits for: queueReady, queueRetry, queueCoverage.
 func (p *PendingSubmit) queue() int {
 	switch {
 	case p.AwaitHandset:
@@ -370,96 +449,52 @@ func (p *PendingSubmit) queue() int {
 	}
 }
 
-func (p *PendingSubmit) activeKey() []byte { return []byte("submit-active:" + p.GwMsgID) }
-
-// RecordDelivery records how far the delivery has come, for ActiveDeliveries.
-// That a message is about to be sent is on the disk when this returns:
-// otherwise a crash could lead to a second copy.
-func (s *MessageStore) RecordDelivery(p *PendingSubmit) error {
-	data, err := json.Marshal(p)
-	if err != nil {
-		return fmt.Errorf("marshal pending submit: %w", err)
-	}
-	opts := pebble.NoSync
-	if p.Sent && p.SmscMsgID == "" && p.Final == nil {
-		opts = pebble.Sync
-	}
-	defer s.unsynced.Store(true) // after the write, or syncLoop could miss it
-	return s.db.Set(p.activeKey(), data, opts)
+// Wait puts a message back to wait for its next attempt (NextAttempt, else
+// EnqueuedAt) or for room at a next hop (Lane). It returns when that is stored.
+func (s *MessageStore) Wait(p *PendingSubmit) error {
+	res := make(chan error, 1)
+	s.wait(p, false, func(err error) { res <- err })
+	return <-res
 }
 
-// EndDelivery removes the record of RecordDelivery or DrainSubmitRetries. The
-// removal waits for the disk, so it looks first: the record of a message that an
-// SMSC only accepted is long gone when the receipt comes.
-func (s *MessageStore) EndDelivery(gwMsgID string) {
-	if there, err := s.DeliveryRecorded(gwMsgID); err == nil && !there {
+// WaitSoon is Wait for a caller with more to do. failed is called when the
+// message could not be stored, which is not for lack of a database: then it
+// stays with the writer until there is one.
+func (s *MessageStore) WaitSoon(p *PendingSubmit, failed func(error)) {
+	s.wait(p, true, func(err error) {
+		if err != nil {
+			failed(err)
+		}
+	})
+}
+
+func (s *MessageStore) wait(p *PendingSubmit, lazy bool, done func(error)) {
+	q := *p // the caller may go on with it
+	// Counted first: it can be taken out as soon as it is written.
+	s.countWaiting(q.ConnID, q.Lane, q.queue(), 1)
+	s.w.put(&change{kind: changeWait, id: uuidOf(q.GwMsgID), p: &q, lazy: lazy, done: func(err error) {
+		if err != nil {
+			s.countWaiting(q.ConnID, q.Lane, q.queue(), -1)
+		}
+		done(err)
+	}})
+}
+
+// countWaiting counts messages into or out of the queue.
+func (s *MessageStore) countWaiting(account, lane string, queue, delta int) {
+	s.submitQueued[queue].Add(int64(delta))
+	s.accounts.add(account, queue, delta)
+	s.countLane(lane, delta)
+}
+
+func (s *MessageStore) countLane(lane string, delta int) {
+	if lane == "" {
 		return
 	}
-	defer s.unsynced.Store(true)
-	_ = s.DeleteKey(string((&PendingSubmit{GwMsgID: gwMsgID}).activeKey()))
-}
-
-// DeliveryRecorded reports whether a message has a record of RecordDelivery.
-func (s *MessageStore) DeliveryRecorded(gwMsgID string) (bool, error) {
-	_, closer, err := s.db.Get((&PendingSubmit{GwMsgID: gwMsgID}).activeKey())
-	if errors.Is(err, pebble.ErrNotFound) {
-		return false, nil
-	} else if err != nil {
-		return false, err
-	}
-	return true, closer.Close()
-}
-
-// ActiveDeliveries returns the messages that were being delivered when the
-// gateway stopped. Call it before the first delivery.
-func (s *MessageStore) ActiveDeliveries() ([]*PendingSubmit, error) {
-	var out []*PendingSubmit
-	err := s.ScanPrefix("submit-active:", func(_ string, data []byte) error {
-		var p PendingSubmit
-		if err := json.Unmarshal(data, &p); err != nil {
-			return err
-		}
-		out = append(out, &p)
-		return nil
-	})
-	return out, err
-}
-
-// EnqueueSubmitRetry puts a message into the retry queue. Its active record
-// ends in the same write.
-func (s *MessageStore) EnqueueSubmitRetry(pending *PendingSubmit) error {
-	data, err := json.Marshal(pending)
-	if err != nil {
-		return fmt.Errorf("marshal pending submit: %w", err)
-	}
-	batch := s.db.NewBatch()
-	defer func() { _ = batch.Close() }()
-	key, wait := pending.retryKeys()
-	_ = batch.Set(key, data, nil)
-	if wait != nil {
-		_ = batch.Set(wait, key, nil)
-	}
-	_ = batch.Delete(pending.activeKey(), nil)
-	defer s.unsynced.Store(true)
-	// Counted first: a drain can take the message out as soon as it is written.
-	s.countQueued(pending, 1)
-	if err := batch.Commit(pebble.NoSync); err != nil {
-		s.countQueued(pending, -1)
-		return err
-	}
-	return nil
-}
-
-// countQueued counts a message into or out of the submit queue.
-func (s *MessageStore) countQueued(p *PendingSubmit, delta int) {
-	s.submitQueued[p.queue()].Add(int64(delta))
-	s.accounts.add(p.ConnID, p.queue(), delta)
-	if p.Lane != "" {
-		s.laneMu.Lock()
-		if s.laneCount[p.Lane] += delta; s.laneCount[p.Lane] <= 0 {
-			delete(s.laneCount, p.Lane)
-		}
-		s.laneMu.Unlock()
+	s.laneMu.Lock()
+	defer s.laneMu.Unlock()
+	if s.laneCount[lane] += delta; s.laneCount[lane] <= 0 {
+		delete(s.laneCount, lane)
 	}
 }
 
@@ -477,140 +512,112 @@ func (s *MessageStore) Lanes() []string {
 	return slices.Collect(maps.Keys(s.laneCount))
 }
 
-// ReleaseSubmitRetries makes the messages held for a handset due at the given
-// time and returns their number.
-func (s *MessageStore) ReleaseSubmitRetries(msisdn string, due time.Time) (int, error) {
-	s.submitRetryMu.Lock()
-	defer s.submitRetryMu.Unlock()
-	batch := s.db.NewBatch()
-	defer func() { _ = batch.Close() }()
-	n := 0
-	err := s.ScanPrefix("submit-wait:"+waitKeyDigits(msisdn)+":", func(_ string, key []byte) error {
-		var p PendingSubmit
-		if err := s.GetJSON(string(key), &p); err == pebble.ErrNotFound {
-			return nil
-		} else if err != nil {
-			return fmt.Errorf("%s: %w", key, err)
-		}
-		n++
-		if p.NextAttempt.Before(due) {
-			return nil
-		}
-		_ = batch.Delete(append([]byte(nil), key...), nil)
-		p.NextAttempt = due
-		data, err := json.Marshal(&p)
-		if err != nil {
-			return err
-		}
-		queue, wait := p.retryKeys()
-		_ = batch.Set(queue, data, nil)
-		_ = batch.Set(wait, queue, nil)
-		return nil
-	})
-	if err != nil {
-		return 0, err
-	}
-	return n, batch.Commit(pebble.NoSync)
+// ReleaseSubmitRetries makes the messages held for a handset due at the given time and
+// returns their number.
+func (s *MessageStore) ReleaseSubmitRetries(msisdn string, due time.Time) (n int, err error) {
+	ctx, cancel := s.query()
+	defer cancel()
+	digits := waitKeyDigits(msisdn)
+	err = s.db.QueryRow(ctx, `WITH u AS (UPDATE messages SET due = $2 WHERE held AND waits AND msisdn = ANY($1::text[]) AND due > $2)
+		SELECT count(*) FROM messages WHERE held AND waits AND msisdn = ANY($1::text[])`, []string{pgText(digits), pgText("+" + digits)}, due).Scan(&n)
+	return n, err
 }
 
-// DrainSubmitRetries takes up to limit submit retries that are due out of the
-// queue. They are recorded as active in the same write, until EndDelivery or
-// EnqueueSubmitRetry. Pass limit <= 0 for unlimited. A paused account's
-// messages stay in the queue until it is resumed.
+// DrainSubmitRetries takes up to limit messages whose next attempt is due out
+// of the queue: they are this instance's then. Pass limit <= 0 for unlimited. A
+// paused account's messages stay in the queue until it is resumed.
 func (s *MessageStore) DrainSubmitRetries(limit int) ([]*PendingSubmit, error) {
-	return s.drainSubmits(submitRetryPrefix, limit)
+	return s.take("", limit)
 }
 
 // DrainLane does the same for the messages that wait for room at a next hop.
 // Those of a paused account go to the general queue.
 func (s *MessageStore) DrainLane(pool string, limit int) ([]*PendingSubmit, error) {
-	return s.drainSubmits(lanePrefix(pool), limit)
+	paused := s.accounts.pausedList()
+	if len(paused) > 0 {
+		ctx, cancel := s.query()
+		defer cancel()
+		tag, err := s.db.Exec(ctx, "UPDATE messages SET lane = '' WHERE waits AND lane = $1 AND account = ANY($2::text[])", pgText(pool), paused)
+		if err != nil {
+			return nil, err
+		}
+		s.countLane(pool, -int(tag.RowsAffected()))
+	}
+	return s.take(pool, limit)
 }
 
-func (s *MessageStore) drainSubmits(prefix string, limit int) ([]*PendingSubmit, error) {
-	s.submitRetryMu.Lock()
-	defer s.submitRetryMu.Unlock()
-	iter, err := s.db.NewIter(&pebble.IterOptions{
-		LowerBound: []byte(prefix),
-		UpperBound: []byte(fmt.Sprintf("%s%020d:", prefix, time.Now().UnixNano())),
-	})
+func (s *MessageStore) take(lane string, limit int) ([]*PendingSubmit, error) {
+	if limit <= 0 {
+		limit = 1 << 30
+	}
+	list, err := s.takeWaiting(nil, "lane = $1 AND due <= $2 AND NOT account = ANY($3::text[]) ORDER BY due LIMIT $4",
+		pgText(lane), time.Now(), s.accounts.pausedList(), limit)
+	slices.SortStableFunc(list, func(a, b *PendingSubmit) int { return a.dueAt().Compare(b.dueAt()) })
+	return list, err
+}
+
+// takeWaiting takes the waiting messages of a condition out of the queue: they are
+// this instance's then, with a result if final is not nil. When the connection breaks
+// it is not known whether they are. So it goes on until the database says it, or the
+// store closes: nobody else would look after them.
+func (s *MessageStore) takeWaiting(final []byte, where string, args ...any) ([]*PendingSubmit, error) {
+	ctx, cancel := s.query()
+	defer cancel()
+	rows, err := s.db.Query(ctx, "SELECT id FROM messages WHERE waits AND "+where, args...)
 	if err != nil {
-		return nil, fmt.Errorf("create submit retry iterator: %w", err)
+		return nil, err
 	}
-	defer func() { _ = iter.Close() }()
-
-	var results []*PendingSubmit
-	var parked []string // lanes of the messages moved to the general queue
-	batch := s.db.NewBatch()
-	defer func() { _ = batch.Close() }()
-	deleted := 0
-
-	for iter.First(); iter.Valid(); iter.Next() {
-		if limit > 0 && deleted >= limit {
-			break
-		}
-
-		var pending PendingSubmit
-		val, err := iter.ValueAndErr()
-		if err != nil {
-			continue
-		}
-		if err := json.Unmarshal(val, &pending); err != nil {
-			continue
-		}
-		keyCopy := make([]byte, len(iter.Key()))
-		copy(keyCopy, iter.Key())
-		if s.accounts.paused(pending.ConnID) {
-			if pending.Lane != "" {
-				parked = append(parked, pending.Lane)
-				pending.Lane = ""
-				data, err := json.Marshal(&pending)
-				if err != nil {
-					return nil, err
-				}
-				queue, _ := pending.retryKeys()
-				_ = batch.Delete(keyCopy, pebble.NoSync)
-				_ = batch.Set(queue, data, pebble.NoSync)
-			}
-			continue
-		}
-		results = append(results, &pending)
-		_ = batch.Delete(keyCopy, pebble.NoSync)
-		if _, wait := pending.retryKeys(); wait != nil {
-			_ = batch.Delete(wait, pebble.NoSync)
-		}
-		_ = batch.Set(pending.activeKey(), val, pebble.NoSync)
-		deleted++
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[msgUUID])
+	if err != nil || len(ids) == 0 {
+		return nil, err
 	}
-	if deleted == 0 && len(parked) == 0 {
-		return nil, nil
+	var result *string
+	if final != nil {
+		f := string(final)
+		result = &f
 	}
-
-	defer s.unsynced.Store(true)
-	if err := batch.Commit(pebble.NoSync); err != nil {
-		return nil, fmt.Errorf("commit submit retry drain batch: %w", err)
+	var list []*PendingSubmit
+	try := func(again bool) error {
+		ctx, cancel := s.query()
+		defer cancel()
+		b := &pgx.Batch{}
+		guard(b, s.id)
+		b.Queue(`UPDATE messages SET owner = $1, waits = false, final = $3::json WHERE id = ANY($2::uuid[]) AND (waits OR $4 AND owner = $1 AND state = 0)
+			RETURNING `+submitColumns, s.id, ids, result, again).Query(func(rows pgx.Rows) (err error) {
+			list, err = pgx.CollectRows(rows, scanSubmit)
+			return err
+		})
+		return s.db.SendBatch(ctx, b).Close()
 	}
-	for _, p := range results {
-		s.countQueued(p, -1)
+	for err = try(false); err != nil; err = try(true) {
+		switch {
+		case claimLost(err):
+			s.loseClaim()
+			return nil, ErrClaimLost
+		case dataError(err):
+			return nil, err
+		}
+		select {
+		case <-time.After(200 * time.Millisecond):
+		case <-s.closed:
+			return nil, errStoreClosed
+		}
+	}
+	for _, p := range list {
+		s.countWaiting(p.ConnID, p.Lane, p.queue(), -1)
 		p.Lane = ""
 	}
-	s.laneMu.Lock()
-	for _, l := range parked {
-		if s.laneCount[l]--; s.laneCount[l] <= 0 {
-			delete(s.laneCount, l)
-		}
+	return list, nil
+}
+
+func (p *PendingSubmit) dueAt() time.Time {
+	if !p.NextAttempt.IsZero() {
+		return p.NextAttempt
 	}
-	s.laneMu.Unlock()
-
-	return results, nil
+	return p.EnqueuedAt
 }
 
-// PendingRetryCount returns the approximate number of entries in the retry queue. O(1).
-func (s *MessageStore) PendingRetryCount() int {
-	return int(s.retryCount.Load())
-}
-
-// PendingSubmitRetryCount returns the number of entries in the submit retry queue. O(1).
+// PendingSubmitRetryCount returns how many messages wait.
 func (s *MessageStore) PendingSubmitRetryCount() int {
 	n := 0
 	for _, q := range s.SubmitQueues() {
@@ -619,8 +626,8 @@ func (s *MessageStore) PendingSubmitRetryCount() int {
 	return n
 }
 
-// SubmitQueues returns the entries of the submit retry queue by what they wait
-// for (queueReady, queueRetry, queueCoverage). O(1).
+// SubmitQueues returns the messages that wait by what they wait for
+// (queueReady, queueRetry, queueCoverage).
 func (s *MessageStore) SubmitQueues() (q [queueCount]int) {
 	for i := range q {
 		q[i] = int(s.submitQueued[i].Load())
@@ -628,479 +635,309 @@ func (s *MessageStore) SubmitQueues() (q [queueCount]int) {
 	return q
 }
 
-// countSubmitQueues counts the submit retry queue when the store opens.
-func (s *MessageStore) countSubmitQueues() error {
-	count := func(_ string, data []byte) error {
-		var p PendingSubmit
-		if err := json.Unmarshal(data, &p); err != nil {
-			return nil // DrainSubmitRetries skips it as well
-		}
-		s.countQueued(&p, 1)
-		return nil
+// ---- receipts and MO that wait for their client ----
+
+// storedDeliver is an entry of the queue of receipts and MO.
+type storedDeliver struct {
+	key string
+	PendingDeliver
+}
+
+// retryKey is the key of a pending deliver. It sorts by time.
+func retryKey(id string, pending *PendingDeliver) string {
+	return fmt.Sprintf("%020d:%s", pending.EnqueuedAt.UnixNano(), id)
+}
+
+// keyShard spreads what has no message id over the writers.
+func keyShard(key string) (u msgUUID) {
+	u[15] = byte(shardIndex(key))
+	return u
+}
+
+// EnqueueRetry stores a receipt or MO for its client.
+func (s *MessageStore) EnqueueRetry(id string, pending *PendingDeliver) error {
+	d := &storedDeliver{key: retryKey(id, pending), PendingDeliver: *pending}
+	s.countDeliver(d, 1)
+	err := s.w.write(&change{kind: changeKeep, id: keyShard(d.key), deliver: d})
+	if err != nil {
+		s.countDeliver(d, -1)
 	}
-	if err := s.ScanPrefix(submitRetryPrefix, count); err != nil {
+	return err
+}
+
+func (s *MessageStore) countDeliver(d *storedDeliver, delta int) {
+	s.retryCount.Add(int64(delta))
+	s.accounts.addDelivers(d.TargetConnID, d.isMO(), delta)
+}
+
+// StoredDelivers returns up to limit receipts and MO stored for an account (the
+// MO only, with mo), oldest first, except those with the keys in skip. They stay
+// in the store until DropDeliver.
+func (s *MessageStore) StoredDelivers(account string, mo bool, skip []string, limit int) ([]*storedDeliver, error) {
+	ctx, cancel := s.query()
+	defer cancel()
+	rows, err := s.db.Query(ctx, `SELECT key, account, msisdn, source, dest, esm, at, body FROM to_clients
+		WHERE account = $1 AND (mo OR NOT $2) AND NOT key = ANY($3::text[]) ORDER BY key LIMIT $4`, pgText(account), mo, notNil(skip), limit)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (*storedDeliver, error) {
+		d := &storedDeliver{}
+		var esm int16
+		err := row.Scan(&d.key, &d.TargetConnID, &d.MSISDN, &d.SourceAddr, &d.DestAddr, &esm, &d.EnqueuedAt, &d.PDUBody)
+		d.ESMClass = byte(esm)
+		return d, err
+	})
+}
+
+// StillStored returns which of the keys are still there.
+func (s *MessageStore) StillStored(keys []string) (map[string]bool, error) {
+	ctx, cancel := s.query()
+	defer cancel()
+	rows, err := s.db.Query(ctx, "SELECT key FROM to_clients WHERE key = ANY($1::text[])", keys)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]bool{}
+	var key string
+	_, err = pgx.ForEachRow(rows, []any{&key}, func() error { out[key] = true; return nil })
+	return out, err
+}
+
+// ExpireDelivers removes the receipts and MO older than maxAge.
+func (s *MessageStore) ExpireDelivers(maxAge time.Duration) error {
+	ctx, cancel := s.query()
+	defer cancel()
+	rows, err := s.db.Query(ctx, `WITH d AS (DELETE FROM to_clients WHERE key < $1 RETURNING account, mo) SELECT account, mo, count(*) FROM d GROUP BY 1, 2`,
+		retryKey("", &PendingDeliver{EnqueuedAt: time.Now().Add(-maxAge)}))
+	if err != nil {
 		return err
 	}
-	return s.ScanPrefix(submitLanePrefix, count)
+	var account string
+	var mo bool
+	var n int
+	_, err = pgx.ForEachRow(rows, []any{&account, &mo, &n}, func() error {
+		s.retryCount.Add(int64(-n))
+		s.accounts.addDelivers(account, mo, -n)
+		s.logger.Warn("receipts and MO removed: their client did not take them in time", zap.String("conn_id", account), zap.Bool("mo", mo), zap.Int("messages", n))
+		return nil
+	})
+	return err
 }
 
-// Cleanup removes submit records older than ttl
-// using a Pebble batch for efficient deletion.
-func (s *MessageStore) Cleanup(ttl time.Duration) (int, error) {
-	cutoff := time.Now().Add(-ttl)
-	deleted := 0
-	batch := s.db.NewBatch()
-	defer func() { _ = batch.Close() }()
+// DropDeliver removes an entry of StoredDelivers. One that is gone already, for
+// example because it expired while its client was answering, is not counted
+// again.
+func (s *MessageStore) DropDeliver(d *storedDeliver) error {
+	err := s.w.write(&change{kind: changeKept, id: keyShard(d.key), deliver: d})
+	if errors.Is(err, errNotOurs) {
+		return nil
+	}
+	if err == nil {
+		s.countDeliver(d, -1)
+	}
+	return err
+}
 
-	logDeleted := 0
+// PendingRetryCount returns how many receipts and MO wait for their client.
+func (s *MessageStore) PendingRetryCount() int { return int(s.retryCount.Load()) }
 
-	// Scan key prefixes: msg:{smscMsgID}, status:{gwMsgID}, log:{ts}:{id}, logidx:{id}.
-	for _, prefix := range []string{"msg:", "status:", "log:", "logidx:"} {
-		iter, err := s.db.NewIter(&pebble.IterOptions{
-			LowerBound: []byte(prefix),
-			UpperBound: []byte(prefix + "\xff"),
-		})
+// ---- HTTP callbacks that wait ----
+
+// PutCallback stores a callback, new or for its next attempt.
+func (s *MessageStore) PutCallback(c *queuedCallback) error {
+	q := *c
+	return s.w.write(&change{kind: changeHTTP, id: c.id, http: &q})
+}
+
+// DropCallback removes a callback.
+func (s *MessageStore) DropCallback(c *queuedCallback) error {
+	return s.w.write(&change{kind: changeHTTPDone, id: c.id})
+}
+
+// SetCallbackState writes the state of a receipt's callback to the message log.
+func (s *MessageStore) SetCallbackState(gwMsgID, state, reason string) {
+	s.w.put(&change{kind: changeCallback, id: uuidOf(gwMsgID), log: &MessageLogEntry{Callback: state, CallbackReason: reason}, lazy: true})
+}
+
+const callbackColumns = "id, url, msg_id, payload, due, queued, attempts"
+
+func scanCallback(row pgx.CollectableRow) (*queuedCallback, error) {
+	c := &queuedCallback{}
+	var of *msgUUID
+	err := row.Scan(&c.id, &c.URL, &of, &c.Payload, &c.due, &c.Queued, &c.Attempts)
+	if of != nil {
+		c.GwMsgID = idString(*of)
+	}
+	return c, err
+}
+
+// notNil is for = ANY: with NULL no row would do.
+func notNil[T any](s []T) []T {
+	if s == nil {
+		return []T{}
+	}
+	return s
+}
+
+// NextCallbacks returns the next callbacks of a target by the time they are
+// due, whether that is over or not, except those with the ids in skip.
+func (s *MessageStore) NextCallbacks(target string, skip []msgUUID, limit int) ([]*queuedCallback, error) {
+	ctx, cancel := s.query()
+	defer cancel()
+	rows, err := s.db.Query(ctx, "SELECT "+callbackColumns+" FROM to_http WHERE target = $1 AND NOT id = ANY($2::uuid[]) ORDER BY due, id LIMIT $3", pgText(target), notNil(skip), limit)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, scanCallback)
+}
+
+// OldCallbacks returns callbacks of a target that were queued before a time.
+func (s *MessageStore) OldCallbacks(target string, before time.Time, skip []msgUUID, limit int) ([]*queuedCallback, error) {
+	ctx, cancel := s.query()
+	defer cancel()
+	rows, err := s.db.Query(ctx, "SELECT "+callbackColumns+" FROM to_http WHERE target = $1 AND queued < $2 AND NOT id = ANY($3::uuid[]) LIMIT $4", pgText(target), before, notNil(skip), limit)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, scanCallback)
+}
+
+// CallbackTargets returns how many callbacks wait, by target.
+func (s *MessageStore) CallbackTargets() (map[string]int, error) {
+	ctx, cancel := s.query()
+	defer cancel()
+	rows, err := s.db.Query(ctx, "SELECT target, count(*) FROM to_http GROUP BY 1")
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]int{}
+	var target string
+	var n int
+	_, err = pgx.ForEachRow(rows, []any{&target, &n}, func() error { out[target] = n; return nil })
+	return out, err
+}
+
+// ---- keeping and closing ----
+
+// Cleanup removes what is older than ttl: the message log, and messages whose
+// receipt never came. The log goes in whole partitions of 6 hours, or of a day
+// when ttl is more than two days.
+func (s *MessageStore) Cleanup(ctx context.Context, ttl time.Duration) (int, error) {
+	step := day
+	if ttl <= 2*day {
+		step = day / 4
+	}
+	if err := s.keepPartitions(ctx, "message_log", ttl, step); err != nil {
+		return 0, err
+	}
+	if err := s.cdrs.Load().Prune(ctx); err != nil {
+		return 0, err
+	}
+	// In steps, so that no transaction keeps the vacuum waiting.
+	cutoff, deleted, last := time.Now().Add(-ttl), 0, msgUUID{}
+	for {
+		var n int
+		var next *msgUUID
+		err := s.db.QueryRow(ctx, `WITH b AS (SELECT id, state = 2 AND answered_at < $3 AS old FROM messages WHERE id > $1 AND id < $2 ORDER BY id LIMIT 10000),
+			d AS (DELETE FROM messages m USING b WHERE m.id = b.id AND b.old)
+			SELECT count(*) FILTER (WHERE old), (SELECT id FROM b ORDER BY id DESC LIMIT 1) FROM b`, last, firstID(cutoff), cutoff).Scan(&n, &next)
 		if err != nil {
-			return deleted, fmt.Errorf("create cleanup iterator for %s: %w", prefix, err)
+			return deleted, err
 		}
-
-		for iter.First(); iter.Valid(); iter.Next() {
-			val, err := iter.ValueAndErr()
-			if err != nil {
-				continue
-			}
-
-			// logidx: values are plain key strings, not JSON.
-			// Delete them if the referenced log: entry would be expired.
-			if prefix == "logidx:" {
-				// The value is the log key; look up the log entry's timestamp.
-				logData, logCloser, logErr := s.db.Get(val)
-				if logErr != nil {
-					// Referenced entry already gone — clean up the index.
-					keyCopy := make([]byte, len(iter.Key()))
-					copy(keyCopy, iter.Key())
-					_ = batch.Delete(keyCopy, pebble.NoSync)
-					deleted++
-					continue
-				}
-				var logTS struct {
-					UpdatedAt time.Time `json:"updated_at"`
-				}
-				_ = json.Unmarshal(logData, &logTS)
-				_ = logCloser.Close()
-				if !logTS.UpdatedAt.IsZero() && logTS.UpdatedAt.Before(cutoff) {
-					keyCopy := make([]byte, len(iter.Key()))
-					copy(keyCopy, iter.Key())
-					_ = batch.Delete(keyCopy, pebble.NoSync)
-					deleted++
-				}
-				continue
-			}
-
-			// Extract timestamp from either record type.
-			var ts struct {
-				SubmittedAt time.Time `json:"submitted_at"`
-				UpdatedAt   time.Time `json:"updated_at"`
-			}
-			if err := json.Unmarshal(val, &ts); err != nil {
-				continue
-			}
-			t := ts.SubmittedAt
-			if !ts.UpdatedAt.IsZero() {
-				t = ts.UpdatedAt
-			}
-			if t.Before(cutoff) {
-				keyCopy := make([]byte, len(iter.Key()))
-				copy(keyCopy, iter.Key())
-				_ = batch.Delete(keyCopy, pebble.NoSync)
-				deleted++
-				if prefix == "log:" {
-					logDeleted++
-				}
-			}
+		if deleted += n; next == nil {
+			return deleted, nil
 		}
-		_ = iter.Close()
+		last = *next
 	}
-
-	if deleted > 0 {
-		if err := batch.Commit(pebble.NoSync); err != nil {
-			return 0, fmt.Errorf("commit cleanup batch: %w", err)
-		}
-		// Decrement msgCount by non-log deletions; logCount by log deletions.
-		s.msgCount.Add(int64(-(deleted - logDeleted)))
-		s.logCount.Add(int64(-logDeleted))
-	}
-	return deleted, nil
 }
 
-// RunCleanup periodically purges expired messages and retry entries.
+// RunCleanup calls Cleanup now and then.
 func (s *MessageStore) RunCleanup(ctx context.Context, interval, ttl time.Duration, logger *zap.Logger) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
+		deleted, err := s.Cleanup(ctx, ttl)
+		if err != nil && ctx.Err() == nil {
+			logger.Warn("store cleanup error", zap.Error(err))
+		} else if deleted > 0 {
+			logger.Info("messages without a receipt removed", zap.Int("deleted", deleted))
+		}
 		select {
 		case <-ticker.C:
-			deleted, err := s.Cleanup(ttl)
-			if err != nil {
-				logger.Warn("store cleanup error", zap.Error(err))
-			} else if deleted > 0 {
-				logger.Info("store cleanup", zap.Int("deleted", deleted))
-			}
 		case <-ctx.Done():
 			return
 		}
 	}
 }
 
-// MessageCount returns the approximate number of stored messages. O(1) via atomic counter.
-func (s *MessageStore) MessageCount() int {
-	return int(s.msgCount.Load())
+// size counts the rows of a table: exactly up to 10,000, then as PostgreSQL
+// estimates it.
+func (s *MessageStore) size(table string, last *atomic.Int64) int {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	var n int64
+	err := s.db.QueryRow(ctx, "SELECT count(*) FROM (SELECT FROM "+table+" LIMIT 10001)").Scan(&n)
+	if err == nil && n > 10000 {
+		var estimate int64
+		err = s.db.QueryRow(ctx, `SELECT coalesce(sum(greatest(c.reltuples, 0)), 0)::bigint FROM pg_class c
+			WHERE c.oid = $1::regclass OR c.oid IN (SELECT inhrelid FROM pg_inherits WHERE inhparent = $1::regclass)`, table).Scan(&estimate)
+		n = max(n, estimate)
+	}
+	if err == nil {
+		last.Store(n)
+	}
+	return int(last.Load())
 }
 
-// Sync brings everything written so far to the disk. After Close there is
-// nothing left to do.
+// MessageCount returns the number of messages without a result, estimated when
+// there are many.
+func (s *MessageStore) MessageCount() int { return s.size("messages", &s.sizes.messages) }
+
+// MessageLogCount returns the number of messages with a result in the log,
+// estimated when there are many.
+func (s *MessageStore) MessageLogCount() int { return s.size("message_log", &s.sizes.log) }
+
+// closeWait is how long Sync and Close wait for a database that does not
+// answer. What is not stored then counts as after a crash.
+const closeWait = 5 * time.Second
+
+// Sync waits until everything handed over so far is stored.
 func (s *MessageStore) Sync() error {
-	s.closeMu.Lock()
-	defer s.closeMu.Unlock()
-	if s.closed {
-		return nil
-	}
-	return s.db.LogData(nil, pebble.Sync)
+	ctx, cancel := context.WithTimeout(context.Background(), closeWait)
+	defer cancel()
+	return s.w.flush(ctx)
 }
 
-// Close closes the Pebble database.
-func (s *MessageStore) Close() error {
-	s.closeMu.Lock()
-	defer s.closeMu.Unlock()
-	s.closed = true
-	close(s.stop)
-	s.syncer.Wait()
-	return s.db.Close()
+// Close stores what is left, and lets go of the messages that were not sent.
+func (s *MessageStore) Close() error { return s.close() }
+
+func (s *MessageStore) end() error {
+	s.closing()
+	ctx, cancel := context.WithTimeout(context.Background(), closeWait)
+	defer cancel()
+	err := s.w.close(ctx)
+	s.cancel()
+	s.claims.Wait()
+	if err == nil {
+		err = s.release(ctx)
+	}
+	s.db.Close()
+	s.wdb.Close()
+	return err
 }
 
-// SetJSON stores a JSON-serialized value under the given key.
-func (s *MessageStore) SetJSON(key string, v any) error {
-	data, err := json.Marshal(v)
-	if err != nil {
-		return fmt.Errorf("marshal: %w", err)
-	}
-	return s.db.Set([]byte(key), data, pebble.Sync)
-}
-
-// GetJSON retrieves and deserializes a JSON value by key.
-func (s *MessageStore) GetJSON(key string, v any) error {
-	data, closer, err := s.db.Get([]byte(key))
-	if err != nil {
-		return err
-	}
-	defer func() { _ = closer.Close() }()
-	return json.Unmarshal(data, v)
-}
-
-// DeleteKey removes a key from the store.
-func (s *MessageStore) DeleteKey(key string) error {
-	return s.db.Delete([]byte(key), pebble.Sync)
-}
-
-// ScanPrefix iterates all keys with the given prefix, calling fn for each.
-func (s *MessageStore) ScanPrefix(prefix string, fn func(key string, data []byte) error) error {
-	iter, err := s.db.NewIter(&pebble.IterOptions{
-		LowerBound: []byte(prefix),
-		UpperBound: prefixUpperBound([]byte(prefix)),
-	})
-	if err != nil {
-		return err
-	}
-	defer func() { _ = iter.Close() }()
-	for iter.First(); iter.Valid(); iter.Next() {
-		val, err := iter.ValueAndErr()
-		if err != nil {
-			return err
-		}
-		if err := fn(string(iter.Key()), val); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// prefixUpperBound returns the upper bound for prefix iteration.
-func prefixUpperBound(prefix []byte) []byte {
-	upper := make([]byte, len(prefix))
-	copy(upper, prefix)
-	for i := len(upper) - 1; i >= 0; i-- {
-		upper[i]++
-		if upper[i] != 0 {
-			return upper
-		}
-	}
-	return nil
-}
-
-// MessageStatus tracks a message's lifecycle for REST API query.
-// Stored under key "status:{gwMsgID}".
-type MessageStatus struct {
-	GwMsgID   string    `json:"gw_msg_id"`
-	To        string    `json:"to"`
-	From      string    `json:"from"`
-	Reference string    `json:"reference,omitempty"`
-	Status    string    `json:"status"`               // accepted, waiting, forwarded, delivered, failed
-	DLRStatus string    `json:"dlr_status,omitempty"` // DELIVRD, UNDELIV, etc.
-	Reason    string    `json:"reason,omitempty"`     // why the last attempt failed
-	SmscMsgID string    `json:"smsc_msg_id,omitempty"`
-	KeyID     string    `json:"key_id,omitempty"` // the REST API key that sent it
-	UpdatedAt time.Time `json:"updated_at"`
-}
-
-// SetMessageStatus persists a message lifecycle status record.
-func (s *MessageStore) SetMessageStatus(st *MessageStatus) error {
-	return s.SetJSON("status:"+st.GwMsgID, st)
-}
-
-// lockRecord locks the log entry and the REST status of a message.
-func (s *MessageStore) lockRecord(gwMsgID string) *sync.Mutex {
-	mu := &s.recordMu[shardIndex(gwMsgID)]
-	mu.Lock()
-	return mu
-}
-
-// statusRank orders the statuses of a message. A status never goes back: a
-// message that was delivered (and charged for) stays delivered, whatever comes
-// later, e.g. a second receipt or the submit's own late result.
-func statusRank(status string) int {
-	switch status {
-	case "forwarded":
-		return 1
-	case "failed":
-		return 2
-	case "delivered", "rejected":
-		return 3
-	}
-	return 0 // accepted, waiting
-}
-
-// UpdateMessageStatus changes the lifecycle fields of a status record and
-// keeps the rest (from, reference). A missing record is created. An update
-// that would take the status back (statusRank) is left out.
-func (s *MessageStore) UpdateMessageStatus(gwMsgID string, update func(*MessageStatus)) error {
-	defer s.lockRecord(gwMsgID).Unlock()
-	st, err := s.GetMessageStatus(gwMsgID)
-	if err != nil {
-		return err
-	}
-	if st == nil {
-		st = &MessageStatus{GwMsgID: gwMsgID}
-	}
-	prev := statusRank(st.Status)
-	update(st)
-	if statusRank(st.Status) < prev {
-		return nil
-	}
-	st.UpdatedAt = time.Now()
-	return s.SetMessageStatus(st)
-}
-
-// GetMessageStatus retrieves a message lifecycle status record.
-func (s *MessageStore) GetMessageStatus(gwMsgID string) (*MessageStatus, error) {
-	var st MessageStatus
-	if err := s.GetJSON("status:"+gwMsgID, &st); err != nil {
-		if err == pebble.ErrNotFound {
-			return nil, nil
-		}
-		return nil, err
-	}
-	return &st, nil
-}
-
-// MessageLogEntry represents a logged message for search and tracking.
-type MessageLogEntry struct {
-	GwMsgID    string `json:"gw_msg_id"`
-	SmscMsgID  string `json:"smsc_msg_id,omitempty"`
-	ConnID     string `json:"conn_id"`
-	SourceAddr string `json:"source_addr"`
-	DestAddr   string `json:"dest_addr"`
-	Status     string `json:"status"` // accepted, forwarded, delivered, failed, rejected
-	DLRStatus  string `json:"dlr_status,omitempty"`
-	Reason     string `json:"reason,omitempty"` // why the last attempt failed, or why it was refused
-	Route      string `json:"route,omitempty"`  // MT route prefix, once forwarded
-	Pool       string `json:"pool,omitempty"`   // next-hop pool, once forwarded
-	// Callback is the state of the receipt's HTTP callback: waiting,
-	// delivered or failed; "" without one. CallbackReason is why its last
-	// attempt failed.
-	Callback       string    `json:"callback,omitempty"`
-	CallbackReason string    `json:"callback_reason,omitempty"`
-	CreatedAt      time.Time `json:"created_at"`
-	UpdatedAt      time.Time `json:"updated_at"`
-}
-
-// MessageFilter specifies criteria for querying message logs.
-type MessageFilter struct {
-	ConnID string
-	Status string
-	From   string // source address substring match
-	To     string // dest address substring match
-	After  time.Time
-	Before time.Time
-	Limit  int
-}
-
-// LogMessage persists a message log entry. Sets CreatedAt if zero, UpdatedAt to now.
-// Also stores a secondary index logidx:{gwMsgID} for efficient ID lookups.
-func (s *MessageStore) LogMessage(entry *MessageLogEntry) error {
-	now := time.Now()
-	if entry.CreatedAt.IsZero() {
-		entry.CreatedAt = now
-	}
-	entry.UpdatedAt = now
-
-	key := "log:" + entry.CreatedAt.Format(time.RFC3339Nano) + ":" + entry.GwMsgID
-	data, err := json.Marshal(entry)
-	if err != nil {
-		return fmt.Errorf("marshal log entry: %w", err)
-	}
-	if err := s.db.Set([]byte(key), data, pebble.NoSync); err != nil {
-		return err
-	}
-	// Secondary index for ID lookup.
-	if err := s.db.Set([]byte("logidx:"+entry.GwMsgID), []byte(key), pebble.NoSync); err != nil {
-		return err
-	}
-	s.logCount.Add(1)
-	if h := s.logHook.Load(); h != nil {
-		(*h)("", entry)
-	}
-	return nil
-}
-
-// SetLogHook sets the function that sees every message log write.
-func (s *MessageStore) SetLogHook(h func(prev string, e *MessageLogEntry)) { s.logHook.Store(&h) }
-
-// UpdateMessageLog looks up a log entry by gwMsgID via the secondary index,
-// applies the updater function, and saves the entry back. An update that would
-// take the status back (statusRank) is left out.
-func (s *MessageStore) UpdateMessageLog(gwMsgID string, updater func(*MessageLogEntry)) error {
-	defer s.unsynced.Store(true)
-	defer s.lockRecord(gwMsgID).Unlock()
-	// Lookup the log key via secondary index.
-	idxKey := []byte("logidx:" + gwMsgID)
-	logKeyBytes, closer, err := s.db.Get(idxKey)
-	if err != nil {
-		if err == pebble.ErrNotFound {
-			return nil // no log entry to update
-		}
-		return fmt.Errorf("get log index: %w", err)
-	}
-	logKey := make([]byte, len(logKeyBytes))
-	copy(logKey, logKeyBytes)
-	_ = closer.Close()
-
-	// Load the entry.
-	data, closer2, err := s.db.Get(logKey)
-	if err != nil {
-		if err == pebble.ErrNotFound {
-			return nil
-		}
-		return fmt.Errorf("get log entry: %w", err)
-	}
-	dataCopy := make([]byte, len(data))
-	copy(dataCopy, data)
-	_ = closer2.Close()
-
-	var entry MessageLogEntry
-	if err := json.Unmarshal(dataCopy, &entry); err != nil {
-		return fmt.Errorf("unmarshal log entry: %w", err)
-	}
-
-	prev := entry.Status
-	updater(&entry)
-	if statusRank(entry.Status) < statusRank(prev) {
-		return nil
-	}
-	entry.UpdatedAt = time.Now()
-
-	newData, err := json.Marshal(&entry)
-	if err != nil {
-		return fmt.Errorf("marshal updated log entry: %w", err)
-	}
-	if err := s.db.Set(logKey, newData, pebble.NoSync); err != nil {
-		return err
-	}
-	if h := s.logHook.Load(); h != nil {
-		(*h)(prev, &entry)
-	}
-	return nil
-}
-
-// QueryMessages queries message log entries matching the given filter.
-// Results are returned in reverse chronological order (newest first).
-func (s *MessageStore) QueryMessages(filter MessageFilter) ([]*MessageLogEntry, error) {
-	limit := filter.Limit
-	if limit <= 0 {
-		limit = 50
-	}
-	if limit > 200 {
-		limit = 200
-	}
-
-	lower := []byte("log:")
-	upper := []byte("log:\xff")
-
-	if !filter.After.IsZero() {
-		lower = []byte("log:" + filter.After.Format(time.RFC3339Nano))
-	}
-	if !filter.Before.IsZero() {
-		upper = []byte("log:" + filter.Before.Format(time.RFC3339Nano) + "\xff")
-	}
-
-	iter, err := s.db.NewIter(&pebble.IterOptions{
-		LowerBound: lower,
-		UpperBound: upper,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("create log iterator: %w", err)
-	}
-	defer func() { _ = iter.Close() }()
-
-	var results []*MessageLogEntry
-
-	// Iterate in reverse (newest first).
-	for iter.Last(); iter.Valid(); iter.Prev() {
-		if len(results) >= limit {
-			break
-		}
-
-		val, err := iter.ValueAndErr()
-		if err != nil {
-			continue
-		}
-		var entry MessageLogEntry
-		if err := json.Unmarshal(val, &entry); err != nil {
-			continue
-		}
-
-		// Apply in-memory filters.
-		if filter.ConnID != "" && entry.ConnID != filter.ConnID {
-			continue
-		}
-		if filter.Status != "" && entry.Status != filter.Status {
-			continue
-		}
-		if filter.From != "" && !strings.Contains(entry.SourceAddr, filter.From) {
-			continue
-		}
-		if filter.To != "" && !strings.Contains(entry.DestAddr, filter.To) {
-			continue
-		}
-
-		results = append(results, &entry)
-	}
-
-	return results, nil
-}
-
-// MessageLogCount returns the approximate number of message log entries. O(1).
-func (s *MessageStore) MessageLogCount() int {
-	return int(s.logCount.Load())
+// abandon ends the store as a crash does.
+func (s *MessageStore) abandon() {
+	s.closing()
+	s.w.cancel()
+	s.cancel()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_ = s.w.close(ctx)
+	s.claims.Wait()
+	s.db.Close()
+	s.wdb.Close()
 }
 
 // Ensure MessageStore implements io.Closer.

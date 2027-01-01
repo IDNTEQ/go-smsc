@@ -141,6 +141,6 @@ func (a *AdminAPI) handleUpdateSettings(w http.ResponseWriter, r *http.Request) 
 	if d := auditDiff(&before, &s); len(d) > 0 {
 		a.record(r, "settings.update", "settings", d)
 	}
-	_ = a.router.cdrs.Prune()
+	_ = a.router.cdrs.Prune(r.Context())
 	writeJSON(w, http.StatusOK, s)
 }

@@ -245,6 +245,7 @@ func TestFilters_RESTSubmit(t *testing.T) {
 	}
 	var resp SMSSubmitResponse
 	_ = json.Unmarshal(rr.Body.Bytes(), &resp)
+	_ = ts.store.Sync()
 	log, _ := ts.store.QueryMessages(MessageFilter{Status: "rejected"})
 	if len(log) != 1 || log[0].Reason != "number blocked" || log[0].ConnID != restAccount {
 		t.Fatalf("log: %+v", log)

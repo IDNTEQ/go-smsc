@@ -176,12 +176,11 @@ func (a *AdminAPI) Start(ctx context.Context, auditRetention time.Duration) {
 			}
 		}
 	}()
-	// Old audit entries and CDRs go now and every hour. The first run is not
+	// Old audit entries go now and every hour. The first run is not
 	// in the goroutine, so it cannot meet a store that is closing.
 	prune := func() {
-		_ = a.audit.Prune(auditRetention)
-		if err := a.router.cdrs.Prune(); err != nil {
-			a.logger.Warn("cannot delete old CDRs", zap.Error(err))
+		if err := a.audit.Prune(auditRetention); err != nil {
+			a.logger.Warn("cannot delete old audit entries", zap.Error(err))
 		}
 	}
 	prune()

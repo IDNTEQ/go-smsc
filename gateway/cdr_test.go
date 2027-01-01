@@ -24,24 +24,20 @@ func newTestCDRs(t *testing.T, s Settings) (*CDRLog, *MessageStore, *SettingsSto
 	}
 	costs := map[string]float64{"shop": 0.05}
 	l := NewCDRLog(store, ss, func(a string) float64 { return costs[a] })
-	store.SetLogHook(l.observe)
 	return l, store, ss
 }
 
-// The message log's status changes write the CDRs: accepted and forwarded
-// make one submit record, the receipt one delivery record.
+// The answer of the next hop makes one submit record, the receipt one delivery
+// record.
 func TestCDR_FromMessageLog(t *testing.T) {
 	l, store, _ := newTestCDRs(t, Settings{CDRRetentionDays: 30, CDRChargeOn: CDRSubmit})
-	_ = store.LogMessage(&MessageLogEntry{GwMsgID: "GW-1", ConnID: "shop", SourceAddr: "SHOP", DestAddr: "4917", Status: "accepted"})
-	_ = store.UpdateMessageLog("GW-1", func(e *MessageLogEntry) {
-		e.Status, e.SmscMsgID, e.Route, e.Pool = "forwarded", "S1", "49", "net"
-	})
-	_ = store.UpdateMessageLog("GW-1", func(e *MessageLogEntry) { e.Reason = "retry" }) // no change of status
-	_ = store.UpdateMessageLog("GW-1", func(e *MessageLogEntry) { e.Status, e.DLRStatus = "delivered", "DELIVRD" })
+	storeDelivery(t, store, &PendingSubmit{GwMsgID: gwID("GW-1"), ConnID: "shop", SourceAddr: "SHOP", MSISDN: "4917", Sent: true, SmscMsgID: "S1", Route: "49", Pool: "net"})
+	storeEnd(t, store, result{id: gwID("GW-1"), account: "shop", smscID: "S1", stat: "DELIVRD"})
 	// Refused by the gateway, and failed before the next hop took it.
-	_ = store.LogMessage(&MessageLogEntry{GwMsgID: "rejected-2", ConnID: "shop", DestAddr: "4918", Status: "rejected", Reason: "number blocked"})
-	_ = store.LogMessage(&MessageLogEntry{GwMsgID: "GW-3", ConnID: "other", DestAddr: "4919", Status: "accepted"})
-	_ = store.UpdateMessageLog("GW-3", func(e *MessageLogEntry) { e.Status, e.DLRStatus = "failed", "EXPIRED" })
+	_ = store.LogMessage(&MessageLogEntry{GwMsgID: gwID("refused"), ConnID: "shop", DestAddr: "4918", Status: "rejected", Reason: "number blocked"})
+	_ = store.Sync()
+	storeDelivery(t, store, &PendingSubmit{GwMsgID: gwID("GW-3"), ConnID: "other", MSISDN: "4919"})
+	storeEnd(t, store, result{id: gwID("GW-3"), account: "other", stat: "EXPIRED"})
 
 	recs, _, err := l.List(CDRQuery{})
 	if err != nil || len(recs) != 4 {
@@ -49,10 +45,10 @@ func TestCDR_FromMessageLog(t *testing.T) {
 	}
 	// Newest first.
 	want := []struct{ msg, event, outcome, status string }{
-		{"GW-3", CDRSubmit, CDRFailed, "EXPIRED"},
-		{"rejected-2", CDRSubmit, CDRRejected, ""},
-		{"GW-1", CDRDelivery, CDRDelivered, "DELIVRD"},
-		{"GW-1", CDRSubmit, CDRAccepted, ""},
+		{gwID("GW-3"), CDRSubmit, CDRFailed, "EXPIRED"},
+		{gwID("refused"), CDRSubmit, CDRRejected, ""},
+		{gwID("GW-1"), CDRDelivery, CDRDelivered, "DELIVRD"},
+		{gwID("GW-1"), CDRSubmit, CDRAccepted, ""},
 	}
 	for i, w := range want {
 		r := recs[i]
@@ -75,7 +71,7 @@ func TestCDR_FromMessageLog(t *testing.T) {
 	if len(page) != 3 || next == "" {
 		t.Fatalf("page: %d next %q", len(page), next)
 	}
-	if rest, next2, _ := l.List(CDRQuery{Limit: 3, Before: next}); len(rest) != 1 || rest[0].MsgID != "GW-1" || next2 != "" {
+	if rest, next2, _ := l.List(CDRQuery{Limit: 3, Before: next}); len(rest) != 1 || rest[0].MsgID != gwID("GW-1") || next2 != "" {
 		t.Errorf("next page: %+v %q", rest, next2)
 	}
 	sum, _ := l.Summary(CDRQuery{})
@@ -89,17 +85,17 @@ func TestCDR_FromMessageLog(t *testing.T) {
 
 func TestCDR_ChargeOnDeliveryAndOff(t *testing.T) {
 	l, store, ss := newTestCDRs(t, Settings{CDRRetentionDays: 30, CDRChargeOn: CDRDelivery})
-	_ = store.LogMessage(&MessageLogEntry{GwMsgID: "GW-1", ConnID: "shop", Status: "accepted"})
-	_ = store.UpdateMessageLog("GW-1", func(e *MessageLogEntry) { e.Status = "forwarded" })
-	_ = store.UpdateMessageLog("GW-1", func(e *MessageLogEntry) { e.Status, e.DLRStatus = "delivered", "DELIVRD" })
+	storeDelivery(t, store, &PendingSubmit{GwMsgID: gwID("GW-1"), ConnID: "shop", Sent: true, SmscMsgID: "S1"})
+	storeEnd(t, store, result{id: gwID("GW-1"), account: "shop", smscID: "S1", stat: "DELIVRD"})
 	recs, _, _ := l.List(CDRQuery{})
 	if len(recs) != 2 || recs[0].Cost != 0.05 || recs[1].Cost != 0 {
 		t.Fatalf("charge on delivery: %+v", recs)
 	}
 	// Retention 0: no new records, and Prune removes the old ones.
 	_ = ss.Put(Settings{CDRRetentionDays: 0, CDRChargeOn: CDRSubmit})
-	_ = store.LogMessage(&MessageLogEntry{GwMsgID: "rejected-9", ConnID: "shop", Status: "rejected"})
-	if err := l.Prune(); err != nil {
+	_ = store.LogMessage(&MessageLogEntry{ConnID: "shop", Status: "rejected"})
+	_ = store.Sync()
+	if err := l.Prune(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	if recs, _, _ := l.List(CDRQuery{}); len(recs) != 0 {
@@ -108,9 +104,10 @@ func TestCDR_ChargeOnDeliveryAndOff(t *testing.T) {
 }
 
 func TestCDR_CSV(t *testing.T) {
-	l, _, _ := newTestCDRs(t, DefaultSettings)
-	_ = l.Add(&CDR{Event: CDRSubmit, MsgID: "GW-1", Account: "shop", Source: "=HYPERLINK(1)", Dest: "+4917", Outcome: CDRAccepted, Cost: 0.05})
-	_ = l.Add(&CDR{Event: CDRSubmit, MsgID: "GW-2", Account: "other", Source: "-x", Dest: "4918", Outcome: CDRRejected})
+	l, store, _ := newTestCDRs(t, DefaultSettings)
+	storeDelivery(t, store, &PendingSubmit{GwMsgID: gwID("GW-1"), ConnID: "shop", SourceAddr: "=HYPERLINK(1)", MSISDN: "+4917", Sent: true, SmscMsgID: "S1"})
+	_ = store.LogMessage(&MessageLogEntry{ConnID: "other", SourceAddr: "-x", DestAddr: "4918", Status: "rejected"})
+	_ = store.Sync()
 	var b strings.Builder
 	n, err := l.WriteCSV(&b, CDRQuery{Account: "shop"})
 	if err != nil || n != 1 {
@@ -134,7 +131,7 @@ func TestCDR_CSV(t *testing.T) {
 
 func TestCDR_AdminAPIAndBillingRole(t *testing.T) {
 	ts := setupTestStack(t)
-	_ = ts.router.cdrs.Add(&CDR{Event: CDRSubmit, MsgID: "GW-1", Account: "shop", Dest: "4917", Outcome: CDRAccepted, Cost: 0.05})
+	storeDelivery(t, ts.store, &PendingSubmit{GwMsgID: gwID("GW-1"), ConnID: "shop", MSISDN: "4917", Sent: true, SmscMsgID: "S1"})
 	billing := bearer(tokenFor(t, ts, "bill", RoleBilling))
 	viewer := bearer(tokenFor(t, ts, "vera", RoleViewer))
 	admin := bearer(tokenFor(t, ts, "ada", RoleAdmin))
@@ -165,7 +162,7 @@ func TestCDR_AdminAPIAndBillingRole(t *testing.T) {
 		}
 	}
 	rr := do(ts.mux, "GET", "/admin/api/cdrs/export", "", billing)
-	if !strings.HasPrefix(rr.Header().Get("Content-Disposition"), "attachment") || !strings.Contains(rr.Body.String(), "GW-1") {
+	if !strings.HasPrefix(rr.Header().Get("Content-Disposition"), "attachment") || !strings.Contains(rr.Body.String(), gwID("GW-1")) {
 		t.Errorf("export: %v %s", rr.Header(), rr.Body.String())
 	}
 	if s := ts.router.settings.Get(); s.CDRRetentionDays != 10 || s.CDRChargeOn != CDRDelivery {
@@ -230,26 +227,20 @@ func TestManifest_NewPages(t *testing.T) {
 }
 
 // Two receipts for one message that arrive at the same time make one delivery
-// record and one charge. The updates sleep between the read and the write of
-// the log entry, so without a lock both see the status before.
+// record and one charge.
 func TestCDR_ConcurrentReceiptsChargeOnce(t *testing.T) {
 	l, store, _ := newTestCDRs(t, Settings{CDRRetentionDays: 30, CDRChargeOn: CDRDelivery})
 	const messages, receipts = 20, 4
 	var wg sync.WaitGroup
 	for i := range messages {
-		id := fmt.Sprintf("GW-%d", i)
-		_ = store.LogMessage(&MessageLogEntry{GwMsgID: id, ConnID: "shop", Status: "accepted"})
-		_ = store.UpdateMessageLog(id, func(e *MessageLogEntry) { e.Status = "forwarded" })
+		id, smsc := gwID(fmt.Sprint(i)), fmt.Sprint("S", i)
+		storeDelivery(t, store, &PendingSubmit{GwMsgID: id, ConnID: "shop", Sent: true, SmscMsgID: smsc})
 		for range receipts {
-			wg.Go(func() {
-				_ = store.UpdateMessageLog(id, func(e *MessageLogEntry) {
-					time.Sleep(time.Millisecond)
-					e.Status, e.DLRStatus = "delivered", "DELIVRD"
-				})
-			})
+			wg.Go(func() { store.End(result{id: id, account: "shop", smscID: smsc, stat: "DELIVRD"}, nil) })
 		}
 	}
 	wg.Wait()
+	_ = store.Sync()
 	recs, _, err := l.List(CDRQuery{Event: CDRDelivery, Limit: 500})
 	if err != nil || len(recs) != messages {
 		t.Errorf("%d delivery records for %d messages, %v", len(recs), messages, err)
@@ -260,64 +251,49 @@ func TestCDR_ConcurrentReceiptsChargeOnce(t *testing.T) {
 // submit's own result that comes late, changes nothing and charges nothing.
 func TestCDR_DeliveredIsFinal(t *testing.T) {
 	l, store, _ := newTestCDRs(t, Settings{CDRRetentionDays: 30, CDRChargeOn: CDRDelivery})
-	_ = store.LogMessage(&MessageLogEntry{GwMsgID: "GW-1", ConnID: "shop", Status: "accepted"})
-	_ = store.SetMessageStatus(&MessageStatus{GwMsgID: "GW-1", Status: "accepted"})
-	for _, s := range []struct{ status, dlr string }{
-		{"forwarded", ""}, {"delivered", "DELIVRD"}, {"failed", "UNDELIV"}, {"forwarded", ""}, {"delivered", "DELIVRD"},
-	} {
-		_ = store.UpdateMessageLog("GW-1", func(e *MessageLogEntry) { e.Status, e.DLRStatus = s.status, s.dlr })
-		_ = store.UpdateMessageStatus("GW-1", func(st *MessageStatus) { st.Status, st.DLRStatus = s.status, s.dlr })
+	p := &PendingSubmit{GwMsgID: gwID("GW-1"), ConnID: "shop", Sent: true, SmscMsgID: "S1"}
+	storeDelivery(t, store, p)
+	for _, stat := range []string{"DELIVRD", "UNDELIV", "DELIVRD"} {
+		storeEnd(t, store, result{id: p.GwMsgID, account: "shop", smscID: "S1", stat: stat})
+		store.Answered(p, func() {})
+	}
+	e := logEntry(t, store, p.GwMsgID)
+	if e.Status != "delivered" || e.DLRStatus != "DELIVRD" {
+		t.Errorf("log: %+v", e)
 	}
 	recs, _, _ := l.List(CDRQuery{})
 	if len(recs) != 2 || recs[0].Outcome != CDRDelivered || recs[1].Outcome != CDRAccepted {
 		t.Errorf("records: %+v", recs)
 	}
-	if e := logEntry(t, store, "GW-1"); e.Status != "delivered" || e.DLRStatus != "DELIVRD" {
-		t.Errorf("log: %+v", e)
-	}
-	if st, _ := store.GetMessageStatus("GW-1"); st.Status != "delivered" || st.DLRStatus != "DELIVRD" {
-		t.Errorf("status: %+v", st)
-	}
 }
 
-// The records keep their order and their ids when the clock stands still, as
-// it does for some milliseconds on Windows, and Prune with retention 0 also
-// deletes those of this very moment.
-func TestCDR_OrderWithACoarseClock(t *testing.T) {
-	l, _, ss := newTestCDRs(t, Settings{CDRRetentionDays: 30, CDRChargeOn: CDRSubmit})
-	at := time.Now()
-	l.now = func() time.Time { return at }
-	for _, id := range []string{"GW-9", "GW-1", "GW-5", "GW-5"} {
-		_ = l.Add(&CDR{Event: CDRSubmit, MsgID: id, Account: "shop", Outcome: CDRRejected})
+// The pages of the list are complete also when many records are of the same
+// moment.
+func TestCDR_PagesOfTheSameMoment(t *testing.T) {
+	l, store, _ := newTestCDRs(t, Settings{CDRRetentionDays: 30, CDRChargeOn: CDRSubmit})
+	const n = 25
+	at := time.Now().Truncate(time.Microsecond)
+	for i := range n {
+		id := gwID(fmt.Sprint(i))
+		store.w.put(&change{kind: changeLog, id: uuidOf(id), at: at, log: &MessageLogEntry{GwMsgID: id, ConnID: "shop", Status: "rejected"}})
 	}
-	recs, _, _ := l.List(CDRQuery{})
-	got := []string{}
-	for _, r := range recs {
-		got = append(got, r.MsgID)
-	}
-	if strings.Join(got, " ") != "GW-5 GW-5 GW-1 GW-9" {
-		t.Errorf("newest first: %v", got)
-	}
-	_ = ss.Put(Settings{CDRRetentionDays: 0, CDRChargeOn: CDRSubmit})
-	if err := l.Prune(); err != nil {
+	if err := store.Sync(); err != nil {
 		t.Fatal(err)
 	}
-	if recs, _, _ := l.List(CDRQuery{}); len(recs) != 0 {
-		t.Errorf("after prune: %+v", recs)
-	}
-}
-
-func logEntry(t *testing.T, store *MessageStore, id string) *MessageLogEntry {
-	t.Helper()
-	list, err := store.QueryMessages(MessageFilter{Limit: 200})
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, e := range list {
-		if e.GwMsgID == id {
-			return e
+	seen, before := map[string]bool{}, ""
+	for range n {
+		recs, next, err := l.List(CDRQuery{Limit: 4, Before: before})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, r := range recs {
+			seen[r.ID] = true
+		}
+		if before = next; next == "" {
+			break
 		}
 	}
-	t.Fatalf("no log entry %s", id)
-	return nil
+	if len(seen) != n {
+		t.Errorf("%d records, want %d", len(seen), n)
+	}
 }

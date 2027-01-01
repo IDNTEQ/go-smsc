@@ -150,7 +150,7 @@ class QueueTower extends SmscWidget {
 <path d="M20 ${top} L20 ${bottom} A55 12 0 0 0 130 ${bottom} L130 ${top}" fill="url(#glass)" stroke="var(--c-line-2)"/>
 <ellipse cx="75" cy="${top}" rx="55" ry="12" fill="none" stroke="var(--c-line-2)"/>${layers}${surface}${limit}</svg>
 <div class="qside">
-<span class="sub">Queue · kept on disk</span>
+<span class="sub">Queue · kept in the database</span>
 <span class="big">${num(total)}</span>
 ${rows}
 <div class="qrow qfoot"><span class="muted">in ${tps(q.in_rate ?? 0)}/s · out ${tps(q.out_rate ?? 0)}/s</span><span class="${tone}">${trend}</span></div>

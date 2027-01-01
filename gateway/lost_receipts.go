@@ -91,7 +91,7 @@ func (r *Router) endLostReceipts(lost []*PendingSubmit) {
 				time.Sleep(50 * time.Millisecond)
 			}
 			// The record ends when the client or the store has the receipt.
-			if due, err := r.store.DeliveryRecorded(p.GwMsgID); !due {
+			if due, err := r.store.AwaitsReceipt(p.GwMsgID); !due {
 				if err != nil {
 					r.logger.Error("cannot read a delivery record", zap.String("gw_msg_id", p.GwMsgID), zap.Error(err))
 				}
@@ -99,7 +99,6 @@ func (r *Router) endLostReceipts(lost []*PendingSubmit) {
 			}
 			if c, ok := r.smscCorrelation.Get(p.SmscMsgID); ok && c.GwMsgID == p.GwMsgID {
 				r.smscCorrelation.Delete(p.SmscMsgID)
-				_ = r.store.DeleteSubmit(p.SmscMsgID)
 			}
 			r.finish(p, finalReceipt{Stat: "DELIVRD", Err: "000", Done: p.DeliveredAt,
 				Reason: "the next hop reported the delivery; the SMSC gateway stopped before the receipt came and made this one"})
@@ -116,8 +115,8 @@ func (r *Router) stopAwaitingReceipts() {
 	defer r.deliveries.Done()
 	oldest := time.Now().Add(-receiptPatience).UnixNano()
 	r.smscCorrelation.Range(func(_ string, c *correlation) bool {
-		if due := c.receiptDue.Load(); due != 0 && due < oldest && !c.recovered && c.receiptDue.CompareAndSwap(due, 0) {
-			r.endDelivery(c.GwMsgID)
+		if due := c.receiptDue.Load(); due != 0 && due < oldest && !c.recovered && c.receiptDue.CompareAndSwap(due, 0) && r.store != nil {
+			r.store.NoReceipt(c.GwMsgID)
 		}
 		return true
 	})

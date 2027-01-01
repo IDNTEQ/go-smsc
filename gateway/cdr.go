@@ -1,21 +1,21 @@
 package gateway
 
 import (
+	"context"
 	"encoding/csv"
-	"encoding/json"
 	"fmt"
 	"io"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/cockroachdb/pebble"
+	"github.com/jackc/pgx/v5"
 )
 
 // CDRs (call detail records) for billing. One record is written when a
-// message reaches each of two points, taken from the message log:
+// message reaches each of two points, in the same transaction as the change of
+// the message itself (store_writer.go):
 //
 //   - submit: the next hop accepted the message (outcome accepted, with route,
 //     pool and its message id), the gateway refused it (rejected: a filter,
@@ -28,9 +28,6 @@ import (
 // delivery record (delivered), as Settings.CDRChargeOn says; every other
 // record costs 0. Records are never changed; they are deleted after
 // Settings.CDRRetentionDays. REST submits count as the account "rest-api".
-
-// cdrPrefix keys the CDRs: "cdr:{unix nano, 20 digits}:{gateway id}:{event}".
-const cdrPrefix = "cdr:"
 
 // Outcomes of a CDR.
 const (
@@ -59,7 +56,7 @@ type CDR struct {
 	SubmittedAt time.Time `json:"submitted_at"`
 }
 
-// CDRLog writes and reads the CDRs in the store.
+// CDRLog prices and reads the CDRs in the store.
 type CDRLog struct {
 	store    *MessageStore
 	settings *SettingsStore
@@ -67,10 +64,6 @@ type CDRLog struct {
 
 	costMu sync.Mutex
 	costs  map[string]cachedCost
-
-	now    func() time.Time
-	timeMu sync.Mutex
-	last   time.Time // of the newest record
 }
 
 type cachedCost struct {
@@ -85,21 +78,23 @@ const costCacheTTL = 10 * time.Second
 // NewCDRLog returns the CDR log in store; cost gives an account's
 // cost_per_sms.
 func NewCDRLog(store *MessageStore, settings *SettingsStore, cost func(account string) float64) *CDRLog {
-	return &CDRLog{store: store, settings: settings, cost: cost, costs: map[string]cachedCost{}, now: time.Now}
+	l := &CDRLog{store: store, settings: settings, cost: cost, costs: map[string]cachedCost{}}
+	if store != nil {
+		store.cdrs.Store(l)
+	}
+	return l
 }
 
-// nextTime is the time of a new record: now, but always after the record
-// before. The records are kept in the order of their time, and a clock can
-// give the same time twice (on Windows it moves in steps).
-func (l *CDRLog) nextTime() time.Time {
-	l.timeMu.Lock()
-	defer l.timeMu.Unlock()
-	t := l.now().UTC().Round(0)
-	if !t.After(l.last) {
-		t = l.last.Add(1)
+// enabled reports whether CDRs are written.
+func (l *CDRLog) enabled() bool { return l != nil && l.settings.Get().CDRRetentionDays > 0 }
+
+// costOf is what the account pays for a message when the event (CDRSubmit: the
+// next hop accepted it, CDRDelivery: it was delivered) is the one charged for.
+func (l *CDRLog) costOf(account, event string) float64 {
+	if !l.enabled() || l.settings.Get().CDRChargeOn != event {
+		return 0
 	}
-	l.last = t
-	return t
+	return l.accountCost(account)
 }
 
 // accountCost is cost(account), cached for costCacheTTL.
@@ -121,67 +116,24 @@ func (l *CDRLog) accountCost(account string) float64 {
 	return v
 }
 
-// observe is the message log hook: it writes the CDR of a status change.
-func (l *CDRLog) observe(prev string, e *MessageLogEntry) {
-	if e.Status == prev {
-		return
+// Prune deletes the records older than the retention, a day at a time; with
+// retention 0 it deletes them all.
+func (l *CDRLog) Prune(ctx context.Context) error {
+	if l == nil || l.store == nil {
+		return nil
 	}
-	set := l.settings.Get()
-	if set.CDRRetentionDays <= 0 {
-		return
-	}
-	var event, outcome string
-	switch e.Status {
-	case "rejected":
-		event, outcome = CDRSubmit, CDRRejected
-	case "forwarded":
-		event, outcome = CDRSubmit, CDRAccepted
-	case "delivered":
-		event, outcome = CDRDelivery, CDRDelivered
-	case "failed":
-		event, outcome = CDRDelivery, CDRFailed
-		if prev == "accepted" || prev == "" {
-			event = CDRSubmit // it never reached the next hop
+	days := l.settings.Get().CDRRetentionDays
+	if days <= 0 {
+		var some bool
+		err := l.store.db.QueryRow(ctx, "SELECT EXISTS (SELECT FROM cdrs)").Scan(&some)
+		if err == nil && some {
+			_, err = l.store.db.Exec(ctx, "TRUNCATE cdrs")
 		}
-	default:
-		return
+		if err != nil {
+			return err
+		}
 	}
-	rec := CDR{
-		Event: event, MsgID: e.GwMsgID, SmscMsgID: e.SmscMsgID,
-		Account: e.ConnID, Source: e.SourceAddr, Dest: e.DestAddr, Route: e.Route, Pool: e.Pool,
-		Outcome: outcome, Status: e.DLRStatus, Reason: e.Reason, SubmittedAt: e.CreatedAt.UTC(),
-	}
-	if (set.CDRChargeOn == CDRSubmit && outcome == CDRAccepted) || (set.CDRChargeOn == CDRDelivery && outcome == CDRDelivered) {
-		rec.Cost = l.accountCost(e.ConnID)
-	}
-	_ = l.Add(&rec)
-}
-
-// Add writes a record; its ID and Time are set here.
-func (l *CDRLog) Add(rec *CDR) error {
-	if l == nil || l.store == nil {
-		return nil
-	}
-	rec.Time = l.nextTime()
-	rec.ID = fmt.Sprintf("%020d:%s:%s", rec.Time.UnixNano(), rec.MsgID, rec.Event)
-	data, err := json.Marshal(rec)
-	if err != nil {
-		return err
-	}
-	return l.store.db.Set([]byte(cdrPrefix+rec.ID), data, pebble.NoSync)
-}
-
-// Prune deletes the records older than the retention; with retention 0 it
-// deletes them all.
-func (l *CDRLog) Prune() error {
-	if l == nil || l.store == nil {
-		return nil
-	}
-	cut := prefixUpperBound([]byte(cdrPrefix))
-	if days := l.settings.Get().CDRRetentionDays; days > 0 {
-		cut = []byte(fmt.Sprintf("%s%020d", cdrPrefix, l.now().Add(-time.Duration(days)*24*time.Hour).UnixNano()))
-	}
-	return l.store.db.DeleteRange([]byte(cdrPrefix), cut, pebble.NoSync)
+	return l.store.keepPartitions(ctx, "cdrs", time.Duration(days)*day, day)
 }
 
 // CDRQuery selects records.
@@ -194,53 +146,66 @@ type CDRQuery struct {
 	Limit    int    // at most 500; default 100
 }
 
-func (q *CDRQuery) bounds() (lower, upper []byte) {
-	lower = []byte(cdrPrefix)
-	upper = prefixUpperBound([]byte(cdrPrefix))
+// cdrID is the ID of a record. IDs sort by time.
+func cdrID(at time.Time, msg msgUUID, event string) string {
+	return fmt.Sprintf("%020d:%s:%s", at.UnixNano(), idString(msg), event)
+}
+
+func (q *CDRQuery) args() (a sqlArgs, err error) {
 	if !q.From.IsZero() {
-		lower = []byte(fmt.Sprintf("%s%020d", cdrPrefix, q.From.UnixNano()))
+		a.where("at >= %s", q.From)
 	}
 	if !q.To.IsZero() {
-		upper = []byte(fmt.Sprintf("%s%020d", cdrPrefix, q.To.UnixNano()))
+		a.where("at < %s", q.To)
 	}
-	if q.Before != "" {
-		if b := []byte(cdrPrefix + q.Before); string(b) < string(upper) {
-			upper = b
+	for column, v := range map[string]string{"account": q.Account, "event": q.Event, "outcome": q.Outcome} {
+		if v != "" {
+			a.where(column+" = %s", pgText(v))
 		}
 	}
-	return lower, upper
+	if q.Before != "" {
+		parts := strings.Split(q.Before, ":")
+		var nano int64
+		var id msgUUID
+		ok := len(parts) == 3
+		if ok {
+			nano, err = strconv.ParseInt(parts[0], 10, 64)
+			id, ok = parseMsgID(parts[1])
+		}
+		if !ok || err != nil {
+			return a, fmt.Errorf("%q is not the id of a record", q.Before)
+		}
+		n := len(a.args)
+		a.args = append(a.args, time.Unix(0, nano), id, parts[2])
+		a.and(fmt.Sprintf("(at, msg_id, event) < ($%d, $%d, $%d)", n+1, n+2, n+3))
+	}
+	return a, nil
 }
 
-func (q *CDRQuery) match(r *CDR) bool {
-	return (q.Account == "" || r.Account == q.Account) &&
-		(q.Event == "" || r.Event == q.Event) &&
-		(q.Outcome == "" || r.Outcome == q.Outcome)
-}
-
-// each calls fn for the matching records, oldest first (or newest first with
-// desc), until fn returns false.
-func (l *CDRLog) each(q CDRQuery, desc bool, fn func(*CDR) bool) error {
-	lower, upper := q.bounds()
-	iter, err := l.store.db.NewIter(&pebble.IterOptions{LowerBound: lower, UpperBound: upper})
+// each calls fn for the matching records, oldest first (or up to limit, newest
+// first), until fn fails.
+func (l *CDRLog) each(ctx context.Context, q CDRQuery, limit int, fn func(*CDR) error) error {
+	a, err := q.args()
 	if err != nil {
 		return err
 	}
-	defer func() { _ = iter.Close() }()
-	step := iter.Next
-	ok := iter.First()
-	if desc {
-		step, ok = iter.Prev, iter.Last()
+	order := " ORDER BY at, msg_id, event"
+	if limit > 0 {
+		order = fmt.Sprintf(" ORDER BY at DESC, msg_id DESC, event DESC LIMIT %d", limit)
 	}
-	for ; ok; ok = step() {
-		var r CDR
-		if json.Unmarshal(iter.Value(), &r) != nil || !q.match(&r) {
-			continue
-		}
-		if !fn(&r) {
-			break
-		}
+	rows, err := l.store.db.Query(ctx, "SELECT at, msg_id, event, smsc_id, account, source, msisdn, route, pool, outcome, status, reason, cost FROM cdrs WHERE "+a.cond()+order, a.args...)
+	if err != nil {
+		return err
 	}
-	return nil
+	var r CDR
+	var id msgUUID
+	_, err = pgx.ForEachRow(rows, []any{&r.Time, &id, &r.Event, &r.SmscMsgID, &r.Account, &r.Source, &r.Dest, &r.Route, &r.Pool, &r.Outcome, &r.Status, &r.Reason, &r.Cost}, func() error {
+		c := r
+		c.Time = c.Time.UTC()
+		c.ID, c.MsgID, c.SubmittedAt = cdrID(c.Time, id, c.Event), idString(id), idTime(id).UTC()
+		return fn(&c)
+	})
+	return err
 }
 
 // List returns records newest first and the ID to continue from ("" at the
@@ -253,14 +218,16 @@ func (l *CDRLog) List(q CDRQuery) ([]CDR, string, error) {
 	if q.Limit <= 0 || q.Limit > 500 {
 		q.Limit = 100
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*queryTimeout)
+	defer cancel()
 	next := ""
-	err := l.each(q, true, func(r *CDR) bool {
+	err := l.each(ctx, q, q.Limit+1, func(r *CDR) error {
 		if len(out) == q.Limit {
 			next = out[len(out)-1].ID
-			return false
+			return nil
 		}
 		out = append(out, *r)
-		return true
+		return nil
 	})
 	return out, next, err
 }
@@ -281,30 +248,23 @@ func (l *CDRLog) Summary(q CDRQuery) ([]CDRTotals, error) {
 	if l == nil || l.store == nil {
 		return out, nil
 	}
-	by := map[string]*CDRTotals{}
-	err := l.each(q, false, func(r *CDR) bool {
-		t := by[r.Account]
-		if t == nil {
-			t = &CDRTotals{Account: r.Account}
-			by[r.Account] = t
-		}
-		switch r.Outcome {
-		case CDRAccepted:
-			t.Accepted++
-		case CDRRejected:
-			t.Rejected++
-		case CDRFailed:
-			t.Failed++
-		case CDRDelivered:
-			t.Delivered++
-		}
-		t.Cost += r.Cost
-		return true
-	})
-	for _, t := range by {
-		out = append(out, *t)
+	a, err := q.args()
+	if err != nil {
+		return nil, err
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Account < out[j].Account })
+	ctx, cancel := context.WithTimeout(context.Background(), 4*queryTimeout)
+	defer cancel()
+	rows, err := l.store.db.Query(ctx, `SELECT account, count(*) FILTER (WHERE outcome = 'accepted'), count(*) FILTER (WHERE outcome = 'rejected'),
+		count(*) FILTER (WHERE outcome = 'failed'), count(*) FILTER (WHERE outcome = 'delivered'), sum(cost)
+		FROM cdrs WHERE `+a.cond()+` GROUP BY account ORDER BY account COLLATE "C"`, a.args...)
+	if err != nil {
+		return nil, err
+	}
+	var t CDRTotals
+	_, err = pgx.ForEachRow(rows, []any{&t.Account, &t.Accepted, &t.Rejected, &t.Failed, &t.Delivered, &t.Cost}, func() error {
+		out = append(out, t)
+		return nil
+	})
 	return out, err
 }
 
@@ -319,23 +279,19 @@ func (l *CDRLog) WriteCSV(w io.Writer, q CDRQuery) (int, error) {
 		return 0, err
 	}
 	n := 0
-	var werr error
 	if l != nil && l.store != nil {
-		err := l.each(q, false, func(r *CDR) bool {
-			werr = cw.Write([]string{
+		// As long as the reader takes: it can be millions of records.
+		err := l.each(context.Background(), q, 0, func(r *CDR) error {
+			n++
+			return cw.Write([]string{
 				r.ID, r.Time.Format(time.RFC3339Nano), r.Event, r.MsgID, csvText(r.SmscMsgID), csvText(r.Account),
 				csvText(r.Source), csvText(r.Dest), csvText(r.Route), csvText(r.Pool), r.Outcome, csvText(r.Status),
 				csvText(r.Reason), strconv.FormatFloat(r.Cost, 'f', -1, 64), r.SubmittedAt.Format(time.RFC3339Nano),
 			})
-			n++
-			return werr == nil
 		})
 		if err != nil {
 			return n, err
 		}
-	}
-	if werr != nil {
-		return n, werr
 	}
 	cw.Flush()
 	return n, cw.Error()

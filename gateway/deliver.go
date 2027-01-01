@@ -270,7 +270,7 @@ func (r *Router) sendNorth(connID, id string, pd *PendingDeliver, mo bool, wait 
 	var kept atomic.Bool
 	late := func() {
 		if kept.Load() {
-			r.dropDelivered(stored)
+			go r.dropDelivered(stored)
 		}
 	}
 	d, err := r.server.deliver(connID, pd.PDUBody, true, late)

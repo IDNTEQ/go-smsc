@@ -2,11 +2,11 @@ package gateway
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
 
-	"github.com/cockroachdb/pebble"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -52,7 +52,7 @@ type ConnectionConfig struct {
 	UpdatedAt    time.Time `json:"updated_at"`
 }
 
-// ConnectionConfigStore manages per-connection SMPP configurations in Pebble.
+// ConnectionConfigStore manages per-connection SMPP configurations in the store.
 type ConnectionConfigStore struct {
 	store *MessageStore
 }
@@ -62,7 +62,7 @@ func NewConnectionConfigStore(store *MessageStore) *ConnectionConfigStore {
 	return &ConnectionConfigStore{store: store}
 }
 
-// connConfigKey returns the Pebble key for a connection config.
+// connConfigKey returns the key for a connection config.
 func connConfigKey(systemID string) string {
 	return "connconfig:" + systemID
 }
@@ -101,7 +101,7 @@ func (cs *ConnectionConfigStore) Create(cfg *ConnectionConfig) error {
 func (cs *ConnectionConfigStore) Get(systemID string) (*ConnectionConfig, error) {
 	var cfg ConnectionConfig
 	if err := cs.store.GetJSON(connConfigKey(systemID), &cfg); err != nil {
-		if err == pebble.ErrNotFound {
+		if errors.Is(err, ErrNotFound) {
 			return nil, nil
 		}
 		return nil, err

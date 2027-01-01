@@ -31,4 +31,4 @@ When deploying the SMSC Gateway in production:
 - **Admin Password**: Change the default admin password immediately after first run
 - **JWT Secret**: Set `GW_JWT_SECRET` to a strong random value in production
 - **Network**: Restrict access to SMPP (2776), HTTP (8080), and metrics (9090) ports
-- **Pebble Data**: Protect the data directory — it contains message content and credentials
+- **Database**: Protect the PostgreSQL database and its backups, and use TLS to it (`sslmode=verify-full`) — it contains message content. Pool passwords in it are sealed with the key in `GW_SECRET_KEY_FILE`; keep that key elsewhere

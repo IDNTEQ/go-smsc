@@ -191,7 +191,7 @@ no receipts at all, this concerns only the messages of the last two minutes befo
 Other pools are SMSCs: they keep a receipt that the gateway did not confirm and send it again, and it can come hours
 later. The gateway knows the message for `GW_MESSAGE_TTL_HOURS` (24) and sends no receipt of its own. SMPP has no time limit for receipts.
 
-The store is written to the disk every 10 ms. A crash can lose what was accepted in that time.
+A message is acknowledged only when it is in the database, so a crash loses none ([postgresql.md](postgresql.md#what-is-safe-when)).
 
 ## Metrics
 

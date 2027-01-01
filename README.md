@@ -101,7 +101,8 @@ A standalone SMSC gateway that sits between SMPP clients and upstream SMSCs. Acc
 
 ### Run with Docker
 
-No image is published; build it from the repository. `bootstrap.json` names the next-hop SMSC and
+It needs a PostgreSQL database, version 15 or newer ([docs/postgresql.md](docs/postgresql.md));
+[deploy/compose.yaml](deploy/compose.yaml) starts both. No image is published; build it from the repository. `bootstrap.json` names the next-hop SMSC and
 the route to it:
 
 ```json
@@ -115,9 +116,11 @@ the route to it:
 ```
 
 ```bash
+openssl rand -hex 32 > secret.key   # seals the pool passwords in the database; keep a copy
 docker build -f cmd/smsc-gateway/Dockerfile -t smsc-gateway .
 docker run --stop-timeout 75 -p 2776:2776 -p 8080:8080 -p 9090:9090 \
-  -v smsc-data:/data -e GW_DATA_DIR=/data \
+  -e GW_DATABASE_URL=postgres://smsc:its-password@db:5432/smsc \
+  -v "$PWD/secret.key:/etc/smsc/secret.key:ro" -e GW_SECRET_KEY_FILE=/etc/smsc/secret.key \
   -v "$PWD/bootstrap.json:/etc/smsc/bootstrap.json:ro" -e GW_BOOTSTRAP_FILE=/etc/smsc/bootstrap.json \
   -e SMSC_PASSWORD=secret \
   -e GW_BOOTSTRAP_CLIENTS=esme1:its-password \
@@ -147,12 +150,12 @@ After the wait the gateway needs up to 15 seconds to close everything, and it mu
 | systemd | `TimeoutStopSec`, 90 s unless set | fits; set in [deploy/smsc-gateway.service](deploy/smsc-gateway.service) |
 | Kubernetes | `terminationGracePeriodSeconds`, 30 unless set | too short: 75 |
 
-A killed gateway loses nothing either, except the last 10 ms of accepted messages.
+A killed gateway loses nothing either: a message is accepted only once it is in the database.
 
 ### Run from Source
 
 ```bash
-GW_DATA_DIR=./data go run ./cmd/smsc-gateway
+GW_DATABASE_URL=postgres://smsc:secret@localhost:5432/smsc go run ./cmd/smsc-gateway
 ```
 
 ### Next hops
@@ -190,7 +193,7 @@ CGO_ENABLED=0 go build -o smsc-gateway ./cmd/smsc-gateway
 ### Gateway Features
 
 - **MSISDN-sticky routing** — DLR and MO always route back to the client that submitted
-- **Store-and-forward** — Pebble-backed disk persistence, survives restarts
+- **Store-and-forward** — every message is in PostgreSQL before it is acknowledged ([docs/postgresql.md](docs/postgresql.md))
 - **Prefix-based MT routing** — route messages to different SMSCs by MSISDN prefix
 - **MO routing** — route incoming messages to specific clients by pattern
 - **REST API** — HTTP API for SMS submission with DLR webhook callbacks
@@ -313,7 +316,7 @@ curl -X POST http://localhost:8080/api/v1/sms/batch \
 With a `callback_url` (per message or per batch) the receipt is sent there as a `POST`:
 
 ```json
-{"event":"dlr","id":"GW-...","status":"DELIVRD","to":"+27821234567","from":"MyApp","reference":"...","timestamp":"..."}
+{"event":"dlr","id":"06HD46DFOG...","status":"DELIVRD","to":"+27821234567","from":"MyApp","reference":"...","timestamp":"..."}
 ```
 
 Answer 2xx within 10 seconds, best before you process it. Anything else is an error, and the callback comes again after 5
@@ -334,7 +337,7 @@ The protocol, limits and close codes are in [docs/device-protocol.md](docs/devic
 
 ```bash
 # Listener: TLS, or plaintext on loopback / GW_DEVICE_PLAINTEXT_CIDRS only
-GW_DATA_DIR=./data GW_DEVICE_ADDR=127.0.0.1:8812 GW_DEVICE_TUNNEL_TARGETS=127.0.0.1:8443 ./smsc-gateway
+GW_DATABASE_URL=postgres://smsc:secret@localhost:5432/smsc GW_DEVICE_ADDR=127.0.0.1:8812 GW_DEVICE_TUNNEL_TARGETS=127.0.0.1:8443 ./smsc-gateway
 
 # Admin JWT, then a device token (shown once; only its SHA-256 is stored)
 JWT=$(curl -s -X POST http://localhost:8080/admin/api/login   -d '{"username":"admin","password":"..."}' | jq -r .token)
@@ -359,7 +362,7 @@ receipt (`0x1400`) work the same. A subscriber the 5G core does not serve goes t
 pool, e.g. MAP:
 
 ```bash
-GW_DATA_DIR=./data GW_5G_SBI_ADDR=127.0.10.20:7777 GW_5G_SC_ADDRESS=99990000001 GW_5G_SBI_OPEN=true \
+GW_DATABASE_URL=postgres://smsc:secret@localhost:5432/smsc GW_5G_SBI_ADDR=127.0.10.20:7777 GW_5G_SC_ADDRESS=99990000001 GW_5G_SBI_OPEN=true \
 GW_5G_NRF_URI=http://127.0.10.10:7777 GW_5G_PEER_SCHEME=http ./smsc-gateway
 # MT route: {"prefix":"*","strategy":"failover","pools":[{"name":"5g"},{"name":"ss7"}]}
 ```
@@ -377,12 +380,12 @@ version is set; the error names all of them at once, without their values.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `GW_DATA_DIR` | required | Directory of the message store. It must survive a restart: accepted messages, accounts, pools and routes are in it |
+| `GW_DATABASE_URL` | required | PostgreSQL database for messages and settings: `postgres://user:password@host:5432/database` ([docs/postgresql.md](docs/postgresql.md)) |
 | `GW_LISTEN_ADDR` | `:2776` | Northbound SMPP listen address |
 | `GW_SERVER_SYSTEM_ID` | `smscgw` | system_id in the bind responses to clients. A client that binds with SMPP 5.0 also gets `sc_interface_version` |
 | `GW_BOOTSTRAP_CLIENTS` | | Client accounts to create at the start if they do not exist: `system_id:password`, comma-separated. Every SMPP client needs an account; more settings are in the admin UI |
 | `GW_BOOTSTRAP_FILE` | | JSON file with next-hop pools, MT routes and devices ([Next hops](#next-hops)) |
-| `GW_INSTANCE` | the SMPP listen address | Name of this gateway: the `instance` label of the stage metrics, the manifest, and the audience of console sign-ins. Without a host in the listen address, the host name is used |
+| `GW_INSTANCE` | the SMPP listen address | Name of this gateway: the `instance` label of the stage metrics, the manifest, and the audience of console sign-ins. A restart under the same name takes over the messages at once, under another one after at most 15 seconds. Without a host in the listen address, the host name is used |
 | `GW_MODE` | `production` | `lab` or `production`, shown as a badge in the admin UI |
 | `GW_HTTP_ADDR` | `:8080` | REST API and admin UI address |
 | `GW_HTTP_TLS_CERT`, `GW_HTTP_TLS_KEY` | | TLS of the REST API and admin UI. The SMPP certificate is not used for them |
@@ -391,7 +394,7 @@ version is set; the error names all of them at once, without their values.
 | `GW_METRICS_ADDR` | `:9090` | Prometheus metrics address |
 | `GW_JWT_SECRET` | | Signs admin sessions. Without it a random key is used and a restart signs everyone out |
 | `GW_IDENTITY_SECRET_FILE` | | Key shared with the IDNTEQ console; when set, the console's signed user header is accepted ([docs/admin.md](docs/admin.md)) |
-| `GW_SECRET_KEY_FILE` | `secret.key` in `GW_DATA_DIR` | Key (32 bytes or more) that seals the passwords of next-hop pools in the store (AES-256-GCM). Without it the gateway makes `secret.key` in the data directory at the first start (mode 0600); keep that directory private or point this at a key kept elsewhere, such as a systemd credential. A pool whose stored password does not open with the key is left out at start with an error in the log: create it again |
+| `GW_SECRET_KEY_FILE` | | Key (32 bytes or more; `openssl rand -hex 32`) that seals the passwords of next-hop pools in the database (AES-256-GCM). Without it a pool with a password cannot be stored. The gateway does not start with another key than the one the database was used with first |
 | `GW_AUDIT_RETENTION_DAYS` | `400` | Days the audit log is kept |
 | `GW_CALLBACK_ALLOW` | | Internal addresses HTTP callbacks may reach (MO routes with an http target and the REST `callback_url`), comma-separated: addresses, networks (`10.1.0.0/16`) or host names. Public addresses need no entry; loopback, private, link-local (`169.254.169.254` too), unspecified, multicast and other reserved addresses are refused unless listed. Checked when the URL is set and again at every connection, so a name that later resolves to an internal address is refused. Redirects are not followed |
 | `GW_FORWARD_WORKERS` | `64` | Goroutines that choose the next hop of each message. Every pool has its own for sending: connections x window |
@@ -476,7 +479,7 @@ LOADGEN_TARGET_HOST=127.0.0.1 LOADGEN_RATE_TPS=500 LOADGEN_MESSAGES=10000 go run
 │  ├─ Server        Northbound SMPP listener        │
 │  ├─ Connection    Per-session state machine       │
 │  ├─ Router        Affinity, correlation, forward  │
-│  ├─ Store         Pebble KV (store-and-forward)   │
+│  ├─ Store         PostgreSQL (store-and-forward)  │
 │  ├─ RouteTable    Prefix-based MT/MO routing      │
 │  ├─ PoolManager   Multiple southbound pools       │
 │  ├─ REST API      HTTP submit + DLR callbacks     │

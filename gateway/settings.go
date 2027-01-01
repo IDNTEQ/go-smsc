@@ -3,8 +3,6 @@ package gateway
 import (
 	"errors"
 	"sync/atomic"
-
-	"github.com/cockroachdb/pebble"
 )
 
 // Settings are the gateway settings managed in the admin UI (and the config
@@ -54,7 +52,7 @@ func NewSettingsStore(store *MessageStore) (*SettingsStore, error) {
 	ss := &SettingsStore{store: store}
 	s := DefaultSettings
 	if store != nil {
-		if err := store.GetJSON(settingsKey, &s); err != nil && !errors.Is(err, pebble.ErrNotFound) {
+		if err := store.GetJSON(settingsKey, &s); err != nil && !errors.Is(err, ErrNotFound) {
 			return nil, err
 		}
 	}

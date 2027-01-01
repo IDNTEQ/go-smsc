@@ -107,6 +107,7 @@ var removedEnv = []struct {
 	names   []string
 	instead string
 }{
+	{[]string{"GW_DATA_DIR"}, "Messages and settings are in PostgreSQL now (GW_DATABASE_URL), and what is in the directory is not read: messages that still wait there would be lost. Start the earlier version again, let it send what waits, export its configuration, then follow docs/upgrade-postgresql.md and remove GW_DATA_DIR"},
 	{[]string{"GW_BLACKLIST_FILE"}, "Blocked numbers are kept in the store: paste the list into Block numbers on the Filters page or import it as filters.numbers in a configuration file (Configuration page, or POST /admin/api/config/preview and config/apply), then remove GW_BLACKLIST_FILE"},
 	{[]string{"GW_SMSC_HOST", "GW_SMSC_PORT", "GW_SMSC_SYSTEM_ID", "GW_SMSC_PASSWORD",
 		"GW_SMSC_SOURCE_ADDR", "GW_SMSC_SOURCE_ADDR_TON", "GW_SMSC_SOURCE_ADDR_NPI",

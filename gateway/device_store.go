@@ -116,7 +116,7 @@ func newDeviceID() (string, error) {
 	return "dev_" + hex.EncodeToString(b), nil
 }
 
-// DeviceStore keeps devices in Pebble (key "device:{id}") with in-memory
+// DeviceStore keeps devices in the store (key "device:{id}") with in-memory
 // indexes by token hash and MSISDN.
 type DeviceStore struct {
 	store    *MessageStore

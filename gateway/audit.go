@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"reflect"
@@ -9,7 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/cockroachdb/pebble"
+	"github.com/jackc/pgx/v5"
 )
 
 // AuditEntry is one change made through the admin API, or a sign-in.
@@ -25,9 +26,6 @@ type AuditEntry struct {
 	Remote string    `json:"remote,omitempty"`
 }
 
-// auditPrefix keys the audit log: "audit:{unix nano, 20 digits}:{seq, 6 digits}".
-const auditPrefix = "audit:"
-
 // AuditLog is the append-only log of admin changes, in the store.
 type AuditLog struct {
 	store *MessageStore
@@ -37,8 +35,8 @@ type AuditLog struct {
 // NewAuditLog returns the audit log kept in store.
 func NewAuditLog(store *MessageStore) *AuditLog { return &AuditLog{store: store} }
 
-// Add appends an entry; ID and TS are set here. The write is synced: an
-// operator's change is recorded before it is answered.
+// Add appends an entry; ID ("{unix nano, 20 digits}:{seq, 6 digits}") and TS are
+// set here. An operator's change is recorded before it is answered.
 func (l *AuditLog) Add(e AuditEntry) error {
 	if l == nil || l.store == nil {
 		return nil
@@ -50,7 +48,10 @@ func (l *AuditLog) Add(e AuditEntry) error {
 	if err != nil {
 		return err
 	}
-	return l.store.db.Set([]byte(auditPrefix+e.ID), data, pebble.Sync)
+	ctx, cancel := l.store.query()
+	defer cancel()
+	_, err = l.store.db.Exec(ctx, "INSERT INTO audit (id, at, entry) VALUES ($1, $2, $3)", e.ID, now, string(data))
+	return err
 }
 
 // AuditQuery selects audit entries.
@@ -66,42 +67,36 @@ func (l *AuditLog) List(q AuditQuery) ([]AuditEntry, string, error) {
 	if q.Limit <= 0 || q.Limit > 500 {
 		q.Limit = 100
 	}
-	upper := prefixUpperBound([]byte(auditPrefix))
+	var a sqlArgs
 	if q.Before != "" {
-		upper = []byte(auditPrefix + q.Before)
+		a.where("id < %s", pgText(q.Before))
 	}
-	iter, err := l.store.db.NewIter(&pebble.IterOptions{LowerBound: []byte(auditPrefix), UpperBound: upper})
+	if q.User != "" {
+		a.where("entry->>'user' = %s", pgText(q.User))
+	}
+	if q.Text != "" {
+		a.where(`strpos(lower(concat_ws(' ', entry->>'action', entry->>'target',
+			(SELECT string_agg(d, ' ') FROM json_array_elements_text(entry->'detail') AS d))), %s) > 0`, strings.ToLower(pgText(q.Text)))
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*queryTimeout)
+	defer cancel()
+	rows, err := l.store.db.Query(ctx, fmt.Sprintf("SELECT entry FROM audit WHERE %s ORDER BY id DESC LIMIT %d", a.cond(), q.Limit+1), a.args...)
 	if err != nil {
 		return nil, "", err
 	}
-	defer func() { _ = iter.Close() }()
-	text := strings.ToLower(q.Text)
-	out := []AuditEntry{}
-	next := ""
-	for iter.Last(); iter.Valid(); iter.Prev() {
-		var e AuditEntry
-		if json.Unmarshal(iter.Value(), &e) != nil {
-			continue
-		}
-		if q.User != "" && e.User != q.User {
-			continue
-		}
-		if text != "" && !strings.Contains(strings.ToLower(e.Action+" "+e.Target+" "+strings.Join(e.Detail, " ")), text) {
-			continue
-		}
-		if len(out) == q.Limit {
-			next = out[len(out)-1].ID
-			break
-		}
-		out = append(out, e)
+	out, err := pgx.CollectRows(rows, pgx.RowTo[AuditEntry])
+	if err != nil || len(out) <= q.Limit {
+		return append([]AuditEntry{}, out...), "", err
 	}
-	return out, next, nil
+	return out[:q.Limit], out[q.Limit-1].ID, nil
 }
 
 // Prune deletes the entries older than retention.
 func (l *AuditLog) Prune(retention time.Duration) error {
-	cut := fmt.Sprintf("%s%020d", auditPrefix, time.Now().Add(-retention).UnixNano())
-	return l.store.db.DeleteRange([]byte(auditPrefix), []byte(cut), pebble.NoSync)
+	ctx, cancel := l.store.query()
+	defer cancel()
+	_, err := l.store.db.Exec(ctx, "DELETE FROM audit WHERE id < $1", fmt.Sprintf("%020d", time.Now().Add(-retention).UnixNano()))
+	return err
 }
 
 // secretField reports whether a field's value must never be shown.

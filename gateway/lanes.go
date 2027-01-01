@@ -29,8 +29,8 @@ const builtInSlots = 256
 const maxLaneWorkers = 20000
 
 // spareWorkers are the workers of an SMPP pool besides one per place in its
-// window. A worker stores the result after the answer, which can take a disk
-// sync, while its place is free again: a spare one uses it meanwhile. Those that
+// window. A worker deals with the result after the answer, while its
+// place is free again: a spare one uses it meanwhile. Those that
 // wait for a place have not sent anything.
 const spareWorkers = 64
 
@@ -40,6 +40,8 @@ type lane struct {
 	pol   *DeliveryPolicy
 	slots int
 	ch    chan forwardTask
+	// unstored has an entry per answer that is not in the database yet.
+	unstored chan struct{}
 
 	mu   sync.RWMutex // put against close
 	quit chan struct{}
@@ -110,7 +112,7 @@ func (l *lane) noteLimit() {
 
 // heldBack returns the messages that wait for room at a next hop and, when
 // there are any, the limit that makes them wait ("" when none is reached: the
-// gateway itself or the disk is busy).
+// gateway itself or the database is busy).
 func (r *Router) heldBack(pool string) (waiting int, limit string) {
 	l := r.lane(pool)
 	if l == nil {
@@ -183,7 +185,7 @@ func (r *Router) openLane(name string, sub Submitter, slots int, pol *DeliveryPo
 	if slots <= 0 {
 		slots = builtInSlots
 	}
-	l := &lane{name: name, sub: sub, pol: pol, slots: slots, ch: make(chan forwardTask, r.laneSize), quit: make(chan struct{})}
+	l := &lane{name: name, sub: sub, pol: pol, slots: slots, ch: make(chan forwardTask, r.laneSize), unstored: make(chan struct{}, slots), quit: make(chan struct{})}
 	r.laneMu.Lock()
 	old := r.lanes[name]
 	r.lanes[name] = l
@@ -316,13 +318,10 @@ func (r *Router) route(t forwardTask) bool {
 
 // park puts a message that waits for room into the store.
 func (r *Router) park(p *PendingSubmit) {
-	err := r.store.EnqueueSubmitRetry(p)
-	if err == nil {
-		return
-	}
-	r.logger.Error("cannot store a message that waits for room", zap.String("gw_msg_id", p.GwMsgID), zap.Error(err))
-	r.metrics.Stage.count(stageFailed)
-	r.sendUndelivered(p, "the forward queue is full and the message could not be stored")
+	r.waitSoon(p, func(error) {
+		r.metrics.Stage.count(stageFailed)
+		r.sendUndelivered(p, "the forward queue is full and the message could not be stored")
+	})
 }
 
 // handOver passes a message its pool does not serve to the lane of the next
@@ -333,7 +332,13 @@ func (r *Router) handOver(p *PendingSubmit) bool {
 	if l == nil || r.store == nil {
 		return false
 	}
-	_ = r.recordDelivery(p) // not sent yet: the first pool did not take it
+	// Not sent yet: the first pool did not take it.
+	if p.Sent {
+		if err := r.store.Unsent(p); err != nil {
+			return true // the store is closed
+		}
+		p.Sent = false
+	}
 	l.noteLimit()
 	if !l.put(forwardTask{msg: p}) {
 		p.Lane = l.name

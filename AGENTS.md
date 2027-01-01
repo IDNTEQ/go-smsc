@@ -8,7 +8,7 @@ Use Go 1.26 locally to match `go.mod` and CI.
 
 - `go build ./...` builds all packages.
 - `CGO_ENABLED=0 go build -o smsc-gateway ./cmd/smsc-gateway` builds the static gateway binary.
-- `GW_DATA_DIR=./data go run ./cmd/smsc-gateway` starts the gateway from source.
+- `GW_DATABASE_URL=postgres://smsc:secret@localhost:5432/smsc go run ./cmd/smsc-gateway` starts the gateway from source.
 - `go test ./...` runs the full test suite.
 - `go test ./... -race -count=1 -timeout 300s` matches the main CI test job.
 - `go test ./e2e/... -v -count=1 -timeout 60s` runs end-to-end integration tests.
@@ -24,4 +24,4 @@ Keep tests adjacent to the code they cover in `*_test.go` files. Current naming 
 Recent history uses conventional prefixes: `feat:`, `fix:`, and `docs:`. Keep commits focused and atomic. PRs should describe the user-visible change, list validation commands run, and note config or API impacts. Link related issues when applicable, and include screenshots only for Admin UI changes.
 
 ## Security & Configuration Tips
-Runtime configuration is environment-driven through `GW_*` variables; avoid hardcoding credentials in code or tests. Keep test data disposable and prefer temporary data directories over shared local state.
+Runtime configuration is environment-driven through `GW_*` variables; avoid hardcoding credentials in code or tests. Tests that need the store use the PostgreSQL database in `GW_TEST_DATABASE_URL`, each in its own schema (`internal/pgtest`), and are skipped without it; CI sets it.

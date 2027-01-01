@@ -12,8 +12,6 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/cockroachdb/pebble"
-
 	"github.com/idnteq/go-smsc/smpp"
 )
 
@@ -331,8 +329,7 @@ func (f *Filters) AddNumbers(numbers []string, note, by string) ([]string, error
 	var added []string
 	seen := map[string]bool{}
 	now := time.Now().UTC()
-	b := f.store.db.NewBatch()
-	defer func() { _ = b.Close() }()
+	set := map[string]any{}
 	for _, raw := range numbers {
 		n := NormalizeNumber(raw)
 		if n == "" {
@@ -342,16 +339,13 @@ func (f *Filters) AddNumbers(numbers []string, note, by string) ([]string, error
 			continue
 		}
 		seen[n] = true
-		data, _ := json.Marshal(&BlockedNumber{Number: n, Note: note, AddedBy: by, AddedAt: now})
-		if err := b.Set([]byte(filterNumberPrefix+n), data, nil); err != nil {
-			return nil, err
-		}
+		set[filterNumberPrefix+n] = &BlockedNumber{Number: n, Note: note, AddedBy: by, AddedAt: now}
 		added = append(added, n)
 	}
 	if len(added) == 0 {
 		return nil, nil
 	}
-	if err := b.Commit(pebble.Sync); err != nil {
+	if err := f.store.SetAll(set, nil); err != nil {
 		return nil, err
 	}
 	for _, n := range added {
@@ -365,23 +359,18 @@ func (f *Filters) RemoveNumbers(numbers []string) ([]string, error) {
 	if f.store == nil {
 		return nil, errors.New("no store")
 	}
-	var removed []string
-	b := f.store.db.NewBatch()
-	defer func() { _ = b.Close() }()
+	var removed, keys []string
 	for _, raw := range numbers {
 		n := NormalizeNumber(raw)
 		if n == "" || !f.Blocked(n) || slices.Contains(removed, n) {
 			continue
 		}
-		if err := b.Delete([]byte(filterNumberPrefix+n), nil); err != nil {
-			return nil, err
-		}
-		removed = append(removed, n)
+		removed, keys = append(removed, n), append(keys, filterNumberPrefix+n)
 	}
 	if len(removed) == 0 {
 		return nil, nil
 	}
-	if err := b.Commit(pebble.Sync); err != nil {
+	if err := f.store.SetAll(nil, keys); err != nil {
 		return nil, err
 	}
 	for _, n := range removed {
@@ -407,31 +396,35 @@ func (f *Filters) ListNumbers(q NumberQuery) ([]BlockedNumber, string, error) {
 	if q.Limit <= 0 || q.Limit > 500 {
 		q.Limit = 100
 	}
-	lower := []byte(filterNumberPrefix)
-	if q.After != "" {
-		lower = []byte(filterNumberPrefix + q.After + "\x00")
-	}
-	iter, err := f.store.db.NewIter(&pebble.IterOptions{LowerBound: lower, UpperBound: prefixUpperBound([]byte(filterNumberPrefix))})
-	if err != nil {
-		return nil, "", err
-	}
-	defer func() { _ = iter.Close() }()
 	contains := NormalizeNumber(q.Contains)
-	next := ""
-	for iter.First(); iter.Valid(); iter.Next() {
-		n := strings.TrimPrefix(string(iter.Key()), filterNumberPrefix)
-		if contains != "" && !strings.Contains(n, contains) {
-			continue
+	after, next := "", ""
+	if q.After != "" {
+		after = filterNumberPrefix + q.After
+	}
+	const page = 1000
+	for read := page; read == page && next == ""; {
+		read = 0
+		err := f.store.scanFrom(filterNumberPrefix, after, page, func(key string, data []byte) error {
+			read++
+			after = key
+			n := strings.TrimPrefix(key, filterNumberPrefix)
+			if next != "" || contains != "" && !strings.Contains(n, contains) {
+				return nil
+			}
+			if len(out) == q.Limit {
+				next = out[len(out)-1].Number
+				return nil
+			}
+			var e BlockedNumber
+			if json.Unmarshal(data, &e) != nil {
+				e = BlockedNumber{Number: n}
+			}
+			out = append(out, e)
+			return nil
+		})
+		if err != nil {
+			return nil, "", err
 		}
-		if len(out) == q.Limit {
-			next = out[len(out)-1].Number
-			break
-		}
-		var e BlockedNumber
-		if json.Unmarshal(iter.Value(), &e) != nil {
-			e = BlockedNumber{Number: n}
-		}
-		out = append(out, e)
 	}
 	return out, next, nil
 }
@@ -559,17 +552,11 @@ func (f *Filters) PutRule(kind, old string, r FilterRule) error {
 			return errNoRule
 		}
 	}
-	data, err := json.Marshal(&r)
-	if err != nil {
-		return err
-	}
-	b := f.store.db.NewBatch()
-	defer func() { _ = b.Close() }()
+	var del []string
 	if old != "" && old != id {
-		_ = b.Delete([]byte(prefix+old), nil)
+		del = append(del, prefix+old)
 	}
-	_ = b.Set([]byte(prefix+id), data, nil)
-	if err := b.Commit(pebble.Sync); err != nil {
+	if err := f.store.SetAll(map[string]any{prefix + id: &r}, del); err != nil {
 		return err
 	}
 	if old != "" {
@@ -597,7 +584,7 @@ func (f *Filters) DeleteRule(kind, id string) error {
 	if _, ok := set[id]; !ok {
 		return errNoRule
 	}
-	if err := f.store.db.Delete([]byte(prefix+id), pebble.Sync); err != nil {
+	if err := f.store.DeleteKey(prefix + id); err != nil {
 		return err
 	}
 	delete(set, id)

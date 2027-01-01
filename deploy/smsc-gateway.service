@@ -1,13 +1,14 @@
-# systemd unit for the SMSC gateway. Settings (GW_*, README "Configuration") in /etc/smsc-gateway/env.
+# systemd unit for the SMSC gateway. Settings (GW_*, README "Configuration") in /etc/smsc-gateway/env, among them
+# GW_DATABASE_URL. The key for the pool passwords in /etc/smsc-gateway/secret.key (openssl rand -hex 32), mode 0600.
 [Unit]
 Description=SMSC gateway
-After=network-online.target
+After=network-online.target postgresql.service
 Wants=network-online.target
 
 [Service]
 User=smsc
-StateDirectory=smsc-gateway
-Environment=GW_DATA_DIR=/var/lib/smsc-gateway
+LoadCredential=secret.key:/etc/smsc-gateway/secret.key
+Environment=GW_SECRET_KEY_FILE=%d/secret.key
 EnvironmentFile=/etc/smsc-gateway/env
 ExecStart=/usr/local/bin/smsc-gateway
 Restart=always

@@ -15,6 +15,7 @@ import (
 	"go.uber.org/zap/zaptest"
 
 	"github.com/idnteq/go-smsc/internal/idnteq"
+	"github.com/idnteq/go-smsc/internal/pgtest"
 	"github.com/idnteq/go-smsc/smpp"
 )
 
@@ -464,18 +465,12 @@ func TestAdminSessions_Kick(t *testing.T) {
 }
 
 func TestAccountQueues_CountsPauseAndPurge(t *testing.T) {
-	dir := t.TempDir()
-	logger := zaptest.NewLogger(t)
-	store, err := NewMessageStore(dir, logger)
-	if err != nil {
-		t.Fatal(err)
-	}
+	url, logger := pgtest.URL(t), zaptest.NewLogger(t)
+	store := openStore(t, url, logger)
 	past := time.Now().Add(-time.Second)
 	add := func(id, conn string, p PendingSubmit) {
-		p.GwMsgID, p.ConnID, p.MSISDN, p.EnqueuedAt = id, conn, "27820000001", past
-		if err := store.EnqueueSubmitRetry(&p); err != nil {
-			t.Fatal(err)
-		}
+		p.GwMsgID, p.ConnID, p.MSISDN, p.EnqueuedAt = gwID(id), conn, "27820000001", past
+		storeWaiting(t, store, &p)
 	}
 	add("a1", "A", PendingSubmit{})
 	add("a2", "A", PendingSubmit{RetryCount: 1})
@@ -494,15 +489,11 @@ func TestAccountQueues_CountsPauseAndPurge(t *testing.T) {
 	if err != nil || len(got) != 1 || got[0].ConnID != "B" {
 		t.Fatalf("drain with A paused: %v %+v", err, got)
 	}
-	store.EndDelivery("b1")
+	storeEnd(t, store, result{id: got[0].GwMsgID, stat: "DELIVRD"})
 
 	// Counts and the pause survive a restart.
 	_ = store.Close()
-	store, err = NewMessageStore(dir, logger)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = store.Close() }()
+	store = openStore(t, url, logger)
 	want = []AccountQueue{{Account: "A", Ready: 1, Retry: 1, Coverage: 1, Paused: true}, {Account: "B", Receipts: 1}}
 	if got := store.AccountQueues(); fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("after restart %+v", got)
@@ -534,7 +525,8 @@ func TestRouter_PausedAccountIsStoredNotForwarded(t *testing.T) {
 	if err := store.SetPaused("rest-api", true); err != nil {
 		t.Fatal(err)
 	}
-	p := &PendingSubmit{GwMsgID: "m1", ConnID: "rest-api", MSISDN: "1", EnqueuedAt: time.Now()}
+	p := &PendingSubmit{GwMsgID: gwID("m1"), ConnID: "rest-api", MSISDN: "1", EnqueuedAt: time.Now()}
+	storeNew(t, store, p)
 	r.enqueueForward(forwardTask{msg: p})
 	if len(r.forwardCh) != 0 {
 		t.Error("forwarded while paused")
@@ -547,7 +539,7 @@ func TestRouter_PausedAccountIsStoredNotForwarded(t *testing.T) {
 		t.Fatalf("purge %d %v", n, err)
 	}
 	r.StopDeliveries() // waits for the receipts
-	if st, _ := store.GetMessageStatus("m1"); st == nil || st.Status != "failed" || st.DLRStatus != "DELETED" {
+	if st := logEntry(t, store, p.GwMsgID); st.Status != "failed" || st.DLRStatus != "DELETED" {
 		t.Errorf("status %+v", st)
 	}
 }

@@ -2,6 +2,20 @@
 
 ## Unreleased (0.6.0)
 
+### PostgreSQL
+
+- **go-smsc needs a PostgreSQL database now** (15 or newer, `GW_DATABASE_URL`). Messages and settings were in a directory
+  before (`GW_DATA_DIR`). Nothing is converted: drain the old version, export its configuration and import it
+  ([docs/upgrade-postgresql.md](docs/upgrade-postgresql.md)). The gateway does not start while `GW_DATA_DIR` is set.
+- A message is acknowledged only when the database has committed it. A crash could lose the last 10 ms before.
+- While the database is away, new messages are refused and none is sent. `smscgw_database_up` shows it ([docs/postgresql.md](docs/postgresql.md)).
+- `GW_SECRET_KEY_FILE` has no default any more. Without it a pool with a password cannot be stored.
+- Message ids are 26 letters and digits instead of `GW-...`.
+- `GET /api/v1/sms/{id}`: the `status` of a message that was not delivered is `failed`. It was `delivered`, with the result in `dlr_status`.
+- CDRs are written in the same transaction as the change of the message, so none is missing or there twice after a crash.
+- The message log and the CDRs are removed in whole partitions: of 6 hours or a day for the log, of a day for the CDRs.
+- Library: `NewMessageStore` takes a context, the database URL and the instance name; `Config.DataDir`, `SecretKey` and `SecretKeyPath` are gone, `Config.SecretBox` is new.
+
 ### Stopping
 
 - A stop waits up to 60 s (`GW_DRAIN_TIMEOUT_SEC`, was 10) for messages that are with a next hop, for REST and retried ones
@@ -55,7 +69,7 @@
   Now every target has its own queue in the store ([docs/tuning.md](docs/tuning.md#slow-and-hanging-webhooks)).
 - A receipt callback that was being retried when the gateway stopped is no longer lost.
 - The message log shows the state of a receipt's callback: `callback` and `callback_reason`.
-- `smscgw_callbacks_waiting`. Callbacks that an earlier version was sending again are taken over.
+- `smscgw_callbacks_waiting`.
 - Library: `Router.RunCallbackRetryLoop` is gone. `RecoverDeliveries` starts what waited, `StopDeliveries` ends it.
 
 ### 5G service based SMS

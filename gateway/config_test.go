@@ -16,7 +16,7 @@ func cleanEnv(t *testing.T) {
 			_ = os.Unsetenv(k)
 		}
 	}
-	t.Setenv("GW_DATA_DIR", t.TempDir())
+	t.Setenv("GW_DATABASE_URL", "postgres://db/smsc")
 }
 
 func wantAll(t *testing.T, err error, want ...string) {
@@ -56,7 +56,7 @@ func TestLoadConfig_RefusesBlacklistFile(t *testing.T) {
 func TestLoadConfig_RemovedVariables(t *testing.T) {
 	removed := []string{"GW_SMSC_HOST", "GW_SMSC_PORT", "GW_SMSC_SYSTEM_ID", "GW_SMSC_PASSWORD", "GW_SMSC_SOURCE_ADDR",
 		"GW_SMSC_SOURCE_ADDR_TON", "GW_SMSC_SOURCE_ADDR_NPI", "GW_POOL_CONNECTIONS", "GW_POOL_WINDOW_SIZE", "GW_BIND_MODE",
-		"GW_SMPP_VERSION", "GW_SERVER_PASSWORD", "GW_ALLOWED_ENGINES", "GW_CONGESTION_THRESHOLD", "GW_MAX_MESSAGES"}
+		"GW_SMPP_VERSION", "GW_SERVER_PASSWORD", "GW_ALLOWED_ENGINES", "GW_CONGESTION_THRESHOLD", "GW_MAX_MESSAGES", "GW_DATA_DIR"}
 	for _, name := range removed {
 		t.Run(name, func(t *testing.T) {
 			cleanEnv(t)
@@ -80,7 +80,7 @@ func TestLoadConfig_RemovedVariables(t *testing.T) {
 // and none is repeated.
 func TestLoadConfig_UnusableValues(t *testing.T) {
 	cleanEnv(t)
-	t.Setenv("GW_DATA_DIR", "")
+	t.Setenv("GW_DATABASE_URL", "")
 	bad := []string{"GW_FORWARD_WORKERS", "GW_RATE_LIMIT_TPS", "GW_MESSAGE_TTL_HOURS", "GW_BIND_FAIL_WINDOW",
 		"GW_DEVICE_TUNNEL_REDIRECT", "GW_HTTP_PLAINTEXT", "GW_5G_WINDOW", "GW_5G_OAUTH2", "GW_5G_TIMEOUT",
 		"GW_5G_RETRY_SCHEDULE_SEC", "GW_5G_PEERS", "GW_MODE"}
@@ -88,7 +88,7 @@ func TestLoadConfig_UnusableValues(t *testing.T) {
 		t.Setenv(k, "s3cret")
 	}
 	_, err := LoadConfig()
-	wantAll(t, err, append(bad, "GW_DATA_DIR is required")...)
+	wantAll(t, err, append(bad, "GW_DATABASE_URL is required")...)
 	if strings.Contains(err.Error(), "s3cret") {
 		t.Errorf("a value is in the error:\n%v", err)
 	}

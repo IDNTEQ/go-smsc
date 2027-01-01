@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 )
@@ -47,50 +46,47 @@ func TestSecretBox_SealOpen(t *testing.T) {
 	}
 }
 
-func TestConfig_SecretKeyFile(t *testing.T) {
+func TestConfig_SecretBox(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "key")
-	if err := os.WriteFile(path, []byte("  0123456789abcdef0123456789abcdef\n"), 0o600); err != nil {
-		t.Fatal(err)
+	write := func(key string) Config {
+		if err := os.WriteFile(path, []byte(key), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return Config{SecretKeyFile: path}
 	}
-	key, err := Config{SecretKeyFile: path, DataDir: dir}.SecretKey()
-	if err != nil || string(key) != "0123456789abcdef0123456789abcdef" {
-		t.Fatalf("key %q %v", key, err)
-	}
-	if err := os.WriteFile(path, []byte("too short"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := (Config{SecretKeyFile: path}).SecretKey(); err == nil {
-		t.Error("short key accepted")
-	}
-	if _, err := (Config{SecretKeyFile: filepath.Join(dir, "missing")}).SecretKey(); err == nil {
-		t.Error("missing key file accepted")
-	}
-	if _, err := os.Stat(filepath.Join(dir, secretKeyName)); err == nil {
-		t.Error("a key was made in the data directory although GW_SECRET_KEY_FILE is set")
-	}
-}
-
-func TestConfig_SecretKeyMadeInDataDir(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "data")
-	cfg := Config{DataDir: dir}
-	key, err := cfg.SecretKey()
-	if err != nil || len(key) != 64 {
-		t.Fatalf("key %q %v", key, err)
-	}
-	st, err := os.Stat(filepath.Join(dir, secretKeyName))
+	box, err := write("  0123456789abcdef0123456789abcdef\n").SecretBox()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if runtime.GOOS != "windows" && st.Mode().Perm() != 0o600 {
-		t.Errorf("key file mode %v, want 0600", st.Mode().Perm())
+	if got, err := mustSecretBox([]byte("0123456789abcdef0123456789abcdef")).Open(box.Seal("pw", "c"), "c"); err != nil || got != "pw" {
+		t.Errorf("white space is part of the key: %q %v", got, err)
 	}
-	again, err := cfg.SecretKey()
-	if err != nil || !bytes.Equal(again, key) {
-		t.Errorf("second start: another key (%v)", err)
+	if _, err := write("too short").SecretBox(); err == nil {
+		t.Error("short key accepted")
 	}
-	if _, err := NewSecretBox(key); err != nil {
-		t.Errorf("made key unusable: %v", err)
+	if _, err := (Config{SecretKeyFile: filepath.Join(dir, "missing")}).SecretBox(); err == nil || !strings.Contains(err.Error(), "openssl") {
+		t.Errorf("missing key file: %v", err)
+	}
+	if box, err := (Config{}).SecretBox(); box != nil || err != nil {
+		t.Errorf("no key: %v %v", box, err)
+	}
+}
+
+// All gateways of a database must have the same key.
+func TestSecretBox_Check(t *testing.T) {
+	store := openTestStore(t)
+	for range 2 {
+		if err := testSecretBox.Check(store); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := mustSecretBox([]byte("another-secret-key-of-32-bytes-or-more")).Check(store); err == nil {
+		t.Error("another key is accepted")
+	}
+	var none *SecretBox
+	if err := none.Check(store); err != nil {
+		t.Errorf("without a key: %v", err)
 	}
 }
 

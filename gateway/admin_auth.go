@@ -57,7 +57,7 @@ type AdminUser struct {
 	PasswordChangedAt time.Time `json:"password_changed_at,omitzero"`
 }
 
-// AdminUserStore manages admin users and JWT authentication in Pebble.
+// AdminUserStore manages admin users and JWT authentication in the store.
 type AdminUserStore struct {
 	store     *MessageStore
 	jwtSecret []byte

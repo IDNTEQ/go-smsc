@@ -195,11 +195,12 @@ func (r *Router) deliverSouth(sub Submitter, pol *DeliveryPolicy, p *PendingSubm
 	}
 	defer r.handing(p)()
 	start := r.startAttempt(p.MSISDN)
-	sent := *p
-	sent.Sent = true
-	// Recorded as sent only when it is its turn: a crash while it waits for
-	// room in the window leaves no doubt about it.
-	resp, path, release, err := r.submitSouth(sub, p, body, func() { _ = r.recordDelivery(&sent) })
+	resp, path, release, err := r.submitSouth(sub, p, body)
+	if r.notOurs(p, err) {
+		release()
+		r.endAttempt(p.MSISDN, start)
+		return
+	}
 	// The pool provably did not take the message: the next one gets it now.
 	var ns *notServedError
 	why := ""
@@ -251,11 +252,11 @@ func (r *Router) deliverSouth(sub Submitter, pol *DeliveryPolicy, p *PendingSubm
 
 	if result == outcomeDelivered {
 		r.endAttempt(p.MSISDN, start)
+		sent := *p
 		sent.SmscMsgID, sent.DeliveredAt = resp.MessageID, time.Now()
 		if sm, err := parseSubmitSM(p.RawBody); err == nil {
 			sent.ReceiptDue = !pol.ReceiptLater && wantsReceipt(sm.RegisteredDelivery, true)
 		}
-		_ = r.recordDelivery(&sent)
 		r.delivered(&sent)
 		return
 	}
@@ -313,7 +314,7 @@ func (r *Router) deliverSouth(sub Submitter, pol *DeliveryPolicy, p *PendingSubm
 func (r *Router) delivered(p *PendingSubmit) {
 	corr, ok := r.gwCorrelation.Get(p.GwMsgID)
 	if !ok {
-		corr = &correlation{GwMsgID: p.GwMsgID, NorthConnID: p.ConnID, MSISDN: p.MSISDN, SubmittedAt: time.Now()}
+		corr = newCorrelation(p)
 	}
 	if p.ReceiptDue {
 		corr.receiptDue.Store(time.Now().UnixNano())
@@ -328,29 +329,25 @@ func (r *Router) giveUp(p *PendingSubmit, stat string, se *smpp.StatusError, rea
 
 // finish ends a message with a receipt of the gateway.
 func (r *Router) finish(p *PendingSubmit, f finalReceipt) {
+	if r.setFinal(p, f) {
+		r.sendFinalReceipt(p, f)
+	}
+}
+
+// setFinal stores the result of a message before its client hears of it. It
+// returns false when the store is closed: then the message ends at the next
+// start.
+func (r *Router) setFinal(p *PendingSubmit, f finalReceipt) bool {
+	if r.store == nil {
+		return true
+	}
 	ended := *p
 	ended.Final = &f
-	_ = r.recordDelivery(&ended)
-	r.sendFinalReceipt(p, f)
-}
-
-// recordDelivery stores how far a delivery has come, for RecoverDeliveries.
-func (r *Router) recordDelivery(p *PendingSubmit) error {
-	if r.store == nil {
-		return nil
-	}
-	err := r.store.RecordDelivery(p)
+	err := r.store.SetFinal(&ended)
 	if err != nil {
-		r.logger.Error("cannot record a delivery", zap.String("gw_msg_id", p.GwMsgID), zap.Error(err))
+		r.logger.Error("cannot store the result of a message", zap.String("gw_msg_id", p.GwMsgID), zap.Error(err))
 	}
-	return err
-}
-
-// endDelivery removes the record of recordDelivery: the result is stored.
-func (r *Router) endDelivery(gwMsgID string) {
-	if r.store != nil {
-		r.store.EndDelivery(gwMsgID)
-	}
+	return !errors.Is(err, errStoreClosed)
 }
 
 // setDeadline sets, on the first attempt, until when the message is retried:
@@ -387,14 +384,14 @@ func (r *Router) holdSubmit(p *PendingSubmit, delay time.Duration, reason string
 		end("EXPIRED")
 		return
 	}
-	if err := r.store.EnqueueSubmitRetry(p); err != nil {
+	p.Reason = reason
+	// An alert that comes now must find it.
+	if err := r.store.Wait(p); errors.Is(err, errStoreClosed) {
+		return
+	} else if err != nil {
 		r.logger.Error("cannot store a message for its next attempt", zap.String("gw_msg_id", p.GwMsgID), zap.Error(err))
 		end("UNDELIV")
 		return
-	}
-	_ = r.store.UpdateMessageLog(p.GwMsgID, func(e *MessageLogEntry) { e.Reason = reason })
-	if p.ConnID == "rest-api" {
-		_ = r.store.UpdateMessageStatus(p.GwMsgID, func(st *MessageStatus) { st.Status, st.Reason = "waiting", reason })
 	}
 	r.logger.Info("message held for its next attempt",
 		zap.String("gw_msg_id", p.GwMsgID),
@@ -632,9 +629,7 @@ func (r *Router) retryHeld(due []*PendingSubmit) {
 		if !r.startRetrying(msisdn, pool) {
 			for _, p := range list {
 				p.NextAttempt = time.Now().Add(busyDelay + rand.N(busyDelay))
-				if err := r.store.EnqueueSubmitRetry(p); err != nil {
-					r.logger.Error("cannot put a message back", zap.String("gw_msg_id", p.GwMsgID), zap.Error(err))
-				}
+				r.waitSoon(p, func(err error) { r.sendUndelivered(p, err.Error()) })
 			}
 			continue
 		}
@@ -724,13 +719,14 @@ func (r *Router) StopDeliveries() {
 func (r *Router) RecoverDeliveries() error {
 	r.webhooks.resume()
 	active, err := r.store.ActiveDeliveries()
-	// Side by side: each result is synced to the disk, and thousands one after
-	// the other would hold up the start for minutes.
+	// Side by side: each waits for its transaction, and thousands one after the
+	// other would hold up the start for minutes.
 	var wg sync.WaitGroup
 	var lost []*PendingSubmit
 	for _, p := range active {
 		if p.Final == nil && p.SmscMsgID != "" && p.ReceiptDue {
-			corr := &correlation{GwMsgID: p.GwMsgID, NorthConnID: p.ConnID, MSISDN: p.MSISDN, SubmittedAt: time.Now(), recovered: true}
+			corr := newCorrelation(p)
+			corr.recovered = true
 			r.gwCorrelation.Set(p.GwMsgID, corr)
 			lost = append(lost, p)
 		}
@@ -763,11 +759,13 @@ func (r *Router) recoverDelivery(p *PendingSubmit) error {
 	case p.Final != nil:
 		r.sendFinalReceipt(p, *p.Final)
 	case p.SmscMsgID != "":
-		r.delivered(p)
+		if corr, ok := r.gwCorrelation.Get(p.GwMsgID); ok {
+			r.correlate(p.SmscMsgID, corr)
+		}
 	case p.Sent:
 		r.giveUp(p, "UNKNOWN", nil, "the SMSC gateway restarted during the delivery")
 	default:
-		return r.store.EnqueueSubmitRetry(p)
+		return r.store.Wait(p)
 	}
 	return nil
 }

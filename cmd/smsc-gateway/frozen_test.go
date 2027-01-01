@@ -78,13 +78,13 @@ func TestFrozenSession(t *testing.T) {
 	p.frozenEngine("a")
 
 	const forA, forB = 1500, 300
-	start := time.Now()
 	for i := range forA {
 		if s := a1.submit(fmt.Sprintf("4916%06d", i)); s != 0 {
 			t.Fatalf("submit: 0x%X", s)
 		}
 	}
 	bStart := time.Now()
+	start := bStart // each submit waits for the disk: not what is measured here
 	for i := range forB {
 		if s := b.submit(fmt.Sprintf("4917%06d", i)); s != 0 {
 			t.Fatalf("submit: 0x%X", s)

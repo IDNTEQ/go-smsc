@@ -324,10 +324,8 @@ func TestRESTBatchSubmit_InvalidJSON(t *testing.T) {
 func TestRESTQuery_Found(t *testing.T) {
 	r, store := newTestRouter(t)
 
-	gwMsgID := r.nextMsgID()
-	if err := store.SetMessageStatus(&MessageStatus{GwMsgID: gwMsgID, To: "+254700000001", Status: "forwarded", KeyID: "key_a"}); err != nil {
-		t.Fatal(err)
-	}
+	gwMsgID := newMsgID()
+	storeDelivery(t, store, &PendingSubmit{GwMsgID: gwMsgID, ConnID: "rest-api", MSISDN: "+254700000001", KeyID: "key_a", Sent: true, SmscMsgID: "S1"})
 	query := func(key string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodGet, "/api/v1/sms/"+gwMsgID, nil)
 		req.SetPathValue("id", gwMsgID)
@@ -473,20 +471,12 @@ func TestCallbackDelivery_DLR(t *testing.T) {
 	}))
 	defer callbackServer.Close()
 
-	gwMsgID := "GW-test-callback-1"
-
-	// Register callback
-	_ = store.SetJSON("callback:"+gwMsgID, &CallbackRecord{
-		GwMsgID:     gwMsgID,
-		CallbackURL: callbackServer.URL,
-		Reference:   "my-ref-123",
-	})
-
-	// Deliver DLR callback
-	if err := store.LogMessage(&MessageLogEntry{GwMsgID: gwMsgID, Status: "delivered"}); err != nil {
+	gwMsgID := newMsgID()
+	storeDelivery(t, store, &PendingSubmit{GwMsgID: gwMsgID, ConnID: "rest-api", MSISDN: "+254700000001", SourceAddr: "SENDER", CallbackURL: callbackServer.URL, Reference: "my-ref-123", Sent: true, SmscMsgID: "S1"})
+	if err := r.endWithCallback(result{id: gwMsgID, account: "rest-api", smscID: "S1", stat: "DELIVRD",
+		http: receiptCallback(callbackServer.URL, gwMsgID, "my-ref-123", "DELIVRD", "+254700000001", "SENDER")}); err != nil {
 		t.Fatal(err)
 	}
-	_ = r.deliverDLRCallback(gwMsgID, "DELIVRD", "+254700000001", "SENDER")
 	waitUntil(t, "the callback", func() bool { return callbackState(store, gwMsgID) == callbackDelivered })
 
 	// Verify callback was received
@@ -512,21 +502,7 @@ func TestCallbackDelivery_DLR(t *testing.T) {
 	if cb.Reference != "my-ref-123" {
 		t.Errorf("expected reference 'my-ref-123', got %q", cb.Reference)
 	}
-
-	// Verify callback record was cleaned up
-	var check CallbackRecord
-	if err := store.GetJSON("callback:"+gwMsgID, &check); err == nil {
-		t.Error("expected callback record to be deleted after successful delivery")
-	}
-}
-
-func TestCallbackDelivery_NoCallback(t *testing.T) {
-	r, _ := newTestRouter(t)
-
-	// Should not panic or error when no callback is registered
-	if err := r.deliverDLRCallback("GW-no-callback", "DELIVRD", "+254700000001", "SENDER"); err != nil {
-		t.Error(err)
-	}
+	waitUntil(t, "the queue empty", func() bool { return len(queued(t, store)) == 0 })
 }
 
 func TestCallbackDelivery_MO(t *testing.T) {

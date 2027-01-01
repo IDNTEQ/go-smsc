@@ -22,24 +22,45 @@ import (
 	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/idnteq/go-smsc/gateway"
+	"github.com/idnteq/go-smsc/internal/pgtest"
 	"github.com/idnteq/go-smsc/mocksmsc"
 	"github.com/idnteq/go-smsc/smpp"
 )
 
-// testConfig is a configuration from the environment with free ports and a
-// new data directory. Each run registers its metrics in its own registry.
+// testConfig is a configuration from the environment with free ports, a
+// database schema of its own and a secret key. Each run registers its metrics in its own registry.
 func testConfig(t *testing.T) gateway.Config {
 	t.Helper()
 	old := prometheus.DefaultRegisterer
 	prometheus.DefaultRegisterer = prometheus.NewRegistry()
 	t.Cleanup(func() { prometheus.DefaultRegisterer = old })
-	t.Setenv("GW_DATA_DIR", t.TempDir())
+	t.Setenv("GW_DATABASE_URL", pgtest.URL(t))
+	t.Setenv("GW_SECRET_KEY_FILE", secretKeyFile(t))
 	cfg, err := gateway.LoadConfig()
 	if err != nil {
 		t.Fatal(err)
 	}
 	cfg.ListenAddr, cfg.HTTPAddr, cfg.MetricsAddr = freeAddr(t), freeAddr(t), freeAddr(t)
 	return cfg
+}
+
+func secretKeyFile(t *testing.T) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "secret.key")
+	if err := os.WriteFile(p, []byte("0123456789abcdef0123456789abcdef"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// openStore opens the store of a gateway that does not run.
+func openStore(t *testing.T, url string) *gateway.MessageStore {
+	t.Helper()
+	store, err := gateway.NewMessageStore(context.Background(), url, "test", zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return store
 }
 
 func freeAddr(t *testing.T) string {
@@ -225,10 +246,7 @@ func startMockOn(t *testing.T, p int) {
 // up, without another restart.
 func TestStoredPoolConnectsAfterTheStart(t *testing.T) {
 	cfg := testConfig(t)
-	store, err := gateway.NewMessageStore(cfg.DataDir, zap.NewNop())
-	if err != nil {
-		t.Fatal(err)
-	}
+	store := openStore(t, cfg.DatabaseURL)
 	addAdmin(t, store)
 	_, port, _ := net.SplitHostPort(freeAddr(t))
 	p, _ := strconv.Atoi(port)
@@ -273,10 +291,7 @@ func TestStartWithoutPools(t *testing.T) {
 	}
 	cfg := testConfig(t)
 	cfg.BootstrapClients = []string{"esme:secret"}
-	store, err := gateway.NewMessageStore(cfg.DataDir, zap.NewNop())
-	if err != nil {
-		t.Fatal(err)
-	}
+	store := openStore(t, cfg.DatabaseURL)
 	addAdmin(t, store)
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
@@ -322,69 +337,6 @@ func TestStartWithoutPools(t *testing.T) {
 	}
 	if r := submitAndWait(t, cfg); !strings.Contains(r, "stat:DELIVRD") {
 		t.Fatalf("receipt after the restart %q", r)
-	}
-}
-
-// A store of an earlier version, whose pool "default" and catch-all route came
-// from GW_SMSC_*, with a message still queued: the gateway uses the pool and
-// sends the message, without any of these variables.
-func TestStoreOfAnEarlierVersion(t *testing.T) {
-	cfg := testConfig(t)
-	cfg.BootstrapClients = []string{"esme:secret"}
-	port := startMock(t)
-	store, err := gateway.NewMessageStore(cfg.DataDir, zap.NewNop())
-	if err != nil {
-		t.Fatal(err)
-	}
-	key, err := cfg.SecretKey()
-	if err != nil {
-		t.Fatal(err)
-	}
-	box, err := gateway.NewSecretBox(key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// The records as 0.5 and the main branch wrote them.
-	put := func(key, record string) {
-		t.Helper()
-		if err := store.SetJSON(key, json.RawMessage(record)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	sealed, _ := json.Marshal(box.Seal("pw", "pool:default"))
-	put("pool:default", fmt.Sprintf(`{"name":"default","host":"127.0.0.1","port":%d,"system_id":"smppclient","password":"","source_addr":"",
-		"connections":5,"window_size":100,"tls_enabled":false,"tls_insecure_skip_verify":false,"bind_mode":"transceiver","interface_version":"3.4","password_sealed":%s}`, port, sealed))
-	if err := gateway.NewRouteConfigStore(store, box).SaveMTRoute(&gateway.MTRoute{Prefix: "*", Strategy: "failover", Pools: []gateway.RoutePool{{Name: "default"}}}); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.LogMessage(&gateway.MessageLogEntry{GwMsgID: "GW-old", ConnID: "esme", DestAddr: "491700000009", Status: "accepted"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.EnqueueSubmitRetry(&gateway.PendingSubmit{GwMsgID: "GW-old", ConnID: "esme", MSISDN: "491700000009", SourceAddr: "1234",
-		RawBody: gateway.BuildSubmitSMBody("1234", "491700000009", []byte("queued")), RetryCount: 1, EnqueuedAt: time.Now()}); err != nil {
-		t.Fatal(err)
-	}
-	addAdmin(t, store)
-	if err := store.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	startGateway(t, cfg, zap.NewNop())
-	a := signIn(t, cfg)
-	if r := submitAndWait(t, cfg); !strings.Contains(r, "stat:DELIVRD") {
-		t.Fatalf("receipt %q", r)
-	}
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		var log []struct{ Status, Pool string }
-		a.do("GET", "messages?to=491700000009", "", &log)
-		if len(log) == 1 && (log[0].Status == "forwarded" || log[0].Status == "delivered") && log[0].Pool == "default" {
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("the queued message was not sent: %+v", log)
-		}
-		time.Sleep(50 * time.Millisecond)
 	}
 }
 
