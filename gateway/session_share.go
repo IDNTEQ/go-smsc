@@ -37,7 +37,7 @@ func (s *MessageStore) takePlace(name string, up bool, n int) (int64, error) {
 	defer cancel()
 	for {
 		rows, err := s.db.Query(ctx, `INSERT INTO leases (name, slot, owner, up)
-			SELECT $1, free, $2, $3 FROM generate_series(0, $4::int - 1) AS free WHERE NOT EXISTS (SELECT FROM leases WHERE name = $1 AND slot = free)
+			SELECT $1, free, $2, $3 FROM generate_series(0, least($4::int - 1, (SELECT count(*) FROM leases WHERE name = $1)::int)) AS free WHERE NOT EXISTS (SELECT FROM leases WHERE name = $1 AND slot = free)
 				AND (SELECT count(*) FROM leases WHERE name = $1) < $4 ORDER BY free LIMIT 1
 			ON CONFLICT DO NOTHING RETURNING leases.n`, name, s.id, up, n)
 		if err != nil {
