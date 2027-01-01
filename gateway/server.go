@@ -243,6 +243,9 @@ func (s *Server) admit(c *Connection) error {
 		return err
 	}
 	list := s.conns[c.SystemID]
+	if n := c.connConfig.MaxBinds; c.lease == 0 && n > 0 && len(list) >= n { // without a store these are all
+		return errTooManyBinds
+	}
 	c.ID = c.SystemID
 	s.conns[c.ID] = append(slices.Clone(list), c)
 	if c.BindMode != smpp.BindTransmitter {

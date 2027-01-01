@@ -627,3 +627,14 @@ func TestInstances_LastClientAfterTakeover(t *testing.T) {
 		t.Errorf("the client is %q after another submit", c)
 	}
 }
+
+// A server whose router has no store counts its own sessions.
+func TestMaxBindsWithoutAStore(t *testing.T) {
+	s := NewServer(Config{}, nil, newTestMetrics(), testLogger(t))
+	for i := range 3 {
+		err := s.admit(&Connection{SystemID: "x", connConfig: &ConnectionConfig{MaxBinds: 2}})
+		if want := i == 2; errors.Is(err, errTooManyBinds) != want {
+			t.Errorf("bind %d: %v", i+1, err)
+		}
+	}
+}
