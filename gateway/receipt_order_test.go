@@ -471,6 +471,7 @@ func TestRefusalsOfTwoSenders(t *testing.T) {
 	setup := func(t *testing.T) (*Router, *rejectedSubmit) {
 		r := NewRouter(openTestStore(t), newTestMetrics(),
 			Config{ForwardQueueSize: 10, RejectReceiptWaitMs: 60000, EarlyReceiptWaitMs: 60000}, zaptest.NewLogger(t))
+		t.Cleanup(r.StopDeliveries)
 		r.SetServer(NewServer(Config{}, nil, newTestMetrics(), zap.NewNop()))
 		storeRefused(t, r, refusedMessage(gwID("GW-A"), "shop", dst, "1111"))
 		storeRefused(t, r, refusedMessage(gwID("GW-B"), "bank", dst, "2222"))
