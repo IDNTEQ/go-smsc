@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"slices"
 	"time"
 
@@ -73,17 +74,25 @@ func (r *Router) followRoutes() error {
 	return nil
 }
 
-// followPools brings the pools to what is stored.
+// followPools brings the pools to what is stored. One that cannot be read stays
+// as it is.
 func (r *Router) followPools() error {
 	if r.routeConfig == nil || r.poolManager == nil {
 		return nil
 	}
 	stored, err := r.routeConfig.LoadAllPoolConfigs()
-	if err != nil {
-		return err
-	}
 	pm := r.poolManager
 	known := pm.storedPools()
+	var unread *unreadablePools
+	if errors.As(err, &unread) {
+		pm.logger.Error("stored pools left out", zap.Error(err))
+		for _, name := range unread.names {
+			delete(known, name)
+		}
+	} else if err != nil {
+		return err
+	}
+	var failed []error
 	for _, cfg := range stored {
 		old := pm.GetConfig(cfg.Name)
 		delete(known, cfg.Name)
@@ -100,19 +109,20 @@ func (r *Router) followPools() error {
 			// It connected where it was changed. Keep trying here.
 			pm.logger.Warn("a pool was changed and does not connect", zap.String("name", cfg.Name), zap.Error(err))
 			if err := pm.Remove(cfg.Name); err != nil {
-				return err
+				failed = append(failed, err)
+				continue
 			}
 		}
 		if _, err := pm.AddRetrying(context.Background(), cfg, nil); err != nil {
-			return err
+			failed = append(failed, err)
 		}
 	}
 	for name := range known {
 		if err := pm.Remove(name); err != nil {
-			return err
+			failed = append(failed, err)
 		}
 	}
-	return nil
+	return errors.Join(failed...)
 }
 
 // storedPools returns the names of the pools that are in the store: all but

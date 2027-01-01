@@ -467,8 +467,22 @@ func TestInstances_Settings(t *testing.T) {
 	}
 	change(func() error { c := pool(7); _ = a.pm.Replace(t.Context(), c); return a.rc.SavePoolConfig(c) })
 	waitUntil(t, "the changed pool", func() bool { return b.pm.GetConfig("sb").WindowSize == 7 })
+	// A stored pool that cannot be read holds up no other.
+	change(func() error { return a.r.store.SetJSON("pool:old", map[string]any{"name": "old", "password": "plain"}) })
+	change(func() error {
+		c := pool(3)
+		c.Name = "new"
+		_ = a.pm.Add(t.Context(), c)
+		return a.rc.SavePoolConfig(c)
+	})
+	waitUntil(t, "the new pool", func() bool { return b.pm.Health("new").Healthy })
+	change(func() error { return a.r.store.SetJSON("pool:new", map[string]any{"name": "new", "password": "plain"}) })
 	change(func() error { _ = a.pm.Remove("sb"); return a.rc.DeletePoolConfig("sb") })
 	waitUntil(t, "no pool", func() bool { return b.pm.GetConfig("sb") == nil })
+	if b.pm.GetConfig("new") == nil {
+		t.Error("a pool is gone because its record cannot be read")
+	}
+	change(func() error { _ = a.pm.Remove("new"); return a.rc.DeletePoolConfig("new") })
 	waitUntil(t, "no lease left", func() bool { return countRows(t, a.r.store, "leases WHERE name LIKE 'pool:%'") == 0 })
 }
 

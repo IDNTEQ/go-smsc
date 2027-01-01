@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 )
 
 // RouteConfigStore provides CRUD for MT routes, MO routes, and pool configs in the store.
@@ -122,36 +123,46 @@ func (rc *RouteConfigStore) storedPools() ([]storedPool, error) {
 	return out, err
 }
 
+// unreadablePools are stored pools that cannot be read, and why.
+type unreadablePools struct {
+	names []string
+	errs  []error
+}
+
+func (u *unreadablePools) Error() string { return errors.Join(u.errs...).Error() }
+
+func (u *unreadablePools) Unwrap() []error { return u.errs }
+
 // LoadAllPoolConfigs returns the persisted pool configurations. A record that
 // cannot be read is left out: a password that does not open with the secret
 // key (another key), or a password in plain text (stored before passwords
-// were sealed). The error names every record left out; the records returned
-// with it are fine. A pool left out comes back when it is created again under
+// were sealed). The error, unreadablePools, names every record left out; the
+// records returned with it are fine. A pool left out comes back when it is created again under
 // the same name (admin API, bootstrap file or GW_SMSC_*), which overwrites the
 // record.
 func (rc *RouteConfigStore) LoadAllPoolConfigs() ([]*SouthboundPoolConfig, error) {
 	var configs []*SouthboundPoolConfig
-	var bad []error
+	var unread unreadablePools
 	err := rc.store.ScanPrefix("pool:", func(key string, data []byte) error {
+		bad := func(err error) error {
+			unread.names, unread.errs = append(unread.names, strings.TrimPrefix(key, "pool:")), append(unread.errs, err)
+			return nil
+		}
 		var rec storedPool
 		if err := json.Unmarshal(data, &rec); err != nil {
-			bad = append(bad, fmt.Errorf("%s: %w", key, err))
-			return nil
+			return bad(fmt.Errorf("%s: %w", key, err))
 		}
 		cfg := rec.SouthboundPoolConfig
 		switch {
 		case cfg.Password != "":
-			bad = append(bad, fmt.Errorf("pool %s: its password is stored in plain text; create the pool again", cfg.Name))
-			return nil
+			return bad(fmt.Errorf("pool %s: its password is stored in plain text; create the pool again", cfg.Name))
 		case rec.PasswordSealed != "":
 			if rc.box == nil {
-				bad = append(bad, fmt.Errorf("pool %s: its password is sealed and there is no secret key", cfg.Name))
-				return nil
+				return bad(fmt.Errorf("pool %s: its password is sealed and there is no secret key", cfg.Name))
 			}
 			pw, err := rc.box.Open(rec.PasswordSealed, poolSecretContext(cfg.Name))
 			if err != nil {
-				bad = append(bad, fmt.Errorf("pool %s: its password %w; set the key it was stored with or create the pool again", cfg.Name, err))
-				return nil
+				return bad(fmt.Errorf("pool %s: its password %w; set the key it was stored with or create the pool again", cfg.Name, err))
 			}
 			cfg.Password = pw
 		}
@@ -161,5 +172,8 @@ func (rc *RouteConfigStore) LoadAllPoolConfigs() ([]*SouthboundPoolConfig, error
 	if err != nil {
 		return configs, err
 	}
-	return configs, errors.Join(bad...)
+	if len(unread.errs) > 0 {
+		return configs, &unread
+	}
+	return configs, nil
 }
