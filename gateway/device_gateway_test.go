@@ -1440,3 +1440,33 @@ func TestDevice_AwayWithoutReceipt(t *testing.T) {
 	}
 	h.noDeliver(50 * time.Millisecond)
 }
+
+// A device that goes while its message is being stored as sent has not got it:
+// the message waits for the device as one that was not sent.
+func TestDevice_GoneWhileMarking(t *testing.T) {
+	h := newDevTest(t, func(c *DeviceConfig) { c.Hold = time.Minute })
+	d, _ := h.connect(nil)
+	marking, goOn := make(chan struct{}), make(chan error)
+	unsent, sent := make(chan struct{}, 1), make(chan string, 1)
+	k := &mtKeeper{
+		send:   func() error { marking <- struct{}{}; return <-goOn },
+		sent:   func(id string) { sent <- id },
+		unsent: func() { unsent <- struct{}{} },
+		quiet:  func(bool) {},
+	}
+	resp := h.gw.submit(submitBody("1", 1, 1, devMSISDN, 0, 0x7f, 0xf6, 1, []byte{1}), k)
+	<-marking
+	_ = d.ws.CloseNow()
+	waitUntil(t, "the device has gone", func() bool { return !h.gw.State(h.dev.ID).Connected })
+	goOn <- nil
+	<-unsent
+	waitUntil(t, "the message waits", func() bool { return h.gw.State(h.dev.ID).Queued == 1 })
+
+	d, _ = h.connect(nil)
+	<-marking
+	goOn <- nil
+	d.expect("sms.mt")
+	if id := <-sent; id != resp.MessageID {
+		t.Errorf("sent %q, submitted %q", id, resp.MessageID)
+	}
+}

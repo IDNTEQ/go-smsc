@@ -155,6 +155,7 @@ func (r *Router) keepMT(p *PendingSubmit) *mtKeeper {
 			r.store.Answered(&answered, func() {})
 		},
 		unsent: func() {
+			m.Sent = false
 			if err := r.store.Unsent(&m); err != nil {
 				r.logger.Error("cannot store that a message was not sent", zap.String("gw_msg_id", m.GwMsgID), zap.Error(err))
 			}

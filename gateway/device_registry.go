@@ -38,7 +38,7 @@ type mtEntry struct {
 type mtKeeper struct {
 	send   func() error // the MT is about to be sent; after an error it must not be
 	sent   func(smscID string)
-	unsent func()            // it was not sent after all: the gateway stops
+	unsent func()            // it was not sent after all: the gateway stops or the device has gone
 	quiet  func(onWire bool) // it has ended, and nobody asked for a receipt
 }
 
@@ -170,26 +170,48 @@ func (g *DeviceGateway) pumpLocked(s *deviceSession) {
 
 // markMT stores that the MT in flight is about to be sent, and sends it.
 func (g *DeviceGateway) markMT(device string, e *mtEntry) {
-	err := e.keeper.send()
-	g.mu.Lock()
-	if g.stopped {
-		g.mu.Unlock()
-		if err == nil {
-			e.keeper.unsent()
+	for {
+		err := e.keeper.send()
+		g.mu.Lock()
+		if g.stopped {
+			g.mu.Unlock()
+			if err == nil {
+				e.keeper.unsent()
+			}
+			return
 		}
-		return
-	}
-	defer g.mu.Unlock()
-	s := g.sessions[device]
-	switch {
-	case s == nil || s.inflight != e: // it has ended meanwhile
-	case err != nil: // somebody else has it, or the store closes
-		s.inflight = nil
-		g.pumpLocked(s)
-	default:
-		e.marked = true
-		if s.conn != nil { // or when the device comes back
+		s := g.sessions[device]
+		if s == nil || s.inflight != e { // it has ended meanwhile
+			g.mu.Unlock()
+			return
+		}
+		if err != nil { // somebody else has it, or the store closes
+			s.inflight = nil
+			g.pumpLocked(s)
+			g.mu.Unlock()
+			return
+		}
+		if s.conn != nil {
+			e.marked = true
 			g.sendMTLocked(s, e)
+			g.mu.Unlock()
+			return
+		}
+		g.mu.Unlock()
+
+		// The device has gone: the message waits for it as one that was not sent.
+		e.keeper.unsent()
+		g.mu.Lock()
+		s = g.sessions[device]
+		back := s != nil && s.inflight == e && !g.stopped
+		if back && s.conn == nil {
+			s.inflight, e.gid = nil, ""
+			s.queue = append([]*mtEntry{e}, s.queue...)
+			back = false
+		}
+		g.mu.Unlock()
+		if !back {
+			return
 		}
 	}
 }
