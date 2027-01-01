@@ -3,8 +3,6 @@ package gateway
 import (
 	"context"
 	"errors"
-	"maps"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -26,11 +24,10 @@ type redelivery struct {
 	batch int           // messages per client and pass
 	again chan struct{} // there may be more to send now
 
-	mu      sync.Mutex
-	busy    map[string]bool // clients with a pass running; true: more came for them meanwhile
-	claimed map[string]bool // store keys of what a client has and has not answered
-	left    map[string]bool // clients that had no room for what is stored
-	soon    bool            // a poke is coming
+	mu   sync.Mutex
+	busy map[string]bool // clients with a pass running; true: more came for them meanwhile
+	left map[string]bool // clients that had no room for what is stored
+	soon bool            // a poke is coming
 }
 
 func (q *redelivery) init(batch int) {
@@ -38,37 +35,15 @@ func (q *redelivery) init(batch int) {
 		batch = 200
 	}
 	q.batch, q.again = batch, make(chan struct{}, 1)
-	q.busy, q.claimed, q.left = map[string]bool{}, map[string]bool{}, map[string]bool{}
+	q.busy, q.left = map[string]bool{}, map[string]bool{}
 }
 
-// claim takes a stored message for one session; false if one has it already.
-func (q *redelivery) claim(key string) bool {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	if q.claimed[key] {
-		return false
-	}
-	q.claimed[key] = true
-	return true
-}
-
-// claims returns the keys that are claimed now.
-func (q *redelivery) claims() []string {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	return slices.AppendSeq([]string{}, maps.Keys(q.claimed))
-}
-
-func (q *redelivery) releaseAll(list []*storedDeliver) {
+// letGo puts stored messages that nobody has now back for the next pass, of any
+// instance.
+func (r *Router) letGo(list []*storedDeliver) {
 	for _, d := range list {
-		q.release(d.key)
+		r.store.LetGoDeliver(d, func() {})
 	}
-}
-
-func (q *redelivery) release(key string) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	delete(q.claimed, key)
 }
 
 // leftOver notes that a client has something stored because it had no room.
@@ -143,7 +118,7 @@ func (r *Router) mayGoToAny(client string) bool {
 // redeliverStored removes what is too old and starts a pass for every client
 // that can take something and has none running.
 func (r *Router) redeliverStored(maxAge time.Duration) {
-	if r.store == nil || r.store.PendingRetryCount() == 0 {
+	if r.store == nil {
 		return
 	}
 	if err := r.store.ExpireDelivers(maxAge); err != nil {
@@ -157,7 +132,7 @@ func (r *Router) redeliverStored(maxAge time.Duration) {
 // message and to no other; an MO goes to any when its own is away for longer
 // than GW_RECONNECT_GRACE_SEC.
 func (r *Router) startPasses() {
-	if r.store == nil || r.store.PendingRetryCount() == 0 || !r.beginDelivery() {
+	if r.store == nil || !r.beginDelivery() {
 		return
 	}
 	defer r.deliveries.Done()
@@ -205,42 +180,18 @@ func (r *Router) startPasses() {
 	}
 }
 
-// claimStored reads the next messages of the accounts for a client and claims
-// them (redelivery.claim).
+// claimStored takes the next messages of the accounts for a client.
 func (r *Router) claimStored(to string, accounts []string) []*storedDeliver {
-	q := &r.redelivery
 	var batch []*storedDeliver
 	for _, account := range accounts {
-		if len(batch) >= q.batch {
+		if len(batch) >= r.redelivery.batch {
 			break
 		}
-		list, err := r.store.StoredDelivers(account, account != to, q.claims(), q.batch-len(batch))
+		list, err := r.store.ClaimDelivers(account, account != to, r.redelivery.batch-len(batch))
+		batch = append(batch, list...)
 		if err != nil {
 			r.logger.Warn("cannot read the stored receipts", zap.Error(err))
-			return batch
-		}
-		var keys []string
-		list = slices.DeleteFunc(list, func(d *storedDeliver) bool {
-			ok := q.claim(d.key)
-			if ok {
-				keys = append(keys, d.key)
-			}
-			return !ok
-		})
-		if len(keys) == 0 {
-			continue
-		}
-		// The list can be older than an answer: look again now that they are claimed.
-		there, err := r.store.StillStored(keys)
-		if err != nil {
-			r.logger.Warn("cannot read the stored receipts", zap.Error(err))
-		}
-		for _, d := range list {
-			if there[d.key] {
-				batch = append(batch, d)
-			} else {
-				q.release(d.key)
-			}
+			break
 		}
 	}
 	return batch
@@ -268,7 +219,7 @@ func (r *Router) redeliver(to string, batch []*storedDeliver) bool {
 	}
 	for i, d := range batch {
 		if full.Load() {
-			q.releaseAll(batch[i:])
+			r.letGo(batch[i:])
 			break
 		}
 		send := func() (*sentDeliver, error) {
@@ -279,7 +230,7 @@ func (r *Router) redeliver(to string, batch []*storedDeliver) bool {
 			sent, err = send()
 		}
 		if err != nil {
-			q.releaseAll(batch[i:])
+			r.letGo(batch[i:])
 			q.leftOver(to)
 			break
 		}

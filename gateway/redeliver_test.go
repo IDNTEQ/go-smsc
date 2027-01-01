@@ -32,7 +32,7 @@ func TestStoredReceiptsPerClient(t *testing.T) {
 	const messages = 600
 	put := func(to, payload string) {
 		body := BuildDeliverSMBody("1", "2", 0x04, []byte(payload))
-		if err := store.EnqueueRetry(to+payload, &PendingDeliver{TargetConnID: to, PDUBody: body, ESMClass: 0x04, EnqueuedAt: time.Now()}); err != nil {
+		if err := store.EnqueueRetry(to+payload, &PendingDeliver{TargetConnID: to, PDUBody: body, ESMClass: 0x04, EnqueuedAt: time.Now()}, false); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -115,7 +115,7 @@ func TestStoredMOAfterTheGrace(t *testing.T) {
 		t.Error("an MO does not go to the other client after the grace")
 	}
 	for id, esm := range map[string]byte{"mo": 0, "receipt": 0x04} {
-		if err := r.store.EnqueueRetry(id, &PendingDeliver{TargetConnID: "gone", ESMClass: esm, EnqueuedAt: time.Now()}); err != nil {
+		if err := r.store.EnqueueRetry(id, &PendingDeliver{TargetConnID: "gone", ESMClass: esm, EnqueuedAt: time.Now()}, false); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -132,11 +132,11 @@ func TestStoredMOAfterTheGrace(t *testing.T) {
 func TestDropDeliverTwice(t *testing.T) {
 	store := openTestStore(t)
 	for _, id := range []string{"a", "b"} {
-		if err := store.EnqueueRetry(id, &PendingDeliver{TargetConnID: "engine", EnqueuedAt: time.Now()}); err != nil {
+		if err := store.EnqueueRetry(id, &PendingDeliver{TargetConnID: "engine", EnqueuedAt: time.Now()}, false); err != nil {
 			t.Fatal(err)
 		}
 	}
-	list, err := store.StoredDelivers("engine", false, []string{}, 10)
+	list, err := store.storedDelivers("engine", 10)
 	if err != nil || len(list) != 2 {
 		t.Fatalf("%d entries, %v", len(list), err)
 	}
@@ -175,7 +175,7 @@ func TestStoredMOGoesToOneClient(t *testing.T) {
 		}
 		t.Cleanup(func() { _ = c.Close() })
 	}
-	if err := store.EnqueueRetry("mo", &PendingDeliver{PDUBody: BuildDeliverSMBody("1", "2", 0, []byte("x")), EnqueuedAt: time.Now()}); err != nil {
+	if err := store.EnqueueRetry("mo", &PendingDeliver{PDUBody: BuildDeliverSMBody("1", "2", 0, []byte("x")), EnqueuedAt: time.Now()}, false); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(r.StopDeliveries)

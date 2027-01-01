@@ -29,6 +29,7 @@ var schemaFiles embed.FS
 const (
 	lockSchema = 0x736d7363_0001 + iota
 	lockInstances
+	lockPartitions
 )
 
 const (
@@ -199,31 +200,43 @@ func migrate(ctx context.Context, db *pgxpool.Pool, logger *zap.Logger) error {
 	})
 }
 
+// severalInstances lets another instance start while one is running. Not yet:
+// the sessions of clients and devices are not shared.
+var severalInstances = false
+
 // claim registers this instance and takes over the messages of those that are
 // gone: one with the same name (an earlier start of this one, which cannot run
 // any more or must not), and those whose claim has ended.
 func (s *MessageStore) claim(ctx context.Context) error {
-	waited := false
+	waited := severalInstances
+	where := "name = $1"
+	if !severalInstances {
+		where += " OR expires < now()"
+	}
 	for {
 		other, left := "", 0.0
 		err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
 			if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", int64(lockInstances)); err != nil {
 				return err
 			}
-			if err := removeGone(ctx, tx, s.instance); err != nil {
+			if err := removeGone(ctx, tx, where, s.instance); err != nil {
 				return err
 			}
 			err := tx.QueryRow(ctx, "SELECT name, extract(epoch FROM expires - now())::float8 FROM instances LIMIT 1").Scan(&other, &left)
-			if err == nil {
+			if severalInstances {
+				other = ""
+			} else if err == nil {
 				return nil
-			} else if !errors.Is(err, pgx.ErrNoRows) {
+			}
+			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 				return err
 			}
 			if err := tx.QueryRow(ctx, "INSERT INTO instances (name, expires) VALUES ($1, now() + $2::float8 * interval '1 second') RETURNING id",
 				s.instance, claimTime.Seconds()).Scan(&s.id); err != nil {
 				return err
 			}
-			return s.takeOver(ctx, tx)
+			s.orphans, err = s.takeOver(ctx, tx)
+			return err
 		})
 		if err != nil {
 			return err
@@ -264,10 +277,10 @@ func claimLost(err error) bool {
 	return errors.As(err, &pe) && pe.Code == "22012"
 }
 
-// removeGone removes the instances whose claim has ended, and the one with this
-// name. What they still have with the database is ended first.
-func removeGone(ctx context.Context, tx pgx.Tx, name string) error {
-	rows, err := tx.Query(ctx, "SELECT id FROM instances WHERE name = $1 OR expires < now() FOR UPDATE", name)
+// removeGone removes instances. What they still have with the database is ended
+// first.
+func removeGone(ctx context.Context, tx pgx.Tx, where string, args ...any) error {
+	rows, err := tx.Query(ctx, "SELECT id FROM instances WHERE "+where+" FOR UPDATE", args...)
 	if err != nil {
 		return err
 	}
@@ -288,16 +301,25 @@ func removeGone(ctx context.Context, tx pgx.Tx, name string) error {
 	return err
 }
 
-// takeOver makes the messages of instances that are gone this one's. What was
-// not sent waits to be sent. What may have been sent, or still owes its client
-// a receipt, is for RecoverDeliveries.
-func (s *MessageStore) takeOver(ctx context.Context, tx pgx.Tx) error {
-	const gone = "owner IS NOT NULL AND owner NOT IN (SELECT id FROM instances)"
-	if _, err := tx.Exec(ctx, "UPDATE messages SET owner = NULL, waits = true, held = false, lane = '', queue = 0, due = now() WHERE state = 0 AND final IS NULL AND "+gone); err != nil {
-		return err
+// takeOver frees what instances that are gone had. What was not sent waits to be
+// sent. What may have been sent, or still owes its client a receipt, is this
+// one's now and is returned, for RecoverDeliveries.
+func (s *MessageStore) takeOver(ctx context.Context, tx pgx.Tx) ([]*PendingSubmit, error) {
+	const gone = " owner IS NOT NULL AND owner NOT IN (SELECT id FROM instances)"
+	for _, sql := range []string{
+		"UPDATE messages SET owner = NULL, waits = true, held = false, lane = '', queue = 0, due = now() WHERE state = 0 AND final IS NULL AND" + gone,
+		"UPDATE to_clients SET owner = NULL WHERE" + gone,
+		"UPDATE to_http SET owner = NULL WHERE" + gone,
+	} {
+		if _, err := tx.Exec(ctx, sql); err != nil {
+			return nil, err
+		}
 	}
-	_, err := tx.Exec(ctx, "UPDATE messages SET owner = $1 WHERE (state = 1 OR final IS NOT NULL OR receipt_due) AND "+gone, s.id)
-	return err
+	rows, err := tx.Query(ctx, "UPDATE messages SET owner = $1 WHERE (state = 1 OR final IS NOT NULL OR receipt_due) AND"+gone+" RETURNING "+submitColumns, s.id)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, scanSubmit)
 }
 
 // extendClaims keeps the claim of this instance until ctx ends. When somebody
@@ -311,6 +333,7 @@ func (s *MessageStore) extendClaims(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		}
+		at := time.Now()
 		qctx, cancel := context.WithTimeout(ctx, claimEvery)
 		tag, err := s.wdb.Exec(qctx, "UPDATE instances SET expires = now() + $2::float8 * interval '1 second' WHERE id = $1", s.id, claimTime.Seconds())
 		cancel()
@@ -322,6 +345,8 @@ func (s *MessageStore) extendClaims(ctx context.Context) {
 		case tag.RowsAffected() == 0:
 			s.loseClaim()
 			return
+		default:
+			s.extended.Store(at.UnixNano())
 		}
 	}
 }
@@ -340,8 +365,14 @@ func (s *MessageStore) Lost() <-chan struct{} { return s.lost }
 // release gives back what was not sent and ends the claim.
 func (s *MessageStore) release(ctx context.Context) error {
 	return pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, "UPDATE messages SET owner = NULL, waits = true, held = false, lane = '', queue = 0, due = now() WHERE owner = $1 AND state = 0 AND final IS NULL", s.id); err != nil {
-			return err
+		for _, sql := range []string{
+			"UPDATE messages SET owner = NULL, waits = true, held = false, lane = '', queue = 0, due = now() WHERE owner = $1 AND state = 0 AND final IS NULL",
+			"UPDATE to_clients SET owner = NULL WHERE owner = $1",
+			"UPDATE to_http SET owner = NULL WHERE owner = $1",
+		} {
+			if _, err := tx.Exec(ctx, sql, s.id); err != nil {
+				return err
+			}
 		}
 		_, err := tx.Exec(ctx, "DELETE FROM instances WHERE id = $1", s.id)
 		return err
@@ -404,9 +435,21 @@ const day = 24 * time.Hour
 // keepPartitions makes the partitions of a table for the next days, each step
 // long, and drops those in which everything is older than keep (0: none).
 func (s *MessageStore) keepPartitions(ctx context.Context, table string, keep, step time.Duration) error {
-	s.keepMu.Lock()
-	defer s.keepMu.Unlock()
 	db, logger := s.db, s.logger
+	// One instance at a time. Not in a transaction: detaching has its own.
+	lock, err := db.Acquire(ctx)
+	if err != nil {
+		return err
+	}
+	defer lock.Release()
+	if _, err := lock.Exec(ctx, "SELECT pg_advisory_lock($1)", int64(lockPartitions)); err != nil {
+		return err
+	}
+	defer func() {
+		if _, err := lock.Exec(context.WithoutCancel(ctx), "SELECT pg_advisory_unlock($1)", int64(lockPartitions)); err != nil {
+			_ = lock.Conn().Close(context.WithoutCancel(ctx)) // that lets go of it too
+		}
+	}()
 	attached, loose, err := partitions(ctx, db, table)
 	if err != nil {
 		return err

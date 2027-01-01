@@ -110,7 +110,8 @@ func TestPoolCloseEndsRateWait(t *testing.T) {
 // what fits into timerSlack is made up for.
 func TestPacerAfterAStall(t *testing.T) {
 	now := time.Unix(1000, 0)
-	l := pacer{gap: time.Millisecond}
+	var l pacer
+	l.gap.Store(int64(time.Millisecond))
 	for range 10 {
 		if d := l.next(now); d > 0 {
 			now = now.Add(d)
@@ -121,10 +122,11 @@ func TestPacerAfterAStall(t *testing.T) {
 	for l.next(now) <= 0 {
 		burst++
 	}
-	if most := int(timerSlack/l.gap) + 1; burst > most {
+	if most := int(timerSlack/time.Millisecond) + 1; burst > most {
 		t.Errorf("%d submits at once after a stall, want at most %d", burst, most)
 	}
-	slow := pacer{gap: 10 * time.Millisecond}
+	var slow pacer
+	slow.gap.Store(int64(10 * time.Millisecond))
 	slow.next(now)
 	now = now.Add(time.Second)
 	if slow.next(now) > 0 || slow.next(now) != 10*time.Millisecond {
@@ -278,4 +280,81 @@ func TestPoolReserveUnless(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A program that shares the connections with others has its part of them and of
+// the rate. What it gives back it has finished with.
+func TestPoolShare(t *testing.T) {
+	const delay = 300 * time.Millisecond
+	var mu sync.Mutex
+	unanswered := map[*fakeConn]int{}
+	f := startFakeSMSC(t, func(c *fakeConn, p *PDU) {
+		switch p.CommandID {
+		case CmdSubmitSM:
+			mu.Lock()
+			unanswered[c]++
+			mu.Unlock()
+			time.AfterFunc(delay, func() {
+				mu.Lock()
+				unanswered[c]--
+				mu.Unlock()
+				c.answer(p, StatusOK, []byte("1\x00"))
+			})
+			return
+		case CmdUnbind:
+			mu.Lock()
+			if unanswered[c] > 0 {
+				t.Errorf("unbind with %d submits not answered", unanswered[c])
+			}
+			mu.Unlock()
+		}
+		c.answer(p, StatusOK, []byte("smsc\x00"))
+	})
+	p := NewPool(f.config(), PoolConfig{Connections: 4, WindowSize: 5, MaxTPS: 1000, ReconnectDelay: 50 * time.Millisecond}, nil, zap.NewNop())
+	if err := p.ConnectShare(t.Context(), 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = p.Close() })
+	check := func(n int) {
+		t.Helper()
+		for deadline := time.Now().Add(5 * time.Second); p.ActiveConnections() != n; time.Sleep(5 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("%d connections, want %d", p.ActiveConnections(), n)
+			}
+		}
+		if st := p.Stats(); st.Connections != n || st.Window != 5*n {
+			t.Errorf("stats %+v", st)
+		}
+	}
+	check(0)
+	if _, err := p.ReserveUnless(func() bool { return true }); !errors.Is(err, ErrNotBound) {
+		t.Errorf("without a connection: %v", err)
+	}
+	p.SetShare(4)
+	check(4)
+	if gap := p.pace.gap.Load(); gap != int64(time.Millisecond) {
+		t.Errorf("a submit every %s", time.Duration(gap))
+	}
+	done := make(chan struct{})
+	go func() { submitAll(t, p, 60); close(done) }()
+	time.Sleep(delay / 2)
+	p.SetShare(1)
+	check(1)
+	if gap := p.pace.gap.Load(); gap != int64(4*time.Millisecond) {
+		t.Errorf("a submit every %s", time.Duration(gap))
+	}
+	<-done
+	if d := submitAll(t, p, 10); d < 2*delay {
+		t.Errorf("10 messages in a window of 5 took %s", d)
+	}
+	go func() {
+		time.Sleep(delay)
+		p.Drop()
+		p.SetShare(2)
+	}()
+	submitted := time.Now()
+	for time.Since(submitted) < 3*delay { // one is cut off or refused, none hangs
+		_, _ = p.SubmitRaw([]byte("x"))
+	}
+	check(2)
 }

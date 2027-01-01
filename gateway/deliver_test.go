@@ -259,7 +259,7 @@ func TestStoredMOForAnyClient(t *testing.T) {
 		for _, pd := range []*PendingDeliver{{TargetConnID: "gone", ESMClass: 0x04}, {}, {TargetConnID: "gone"}} {
 			pd.EnqueuedAt, pd.PDUBody = time.Now(), BuildDeliverSMBody("1", "2", pd.ESMClass, fmt.Append(nil, pd.TargetConnID, i))
 			stored.Go(func() {
-				if err := g.store.EnqueueRetry(fmt.Sprint(pd.TargetConnID, pd.ESMClass, i), pd); err != nil {
+				if err := g.store.EnqueueRetry(fmt.Sprint(pd.TargetConnID, pd.ESMClass, i), pd, false); err != nil {
 					t.Error(err)
 				}
 			})

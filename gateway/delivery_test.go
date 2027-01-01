@@ -153,11 +153,18 @@ func (s *deliveringSMSC) submits(dest string) []submitted {
 // deliveryGateway starts a gateway in front of sc. tick runs the retry loop.
 func deliveryGateway(t *testing.T, sc *deliveringSMSC, pool SouthboundPoolConfig) *receiptGateway {
 	t.Helper()
+	pool.Connections, pool.ResponseAfterDelivery = 1, true
+	return poolGateway(t, sc, pool, Config{})
+}
+
+// poolGateway starts a gateway with one pool.
+func poolGateway(t *testing.T, sc *deliveringSMSC, pool SouthboundPoolConfig, cfg Config) *receiptGateway {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	pool.Name, pool.Host, pool.Port = "sb", "127.0.0.1", sc.ln.Addr().(*net.TCPAddr).Port
-	pool.SystemID, pool.Password, pool.Connections = "gw", "pw", 1
-	pool.ResponseAfterDelivery = true
-	return startReceiptGateway(t, ctx, Config{MaxSubmitRetries: 3, RejectReceiptWaitMs: 200},
+	pool.SystemID, pool.Password = "gw", "pw"
+	cfg.MaxSubmitRetries, cfg.RejectReceiptWaitMs = 3, 200
+	return startReceiptGateway(t, ctx, cfg,
 		func(r *Router) {
 			pm := NewPoolManager(r.HandleDeliver, r.logger)
 			r.SetPoolManager(pm)
@@ -169,6 +176,9 @@ func deliveryGateway(t *testing.T, sc *deliveringSMSC, pool SouthboundPoolConfig
 			}
 			t.Cleanup(pm.Close)
 			r.SetMTRoutes([]*MTRoute{{Prefix: "*", Strategy: "failover", Pools: []RoutePool{{Name: "sb"}}}})
+			if err := r.RecoverDeliveries(); err != nil {
+				t.Fatal(err)
+			}
 			go r.RunSubmitRetryLoop(ctx, 50*time.Millisecond)
 		})
 }
@@ -521,7 +531,7 @@ func TestDeliveriesAfterACrash(t *testing.T) {
 	store.abandon()
 	store = openStore(t, url, store.logger) // the gateway starts again
 	r := NewRouter(store, newTestMetrics(), Config{}, store.logger)
-	if err := r.RecoverDeliveries(); err != nil {
+	if err := r.recoverAll(); err != nil {
 		t.Fatal(err)
 	}
 	if st := logEntry(t, store, gwID("sent")); st.DLRStatus != "UNKNOWN" {
@@ -537,7 +547,7 @@ func TestDeliveriesAfterACrash(t *testing.T) {
 	if err != nil || len(due) != 1 || due[0].GwMsgID != gwID("waiting") || due[0].Sent {
 		t.Errorf("queued again: %+v %v", due, err)
 	}
-	if left, _ := store.ActiveDeliveries(); len(left) != 0 {
+	if left, _ := store.activeDeliveries(); len(left) != 0 {
 		t.Errorf("left: %v", left)
 	}
 }

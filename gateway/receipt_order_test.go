@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"fmt"
 	"net"
@@ -14,6 +15,7 @@ import (
 	"go.uber.org/zap/zaptest"
 	"go.uber.org/zap/zaptest/observer"
 
+	"github.com/idnteq/go-smsc/internal/pgtest"
 	"github.com/idnteq/go-smsc/smpp"
 )
 
@@ -27,8 +29,11 @@ type receiptGateway struct {
 // startReceiptGateway starts a gateway; south installs the southbound side.
 func startReceiptGateway(t *testing.T, ctx context.Context, cfg Config, south func(r *Router)) *receiptGateway {
 	t.Helper()
-	logger := zaptest.NewLogger(t, zaptest.Level(zap.InfoLevel))
-	store := openTestStore(t)
+	logger := testLogger(t)
+	if cfg.DatabaseURL == "" {
+		cfg.DatabaseURL = pgtest.URL(t)
+	}
+	store := openStoreAs(t, cfg.DatabaseURL, cmp.Or(cfg.Instance, "test"), logger)
 	cfg.ListenAddr = fmt.Sprintf("127.0.0.1:%d", freePort(t))
 	if cfg.ForwardQueueSize == 0 {
 		cfg.ForwardQueueSize = 1000

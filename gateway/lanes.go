@@ -250,10 +250,7 @@ func (r *Router) laneWorker(l *lane) {
 			}
 		case t := <-l.ch:
 			if len(l.ch) <= cap(l.ch)/2 && r.store != nil && r.store.LaneWaiting(l.name) > 0 {
-				select {
-				case r.refill <- struct{}{}:
-				default:
-				}
+				r.refillLanes()
 			}
 			r.run(t, func(t forwardTask) bool {
 				cur, ok := r.poolManager.GetSubmitter(l.name)
@@ -269,6 +266,14 @@ func (r *Router) laneWorker(l *lane) {
 				return true
 			})
 		}
+	}
+}
+
+// refillLanes looks for messages that wait for a next hop now.
+func (r *Router) refillLanes() {
+	select {
+	case r.refill <- struct{}{}:
+	default:
 	}
 }
 
@@ -355,6 +360,9 @@ func (r *Router) fillLanes(ctx context.Context) {
 	}
 	defer r.deliveries.Done()
 	for _, name := range r.store.Lanes() {
+		if r.poolManager.onlyElsewhere(name) {
+			continue // for the others
+		}
 		l := r.lane(name)
 		for {
 			room := submitRetryBatch

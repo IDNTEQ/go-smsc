@@ -1414,7 +1414,7 @@ func TestDevice_Crash(t *testing.T) {
 			r := NewRouter(store, newTestMetrics(), Config{}, zap.NewNop())
 			r.SetServer(NewServer(Config{}, nil, newTestMetrics(), zap.NewNop()))
 			t.Cleanup(r.StopDeliveries)
-			if err := r.RecoverDeliveries(); err != nil {
+			if err := r.recoverAll(); err != nil {
 				t.Fatal(err)
 			}
 			due, err := store.DrainSubmitRetries(0)

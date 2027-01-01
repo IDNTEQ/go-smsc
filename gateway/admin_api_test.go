@@ -476,7 +476,7 @@ func TestAccountQueues_CountsPauseAndPurge(t *testing.T) {
 	add("a2", "A", PendingSubmit{RetryCount: 1})
 	add("a3", "A", PendingSubmit{RetryCount: 1, AwaitHandset: true, NextAttempt: time.Now().Add(time.Hour)})
 	add("b1", "B", PendingSubmit{})
-	_ = store.EnqueueRetry("r1", &PendingDeliver{TargetConnID: "B", EnqueuedAt: time.Now()})
+	_ = store.EnqueueRetry("r1", &PendingDeliver{TargetConnID: "B", EnqueuedAt: time.Now()}, false)
 
 	want := []AccountQueue{{Account: "A", Ready: 1, Retry: 1, Coverage: 1}, {Account: "B", Ready: 1, Receipts: 1}}
 	if got := store.AccountQueues(); fmt.Sprint(got) != fmt.Sprint(want) {
@@ -505,7 +505,7 @@ func TestAccountQueues_CountsPauseAndPurge(t *testing.T) {
 	if err != nil || len(purged) != 3 {
 		t.Fatalf("purge: %v %d", err, len(purged))
 	}
-	active, _ := store.ActiveDeliveries()
+	active, _ := store.activeDeliveries()
 	if len(active) != 3 || active[0].Final == nil || active[0].Final.Stat != "DELETED" {
 		t.Errorf("active after purge %+v", active)
 	}

@@ -286,7 +286,7 @@ func TestRefusedSubmitAlwaysEnds(t *testing.T) {
 	for name, end := range map[string]func(r *Router){
 		"stopped during the wait": func(r *Router) {
 			r.StopDeliveries()
-			if err := NewRouter(r.store, newTestMetrics(), Config{}, r.logger).RecoverDeliveries(); err != nil {
+			if err := NewRouter(r.store, newTestMetrics(), Config{}, r.logger).recoverAll(); err != nil {
 				t.Fatal(err)
 			}
 		},
@@ -348,7 +348,7 @@ func TestOwnReceiptAddresses(t *testing.T) {
 	r := NewRouter(store, newTestMetrics(), Config{ReconnectGraceSec: 60}, zaptest.NewLogger(t))
 	r.SetServer(NewServer(Config{}, nil, newTestMetrics(), r.logger))
 	r.giveUp(p, "UNKNOWN", nil, "test")
-	stored, err := store.StoredDelivers("engine", false, []string{}, 10)
+	stored, err := store.storedDelivers("engine", 10)
 	if err != nil || len(stored) != 1 {
 		t.Fatalf("stored %v, %v", stored, err)
 	}

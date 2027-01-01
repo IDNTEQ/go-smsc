@@ -1,8 +1,10 @@
 package gateway
 
 import (
+	"bytes"
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -44,10 +46,12 @@ type MessageStore struct {
 
 	// What waits, counted as it changes.
 	retryCount   atomic.Int64             // receipts and MO
+	callCount    atomic.Int64             // HTTP callbacks
 	submitQueued [queueCount]atomic.Int64 // messages, by PendingSubmit.queue
 	laneMu       sync.Mutex
-	laneCount    map[string]int // messages waiting for room, by next hop
-	accounts     accountQueues  // queue_accounts.go
+	laneCount    map[string]int  // messages waiting for room, by next hop
+	laneMore     map[string]bool // the last look found as many as it asked for
+	accounts     accountQueues   // queue_accounts.go
 
 	// Messages whose end is on its way to the database, by gateway id and by
 	// SMSC id. A second receipt must not find them there.
@@ -55,7 +59,19 @@ type MessageStore struct {
 
 	cdrs atomic.Pointer[CDRLog]
 
-	keepMu sync.Mutex // keepPartitions
+	// The other instances (instances.go).
+	view         atomic.Pointer[view]
+	numbers      atomic.Pointer[[]int] // groups of numbers whose next attempts this one makes
+	channel      string                // for notifications
+	watchedSince time.Time             // of runWatch: when it has seen the database since
+	watchedAt    time.Time
+	extended     atomic.Int64 // when the claim was extended, in Unix nanoseconds
+	hookMu       sync.Mutex
+	hooks        storeHooks
+	orphans      []*PendingSubmit // taken over, before there are hooks
+	changeMu     sync.Mutex
+	revision     int64 // of the settings, as far as it was looked at
+	ownChanges   map[int64]bool
 
 	sizes struct {
 		messages, log atomic.Int64
@@ -173,7 +189,7 @@ func NewMessageStore(ctx context.Context, url, instance string, logger *zap.Logg
 	}
 	bg, cancel := context.WithCancel(context.Background())
 	s := &MessageStore{db: db, wdb: wdb, logger: logger, instance: instance, lost: make(chan struct{}), cancel: cancel,
-		laneCount: map[string]int{}, ending: NewShardMap[struct{}]()}
+		laneCount: map[string]int{}, laneMore: map[string]bool{}, ending: NewShardMap[struct{}](), ownChanges: map[int64]bool{}}
 	s.accounts.init()
 	s.close = sync.OnceValue(s.end)
 	if err := s.open(ctx); err != nil {
@@ -184,18 +200,16 @@ func NewMessageStore(ctx context.Context, url, instance string, logger *zap.Logg
 	}
 	closing, closeNow := context.WithCancel(context.Background())
 	s.closing, s.closed = closeNow, closing.Done()
-	s.w = newWriter(wdb, s.id, logger)
+	s.w = newWriter(wdb, s.id, s.channel, logger)
 	s.w.cdrs = func() bool { return s.cdrs.Load().enabled() }
 	s.w.claimLost = s.loseClaim
 	s.w.back = func() { // the idle connections are those from before
 		db.Reset()
 		wdb.Reset()
 	}
-	s.claims.Add(1)
-	go func() {
-		defer s.claims.Done()
-		s.extendClaims(bg)
-	}()
+	for _, run := range []func(context.Context){s.extendClaims, s.runWatch, s.runNotes} {
+		s.claims.Go(func() { run(bg) })
+	}
 	return s, nil
 }
 
@@ -212,22 +226,50 @@ func (s *MessageStore) open(ctx context.Context) error {
 	if err := s.keepPartitions(ctx, "cdrs", 0, day); err != nil {
 		return err
 	}
+	var schema string
+	if err := s.db.QueryRow(ctx, "SELECT current_schema(), n FROM settings_revision").Scan(&schema, &s.revision); err != nil {
+		return err
+	}
+	s.extended.Store(time.Now().UnixNano())
+	s.channel = fmt.Sprintf("smsc_%x", sha256.Sum256([]byte(schema)))[:21]
 	if err := s.claim(ctx); err != nil {
+		return err
+	}
+	if err := s.lookAround(ctx); err != nil {
+		return err
+	}
+	if err := s.loadPaused(); err != nil {
 		return err
 	}
 	return s.count(ctx)
 }
 
-// count counts what waits when the store opens.
+// count counts what waits. Between two counts an instance counts only what it
+// does itself.
 func (s *MessageStore) count(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, 4*queryTimeout)
+	defer cancel()
+	var queued [queueCount]int
+	lanes, accounts, mo, delivers := map[string]int{}, map[string]*[queueCount + 1]int{}, map[string]int{}, 0
+	of := func(account string) *[queueCount + 1]int {
+		if accounts[account] == nil {
+			accounts[account] = &[queueCount + 1]int{}
+		}
+		return accounts[account]
+	}
+	var account, lane string
+	var queue, n int
+	var isMO bool
 	rows, err := s.db.Query(ctx, "SELECT account, lane, queue, count(*) FROM messages WHERE waits GROUP BY 1, 2, 3")
 	if err != nil {
 		return err
 	}
-	var account, lane string
-	var queue, n int
 	if _, err := pgx.ForEachRow(rows, []any{&account, &lane, &queue, &n}, func() error {
-		s.countWaiting(account, lane, queue, n)
+		queued[queue] += n
+		of(account)[queue] += n
+		if lane != "" {
+			lanes[lane] += n
+		}
 		return nil
 	}); err != nil {
 		return err
@@ -235,18 +277,32 @@ func (s *MessageStore) count(ctx context.Context) error {
 	if rows, err = s.db.Query(ctx, "SELECT account, mo, count(*) FROM to_clients GROUP BY 1, 2"); err != nil {
 		return err
 	}
-	var mo bool
-	if _, err := pgx.ForEachRow(rows, []any{&account, &mo, &n}, func() error {
-		s.retryCount.Add(int64(n))
-		s.accounts.addDelivers(account, mo, n)
+	if _, err := pgx.ForEachRow(rows, []any{&account, &isMO, &n}, func() error {
+		delivers += n
+		of(account)[queueReceipts] += n
+		if isMO {
+			mo[account] = n
+		}
 		return nil
 	}); err != nil {
 		return err
 	}
-	return s.ScanPrefix(pausedPrefix, func(key string, _ []byte) error {
-		s.accounts.pause[strings.TrimPrefix(key, pausedPrefix)] = true
-		return nil
-	})
+	var calls int
+	if err := s.db.QueryRow(ctx, "SELECT count(*) FROM to_http").Scan(&calls); err != nil {
+		return err
+	}
+	for i := range queued {
+		s.submitQueued[i].Store(int64(queued[i]))
+	}
+	s.retryCount.Store(int64(delivers))
+	s.callCount.Store(int64(calls))
+	s.laneMu.Lock()
+	s.laneCount = lanes
+	s.laneMu.Unlock()
+	s.accounts.mu.Lock()
+	s.accounts.counts, s.accounts.mo = accounts, mo
+	s.accounts.mu.Unlock()
+	return nil
 }
 
 func (s *MessageStore) query() (context.Context, context.CancelFunc) {
@@ -344,6 +400,9 @@ func (s *MessageStore) End(r result, stored func(error)) {
 		for _, k := range keys {
 			s.ending.Delete(k)
 		}
+		if err == nil && r.http != nil {
+			s.callCount.Add(1)
+		}
 		if stored != nil {
 			stored(err)
 		} else if err != nil && !errors.Is(err, errStoreClosed) {
@@ -413,19 +472,6 @@ func scanSubmit(row pgx.CollectableRow) (*PendingSubmit, error) {
 	return p, nil
 }
 
-// ActiveDeliveries returns the messages that an earlier start left without a
-// result although they may have been sent, or whose client has not got its
-// receipt. Call it before the first delivery.
-func (s *MessageStore) ActiveDeliveries() ([]*PendingSubmit, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*queryTimeout)
-	defer cancel()
-	rows, err := s.db.Query(ctx, "SELECT "+submitColumns+" FROM messages WHERE owner = $1 AND (state = 1 OR final IS NOT NULL OR receipt_due) ORDER BY id", s.id)
-	if err != nil {
-		return nil, err
-	}
-	return pgx.CollectRows(rows, scanSubmit)
-}
-
 // AwaitsReceipt reports whether a message with ReceiptDue has not ended yet.
 func (s *MessageStore) AwaitsReceipt(gwMsgID string) (due bool, err error) {
 	if _, ok := s.ending.Get(gwMsgID); ok {
@@ -472,9 +518,13 @@ func (s *MessageStore) WaitSoon(p *PendingSubmit, failed func(error)) {
 
 func (s *MessageStore) wait(p *PendingSubmit, lazy bool, done func(error)) {
 	q := *p // the caller may go on with it
+	note := ""
+	if q.Lane != "" && !s.Alone() {
+		note = noteLane + ":" + q.Lane
+	}
 	// Counted first: it can be taken out as soon as it is written.
 	s.countWaiting(q.ConnID, q.Lane, q.queue(), 1)
-	s.w.put(&change{kind: changeWait, id: uuidOf(q.GwMsgID), p: &q, lazy: lazy, done: func(err error) {
+	s.w.put(&change{kind: changeWait, id: uuidOf(q.GwMsgID), p: &q, lazy: lazy, note: note, done: func(err error) {
 		if err != nil {
 			s.countWaiting(q.ConnID, q.Lane, q.queue(), -1)
 		}
@@ -504,14 +554,24 @@ func (s *MessageStore) countLane(lane string, delta int) {
 func (s *MessageStore) LaneWaiting(pool string) int {
 	s.laneMu.Lock()
 	defer s.laneMu.Unlock()
-	return s.laneCount[pool]
+	n := s.laneCount[pool]
+	if n == 0 && s.laneMore[pool] {
+		n = 1
+	}
+	return n
 }
 
 // Lanes returns the next hops that stored messages wait for.
 func (s *MessageStore) Lanes() []string {
 	s.laneMu.Lock()
 	defer s.laneMu.Unlock()
-	return slices.Collect(maps.Keys(s.laneCount))
+	out := slices.Collect(maps.Keys(s.laneCount))
+	for _, l := range s.seen().lanes {
+		if l != "" && s.laneCount[l] == 0 {
+			out = append(out, l)
+		}
+	}
+	return out
 }
 
 // ReleaseSubmitRetries makes the messages held for a handset due at the given time and
@@ -545,59 +605,122 @@ func (s *MessageStore) DrainLane(pool string, limit int) ([]*PendingSubmit, erro
 		}
 		s.countLane(pool, -int(tag.RowsAffected()))
 	}
-	return s.take(pool, limit)
+	list, err := s.take(pool, limit)
+	if err == nil && !s.Alone() { // what others put there is not in the count
+		s.laneMu.Lock()
+		s.laneMore[pool] = len(list) == limit
+		s.laneMu.Unlock()
+	}
+	return list, err
 }
 
 func (s *MessageStore) take(lane string, limit int) ([]*PendingSubmit, error) {
 	if limit <= 0 {
 		limit = 1 << 30
 	}
-	list, err := s.takeWaiting(nil, "lane = $1 AND due <= $2 AND NOT account = ANY($3::text[]) ORDER BY due LIMIT $4",
-		pgText(lane), time.Now(), s.accounts.pausedList(), limit)
+	where := "lane = $1 AND due <= $2 AND NOT account = ANY($3::text[])"
+	args := []any{pgText(lane), time.Now(), s.accounts.pausedList(), limit}
+	if lane == "" {
+		where += " AND " + groupOfNumber + " = ANY($5::int[])"
+		args = append(args, *s.numbers.Load())
+	}
+	list, err := s.takeWaiting(nil, where+" ORDER BY due LIMIT $4", args...)
 	slices.SortStableFunc(list, func(a, b *PendingSubmit) int { return a.dueAt().Compare(b.dueAt()) })
 	return list, err
 }
 
 // takeWaiting takes the waiting messages of a condition out of the queue: they are
-// this instance's then, with a result if final is not nil. When the connection breaks
-// it is not known whether they are. So it goes on until the database says it, or the
-// store closes: nobody else would look after them.
+// this instance's then, with a result if final is not nil.
 func (s *MessageStore) takeWaiting(final []byte, where string, args ...any) ([]*PendingSubmit, error) {
-	ctx, cancel := s.query()
-	defer cancel()
-	rows, err := s.db.Query(ctx, "SELECT id FROM messages WHERE waits AND "+where, args...)
-	if err != nil {
-		return nil, err
-	}
-	ids, err := pgx.CollectRows(rows, pgx.RowTo[msgUUID])
-	if err != nil || len(ids) == 0 {
-		return nil, err
-	}
 	var result *string
 	if final != nil {
 		f := string(final)
 		result = &f
 	}
-	var list []*PendingSubmit
-	try := func(again bool) error {
+	list, err := takeRows[msgUUID](s, rowsToTake{
+		table: "messages", key: "id", free: "waits", where: where, args: args,
+		set: "waits = false, final = $3::json", setArg: result, mine: "state = 0", columns: submitColumns,
+	}, scanSubmit)
+	for _, p := range list {
+		s.countWaiting(p.ConnID, p.Lane, p.queue(), -1)
+		p.Lane = ""
+	}
+	return list, err
+}
+
+// rowsToTake says which free rows of a table an instance takes.
+type rowsToTake struct {
+	table, key string
+	free       string // condition of a row that nobody has
+	where      string // which of them, with an order and a limit
+	args       []any
+	set        string // what changes besides the owner; $3 is setArg
+	setArg     any
+	mine       string // condition of a row that has just been taken
+	columns    string
+}
+
+// takeRows makes free rows this instance's, except those that another one is
+// taking now. When the connection breaks it is not known whether they are. So it
+// goes on until the database says it, or the store closes: nobody else would look
+// after them.
+func takeRows[K, T any](s *MessageStore, t rowsToTake, scan pgx.RowToFunc[T]) ([]T, error) {
+	var keys []K
+	var list []T
+	change := func(b *pgx.Batch, again bool) {
+		args := []any{s.id, keys, again}
+		set := "owner = $1"
+		if t.set != "" {
+			args = []any{s.id, keys, t.setArg, again}
+			set += ", " + t.set
+		}
+		b.Queue(fmt.Sprintf("UPDATE %s SET %s WHERE %s = ANY($2) AND (%s OR $%d AND owner = $1 AND %s) RETURNING %s",
+			t.table, set, t.key, t.free, len(args), t.mine, t.columns), args...).Query(func(rows pgx.Rows) (err error) {
+			list, err = pgx.CollectRows(rows, scan)
+			return err
+		})
+	}
+	first := func() error {
+		ctx, cancel := s.query()
+		defer cancel()
+		c, err := s.db.Acquire(ctx)
+		if err != nil {
+			return err
+		}
+		defer c.Release() // closes one with an open transaction
+		b := &pgx.Batch{}
+		b.Queue("BEGIN")
+		guard(b, s.id)
+		b.Queue(fmt.Sprintf("SELECT %s FROM %s WHERE %s AND %s FOR UPDATE SKIP LOCKED", t.key, t.table, t.free, t.where), t.args...).Query(func(rows pgx.Rows) error {
+			list, err := pgx.CollectRows(rows, pgx.RowTo[K])
+			if err == nil {
+				keys = list
+			}
+			return err
+		})
+		if err := c.SendBatch(ctx, b).Close(); err != nil {
+			keys = nil // nothing is committed
+			return err
+		}
+		b = &pgx.Batch{}
+		if len(keys) > 0 {
+			change(b, false)
+		}
+		b.Queue("COMMIT")
+		return c.SendBatch(ctx, b).Close()
+	}
+	err := first()
+	for ; err != nil && len(keys) > 0; err = func() error {
 		ctx, cancel := s.query()
 		defer cancel()
 		b := &pgx.Batch{}
 		guard(b, s.id)
-		b.Queue(`UPDATE messages SET owner = $1, waits = false, final = $3::json WHERE id = ANY($2::uuid[]) AND (waits OR $4 AND owner = $1 AND state = 0)
-			RETURNING `+submitColumns, s.id, ids, result, again).Query(func(rows pgx.Rows) (err error) {
-			list, err = pgx.CollectRows(rows, scanSubmit)
-			return err
-		})
+		change(b, true)
 		return s.db.SendBatch(ctx, b).Close()
-	}
-	for err = try(false); err != nil; err = try(true) {
-		switch {
-		case claimLost(err):
-			s.loseClaim()
-			return nil, ErrClaimLost
-		case dataError(err):
-			return nil, err
+	}() {
+		list = nil
+		if claimLost(err) || dataError(err) {
+			break
 		}
 		select {
 		case <-time.After(200 * time.Millisecond):
@@ -605,11 +728,11 @@ func (s *MessageStore) takeWaiting(final []byte, where string, args ...any) ([]*
 			return nil, errStoreClosed
 		}
 	}
-	for _, p := range list {
-		s.countWaiting(p.ConnID, p.Lane, p.queue(), -1)
-		p.Lane = ""
+	if claimLost(err) {
+		s.loseClaim()
+		return nil, ErrClaimLost
 	}
-	return list, nil
+	return list, err
 }
 
 func (p *PendingSubmit) dueAt() time.Time {
@@ -656,11 +779,17 @@ func keyShard(key string) (u msgUUID) {
 	return u
 }
 
-// EnqueueRetry stores a receipt or MO for its client.
-func (s *MessageStore) EnqueueRetry(id string, pending *PendingDeliver) error {
+// EnqueueRetry stores a receipt or MO for its client. With mine, a session here
+// has it already, without an answer so far: no other one sends it until
+// LetGoDeliver.
+func (s *MessageStore) EnqueueRetry(id string, pending *PendingDeliver, mine bool) error {
 	d := &storedDeliver{key: retryKey(id, pending), PendingDeliver: *pending}
 	s.countDeliver(d, 1)
-	err := s.w.write(&change{kind: changeKeep, id: keyShard(d.key), deliver: d})
+	c := &change{kind: changeKeep, id: keyShard(d.key), deliver: d, mine: mine}
+	if !mine && !s.Alone() {
+		c.note = noteClient + ":" + d.TargetConnID
+	}
+	err := s.w.write(c)
 	if err != nil {
 		s.countDeliver(d, -1)
 	}
@@ -672,38 +801,36 @@ func (s *MessageStore) countDeliver(d *storedDeliver, delta int) {
 	s.accounts.addDelivers(d.TargetConnID, d.isMO(), delta)
 }
 
-// StoredDelivers returns up to limit receipts and MO stored for an account (the
-// MO only, with mo), oldest first, except those with the keys in skip. They stay
-// in the store until DropDeliver.
-func (s *MessageStore) StoredDelivers(account string, mo bool, skip []string, limit int) ([]*storedDeliver, error) {
-	ctx, cancel := s.query()
-	defer cancel()
-	rows, err := s.db.Query(ctx, `SELECT key, account, msisdn, source, dest, esm, at, body FROM to_clients
-		WHERE account = $1 AND (mo OR NOT $2) AND NOT key = ANY($3::text[]) ORDER BY key LIMIT $4`, pgText(account), mo, notNil(skip), limit)
-	if err != nil {
-		return nil, err
+// ClaimDelivers takes up to limit receipts and MO stored for an account (the MO
+// only, with mo), oldest first. They stay in the store until DropDeliver or
+// LetGoDeliver, and no other instance takes them.
+func (s *MessageStore) ClaimDelivers(account string, mo bool, limit int) ([]*storedDeliver, error) {
+	where := "account = $1"
+	if mo {
+		where += " AND mo"
 	}
-	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (*storedDeliver, error) {
-		d := &storedDeliver{}
-		var esm int16
-		err := row.Scan(&d.key, &d.TargetConnID, &d.MSISDN, &d.SourceAddr, &d.DestAddr, &esm, &d.EnqueuedAt, &d.PDUBody)
-		d.ESMClass = byte(esm)
-		return d, err
-	})
+	list, err := takeRows[string](s, rowsToTake{
+		table: "to_clients", key: "key", free: "owner IS NULL", where: where + " ORDER BY key LIMIT $2", args: []any{pgText(account), limit},
+		mine: "true", columns: deliverColumns,
+	}, scanDeliver)
+	slices.SortFunc(list, func(a, b *storedDeliver) int { return strings.Compare(a.key, b.key) })
+	return list, err
 }
 
-// StillStored returns which of the keys are still there.
-func (s *MessageStore) StillStored(keys []string) (map[string]bool, error) {
-	ctx, cancel := s.query()
-	defer cancel()
-	rows, err := s.db.Query(ctx, "SELECT key FROM to_clients WHERE key = ANY($1::text[])", keys)
-	if err != nil {
-		return nil, err
-	}
-	out := map[string]bool{}
-	var key string
-	_, err = pgx.ForEachRow(rows, []any{&key}, func() error { out[key] = true; return nil })
-	return out, err
+const deliverColumns = "key, account, msisdn, source, dest, esm, at, body"
+
+func scanDeliver(row pgx.CollectableRow) (*storedDeliver, error) {
+	d := &storedDeliver{}
+	var esm int16
+	err := row.Scan(&d.key, &d.TargetConnID, &d.MSISDN, &d.SourceAddr, &d.DestAddr, &esm, &d.EnqueuedAt, &d.PDUBody)
+	d.ESMClass = byte(esm)
+	return d, err
+}
+
+// LetGoDeliver puts a receipt or MO back for the next try, at any instance.
+// done is called when that is stored.
+func (s *MessageStore) LetGoDeliver(d *storedDeliver, done func()) {
+	s.w.put(&change{kind: changeLetGo, id: keyShard(d.key), deliver: d, done: func(error) { done() }})
 }
 
 // ExpireDelivers removes the receipts and MO older than maxAge.
@@ -749,12 +876,20 @@ func (s *MessageStore) PendingRetryCount() int { return int(s.retryCount.Load())
 // PutCallback stores a callback, new or for its next attempt.
 func (s *MessageStore) PutCallback(c *queuedCallback) error {
 	q := *c
-	return s.w.write(&change{kind: changeHTTP, id: c.id, http: &q})
+	err := s.w.write(&change{kind: changeHTTP, id: c.id, http: &q})
+	if err == nil && c.Attempts == 0 {
+		s.callCount.Add(1)
+	}
+	return err
 }
 
 // DropCallback removes a callback.
 func (s *MessageStore) DropCallback(c *queuedCallback) error {
-	return s.w.write(&change{kind: changeHTTPDone, id: c.id})
+	err := s.w.write(&change{kind: changeHTTPDone, id: c.id})
+	if err == nil {
+		s.callCount.Add(-1)
+	}
+	return err
 }
 
 // SetCallbackState writes the state of a receipt's callback to the message log.
@@ -782,43 +917,28 @@ func notNil[T any](s []T) []T {
 	return s
 }
 
-// NextCallbacks returns the next callbacks of a target by the time they are
-// due, whether that is over or not, except those with the ids in skip.
-func (s *MessageStore) NextCallbacks(target string, skip []msgUUID, limit int) ([]*queuedCallback, error) {
-	ctx, cancel := s.query()
-	defer cancel()
-	rows, err := s.db.Query(ctx, "SELECT "+callbackColumns+" FROM to_http WHERE target = $1 AND NOT id = ANY($2::uuid[]) ORDER BY due, id LIMIT $3", pgText(target), notNil(skip), limit)
-	if err != nil {
-		return nil, err
-	}
-	return pgx.CollectRows(rows, scanCallback)
+// ClaimCallbacks takes callbacks of a target that are due. Each stays in the store
+// until DropCallback, or PutCallback for its next attempt.
+func (s *MessageStore) ClaimCallbacks(target string, limit int) ([]*queuedCallback, error) {
+	return s.claimCallbacks("due", target, time.Now(), limit)
 }
 
-// OldCallbacks returns callbacks of a target that were queued before a time.
-func (s *MessageStore) OldCallbacks(target string, before time.Time, skip []msgUUID, limit int) ([]*queuedCallback, error) {
-	ctx, cancel := s.query()
-	defer cancel()
-	rows, err := s.db.Query(ctx, "SELECT "+callbackColumns+" FROM to_http WHERE target = $1 AND queued < $2 AND NOT id = ANY($3::uuid[]) LIMIT $4", pgText(target), before, notNil(skip), limit)
-	if err != nil {
-		return nil, err
-	}
-	return pgx.CollectRows(rows, scanCallback)
+// ClaimOldCallbacks takes callbacks of a target that were queued before a time.
+func (s *MessageStore) ClaimOldCallbacks(target string, before time.Time, limit int) ([]*queuedCallback, error) {
+	return s.claimCallbacks("queued", target, before, limit)
 }
 
-// CallbackTargets returns how many callbacks wait, by target.
-func (s *MessageStore) CallbackTargets() (map[string]int, error) {
-	ctx, cancel := s.query()
-	defer cancel()
-	rows, err := s.db.Query(ctx, "SELECT target, count(*) FROM to_http GROUP BY 1")
-	if err != nil {
-		return nil, err
-	}
-	out := map[string]int{}
-	var target string
-	var n int
-	_, err = pgx.ForEachRow(rows, []any{&target, &n}, func() error { out[target] = n; return nil })
-	return out, err
+func (s *MessageStore) claimCallbacks(column, target string, until time.Time, limit int) ([]*queuedCallback, error) {
+	list, err := takeRows[msgUUID](s, rowsToTake{
+		table: "to_http", key: "id", free: "owner IS NULL", where: "target = $1 AND " + column + " <= $2 ORDER BY due LIMIT $3",
+		args: []any{pgText(target), until, limit}, mine: "true", columns: callbackColumns,
+	}, scanCallback)
+	slices.SortFunc(list, func(a, b *queuedCallback) int { return cmp.Or(a.due.Compare(b.due), bytes.Compare(a.id[:], b.id[:])) })
+	return list, err
 }
+
+// WaitingCallbacks returns how many callbacks wait.
+func (s *MessageStore) WaitingCallbacks() int { return int(s.callCount.Load()) }
 
 // ---- keeping and closing ----
 

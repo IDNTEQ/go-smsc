@@ -116,7 +116,7 @@ func (r *Router) submitSouth(sub Submitter, p *PendingSubmit, body []byte) (*smp
 	case reserver:
 		path = s.Path()
 		var place reserved
-		if place, err = s.Reserve(func() bool { return r.hasOtherPool(p) }); err != nil {
+		if place, err = s.Reserve(func() bool { return r.poolManager.onlyElsewhere(p.Pool) || r.hasOtherPool(p) }); err != nil {
 			break
 		}
 		if err = r.markSent(p); err != nil {
