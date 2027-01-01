@@ -126,6 +126,8 @@ type PendingSubmit struct {
 	Tried map[string]bool
 	// inLane: a lane's worker sends the message (lanes.go).
 	inLane bool
+	// kept: the device gateway has it and stores when it is sent (keepMT).
+	kept bool
 }
 
 // progress is the part of a waiting message that only the gateway reads.

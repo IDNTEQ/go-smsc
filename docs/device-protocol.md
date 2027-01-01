@@ -254,8 +254,8 @@ A `hello` without `resume`, or with a session the gateway does not know, starts 
 even within the hold time: an MT that was sent and not answered gets `err:998` (the card may
 have it, so it is not sent again), MTs not yet sent move to the new session.
 
-Sessions live in the gateway's memory: a gateway restart drops them, and MTs pending at that
-moment get no receipt.
+Sessions live in the gateway's memory: a gateway restart drops them. MTs that were not sent to the device
+yet are sent after the restart. One that was sent and not answered gets an `UNKNOWN` receipt and is not sent again.
 
 ## Limits and abuse
 

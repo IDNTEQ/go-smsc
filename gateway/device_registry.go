@@ -28,6 +28,18 @@ type mtEntry struct {
 	tpdu      []byte
 	submitted time.Time
 	timer     *time.Timer // result timeout while sent on a live connection
+	keeper    *mtKeeper   // nil: nobody stores it
+	marked    bool        // stored as sent, so it may be sent
+	onWire    bool        // the device may have it
+}
+
+// mtKeeper tells the router what happens to an MT. Until it goes to its device it
+// is stored as not sent, so that after a crash it is sent, and not lost.
+type mtKeeper struct {
+	send   func() error // the MT is about to be sent; after an error it must not be
+	sent   func(smscID string)
+	unsent func()            // it was not sent after all: the gateway stops
+	quiet  func(onWire bool) // it has ended, and nobody asked for a receipt
 }
 
 // deviceSession is the gateway's state for one device: its live connection
@@ -70,7 +82,7 @@ func refuse(status uint32) *smpp.SubmitResponse {
 // SMSC message id, or with a refusal: ESME_RINVDSTADR (no device holds the
 // number), ESME_RINVMSGLEN (more than one SMS), ESME_RINVDCS (data_coding not
 // carried), ESME_RMSGQFUL (queue full), ESME_RSUBMITFAIL (malformed).
-func (g *DeviceGateway) submit(body []byte) *smpp.SubmitResponse {
+func (g *DeviceGateway) submit(body []byte, k *mtKeeper) *smpp.SubmitResponse {
 	sm, err := parseSubmitSM(body)
 	if err != nil {
 		g.countMT("refused")
@@ -97,7 +109,7 @@ func (g *DeviceGateway) submit(body []byte) *smpp.SubmitResponse {
 		}
 		return refuse(smpp.StatusSubmitFail)
 	}
-	e := &mtEntry{smscID: g.newMsgID(), sm: sm, tpdu: tpdu, submitted: now}
+	e := &mtEntry{smscID: g.newMsgID(), sm: sm, tpdu: tpdu, submitted: now, keeper: k, marked: k == nil}
 
 	g.mu.Lock()
 	s := g.sessionLocked(dev)
@@ -145,7 +157,41 @@ func (g *DeviceGateway) pumpLocked(s *deviceSession) {
 		s.gseq++
 		e.gid = fmt.Sprintf("g-%d", s.gseq)
 	}
-	g.sendMTLocked(s, e)
+	if e.marked {
+		g.sendMTLocked(s, e)
+		return
+	}
+	g.marks.Add(1)
+	go func() {
+		defer g.marks.Done()
+		g.markMT(s.dev.ID, e)
+	}()
+}
+
+// markMT stores that the MT in flight is about to be sent, and sends it.
+func (g *DeviceGateway) markMT(device string, e *mtEntry) {
+	err := e.keeper.send()
+	g.mu.Lock()
+	if g.stopped {
+		g.mu.Unlock()
+		if err == nil {
+			e.keeper.unsent()
+		}
+		return
+	}
+	defer g.mu.Unlock()
+	s := g.sessions[device]
+	switch {
+	case s == nil || s.inflight != e: // it has ended meanwhile
+	case err != nil: // somebody else has it, or the store closes
+		s.inflight = nil
+		g.pumpLocked(s)
+	default:
+		e.marked = true
+		if s.conn != nil { // or when the device comes back
+			g.sendMTLocked(s, e)
+		}
+	}
 }
 
 // sendMTLocked sends (or re-sends) the MT in flight and arms its timeout.
@@ -156,6 +202,10 @@ func (g *DeviceGateway) sendMTLocked(s *deviceSession, e *mtEntry) {
 	s.conn.send(msgSMSMT{Type: "sms.mt", ID: e.gid, TPDU: hex.EncodeToString(e.tpdu),
 		SC: g.cfg.SCAddress, ExpiresMs: g.cfg.MTTimeout.Milliseconds()})
 	e.timer = time.AfterFunc(g.cfg.MTTimeout, func() { g.mtTimeout(s, e) })
+	if !e.onWire && e.keeper != nil {
+		e.keeper.sent(e.smscID)
+	}
+	e.onWire = true
 }
 
 func (g *DeviceGateway) mtTimeout(s *deviceSession, e *mtEntry) {
@@ -176,7 +226,13 @@ func (g *DeviceGateway) settleLocked(s *deviceSession, e *mtEntry, o receiptOutc
 		e.timer.Stop()
 	}
 	g.countMT(outcome)
-	if !wantsReceipt(e.sm.RegisteredDelivery, o.Delivered) || g.stopped {
+	if g.stopped {
+		return
+	}
+	if !wantsReceipt(e.sm.RegisteredDelivery, o.Delivered) {
+		if e.keeper != nil {
+			go e.keeper.quiet(e.onWire)
+		}
 		return
 	}
 	g.receipts.Add(1)
@@ -195,9 +251,19 @@ func (g *DeviceGateway) emitReceipt(e *mtEntry, msisdn string, o receiptOutcome,
 		g.logger.Error("device receipt does not parse", zap.Error(err))
 		return
 	}
-	if g.handler != nil {
-		if err := g.handler(d); err != nil {
-			g.logger.Warn("device receipt not taken", zap.String("smsc_msg_id", e.smscID), zap.Error(err))
+	for g.handler != nil {
+		err := g.handler(d)
+		if err == nil {
+			return
+		}
+		g.logger.Warn("device receipt not taken", zap.String("smsc_msg_id", e.smscID), zap.Error(err))
+		if !errors.Is(err, errNotKept) {
+			return
+		}
+		select { // the database is away
+		case <-time.After(time.Second):
+		case <-g.ctx.Done():
+			return
 		}
 	}
 }
@@ -212,8 +278,8 @@ func (g *DeviceGateway) holdExpired(s *deviceSession) {
 	g.endSessionLocked(s)
 }
 
-// endSessionLocked removes a session: the MT in flight gets err 998, queued
-// MTs err 999.
+// endSessionLocked removes a session: the MT that was sent gets err 998, the others
+// err 999.
 func (g *DeviceGateway) endSessionLocked(s *deviceSession) {
 	if g.sessions[s.dev.ID] == s {
 		delete(g.sessions, s.dev.ID)
@@ -224,7 +290,11 @@ func (g *DeviceGateway) endSessionLocked(s *deviceSession) {
 	}
 	if e := s.inflight; e != nil {
 		s.inflight = nil
-		g.settleLocked(s, e, receiptOutcome{Err: errDeviceTimeout}, "timeout")
+		if e.onWire {
+			g.settleLocked(s, e, receiptOutcome{Err: errDeviceTimeout}, "timeout")
+		} else {
+			g.settleLocked(s, e, receiptOutcome{Err: errDeviceOffline}, "offline")
+		}
 	}
 	for _, e := range s.queue {
 		g.settleLocked(s, e, receiptOutcome{Err: errDeviceOffline}, "offline")
@@ -283,14 +353,16 @@ func (g *DeviceGateway) attach(c *deviceConn, h *deviceMsg) (websocket.StatusCod
 			s.conn.terminate(closeReplaced, "replaced by a newer connection")
 			s.conn = nil
 		}
-		if e := s.inflight; e != nil {
-			s.inflight = nil
-			g.settleLocked(s, e, receiptOutcome{Err: errDeviceTimeout}, "timeout")
-		}
 		if s.hold != nil {
 			s.hold.Stop()
 		}
 		ns := &deviceSession{id: newSessionID(), dev: dev, queue: s.queue, moTimes: s.moTimes}
+		if e := s.inflight; e != nil && e.onWire {
+			g.settleLocked(s, e, receiptOutcome{Err: errDeviceTimeout}, "timeout")
+		} else if e != nil { // markMT finds it in the new session
+			ns.gseq, e.gid, ns.inflight = 1, "g-1", e
+		}
+		s.inflight = nil
 		s.queue = nil
 		g.sessions[dev.ID] = ns
 		s = ns
@@ -323,7 +395,7 @@ func (g *DeviceGateway) attach(c *deviceConn, h *deviceMsg) (websocket.StatusCod
 		w.BIP.DefaultTarget = g.defaultTarget()
 	}
 	c.send(w)
-	if s.inflight != nil {
+	if s.inflight != nil && s.inflight.marked {
 		g.sendMTLocked(s, s.inflight)
 	}
 	g.pumpLocked(s)

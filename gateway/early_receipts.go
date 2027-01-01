@@ -96,12 +96,23 @@ func (r *Router) submitSouth(sub Submitter, p *PendingSubmit, body []byte) (*smp
 	path := PathSMPP
 	// Stored as sent only when it is its turn: a crash while it waits for
 	// room in the window leaves no doubt about it.
-	if _, waits := sub.(reserver); !waits {
+	p.kept = false
+	_, waits := sub.(reserver)
+	dev, keeps := sub.(deviceSubmitter)
+	if keeps = keeps && r.store != nil; !waits && !keeps {
 		if err := r.markSent(p); err != nil {
 			return nil, path, release, err
 		}
 	}
 	switch s := sub.(type) {
+	case deviceSubmitter:
+		path = s.Path()
+		if !keeps {
+			resp, err = s.SubmitRaw(body)
+			break
+		}
+		resp = dev.submitKept(body, r.keepMT(p))
+		p.kept = resp.Error == nil
 	case reserver:
 		path = s.Path()
 		var place reserved
@@ -127,6 +138,36 @@ func (r *Router) submitSouth(sub Submitter, p *PendingSubmit, body []byte) (*smp
 		r.early.mu.Unlock()
 	}
 	return resp, path, release, err
+}
+
+// keepMT stores what the device gateway does with a message.
+func (r *Router) keepMT(p *PendingSubmit) *mtKeeper {
+	m := *p
+	return &mtKeeper{
+		send: func() error {
+			err := r.markSent(&m)
+			r.notOurs(&m, err)
+			return err
+		},
+		sent: func(smscID string) {
+			answered := m
+			answered.SmscMsgID, answered.ReceiptDue = smscID, true
+			r.store.Answered(&answered, func() {})
+		},
+		unsent: func() {
+			if err := r.store.Unsent(&m); err != nil {
+				r.logger.Error("cannot store that a message was not sent", zap.String("gw_msg_id", m.GwMsgID), zap.Error(err))
+			}
+		},
+		quiet: func(onWire bool) {
+			if onWire {
+				r.store.NoReceipt(m.GwMsgID)
+				return
+			}
+			why := "the device did not connect in time"
+			r.store.End(result{id: m.GwMsgID, account: m.ConnID, stat: "UNDELIV", reason: &why}, nil)
+		},
+	}
 }
 
 // unknownReceipt is called for a receipt whose SMSC id has no in-memory

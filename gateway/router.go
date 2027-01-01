@@ -552,7 +552,7 @@ func (r *Router) forwardPlain(sub Submitter, p *PendingSubmit) {
 // a next hop can be on their way to the database as it takes messages at a time,
 // because after a crash their outcome is unknown.
 func (r *Router) forwarded(corr *correlation, smscMsgID string, p *PendingSubmit) {
-	if r.store != nil {
+	if r.store != nil && !p.kept { // the device gateway stores it (keepMT)
 		stored := func() {}
 		if l := r.lane(p.Pool); l != nil {
 			l.unstored <- struct{}{}
