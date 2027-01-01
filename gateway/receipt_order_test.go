@@ -58,6 +58,8 @@ func startReceiptGateway(t *testing.T, ctx context.Context, cfg Config, south fu
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = g.engine.Close() })
+	// The engine has the bind response before the server lists the session.
+	waitUntil(t, "the session", func() bool { return srv.canReceive("engine") })
 	// Before the engine closes: let the engine acknowledge every deliver_sm
 	// the router sent (the engine sees a receipt before it acknowledges it).
 	t.Cleanup(func() {
