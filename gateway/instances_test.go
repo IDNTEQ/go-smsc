@@ -151,6 +151,24 @@ func TestInstances_TakeOverWhileRunning(t *testing.T) {
 	}
 }
 
+// What an instance leaves that started and stopped between two looks is found.
+func TestInstances_CameAndWent(t *testing.T) {
+	several(t)
+	watchEvery = time.Hour // the test looks itself
+	url := pgtest.URL(t)
+	a, b := openStoreAs(t, url, "a", testLogger(t)), openStoreAs(t, url, "b", testLogger(t))
+	storeDelivery(t, b, &PendingSubmit{GwMsgID: gwID("sent"), ConnID: "c", MSISDN: "1", Sent: true})
+	if err := b.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.lookAround(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got := ids(a.orphans); !slices.Equal(got, []string{gwID("sent")}) {
+		t.Errorf("taken over: %v", got)
+	}
+}
+
 // An instance that stops hands over at once.
 func TestInstances_Stop(t *testing.T) {
 	a, b := twoStores(t)

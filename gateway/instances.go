@@ -40,6 +40,7 @@ type lease struct {
 // view is what the database said about the instances and their work.
 type view struct {
 	instances map[int32]string // running, by id; this one included
+	lastID    int32            // of the last one that started
 	leases    map[string][]lease
 	revision  int64
 
@@ -202,6 +203,7 @@ func (s *MessageStore) lookAround(ctx context.Context) error {
 		})
 		return err
 	})
+	b.Queue("SELECT last_value FROM instances_id_seq").QueryRow(func(row pgx.Row) error { return row.Scan(&v.lastID) })
 	b.Queue("SELECT n FROM settings_revision").QueryRow(func(row pgx.Row) error { return row.Scan(&v.revision) })
 	b.Queue("SELECT name, slot, owner, up FROM leases").Query(func(rows pgx.Rows) error {
 		var name string
@@ -224,11 +226,16 @@ func (s *MessageStore) lookAround(ctx context.Context) error {
 	if err := s.db.SendBatch(qctx, b).Close(); err != nil {
 		return err
 	}
+	gone = gone && s.sureOfExpiry() // of an expired one; one that stopped is surely gone
+	from := s.id
 	if before := s.seen(); before != nil {
-		gone = gone && s.sureOfExpiry() // of an expired one; one that stopped is surely gone
 		for id := range before.instances {
 			gone = gone || v.instances[id] == ""
 		}
+		from = before.lastID
+	}
+	for id := from + 1; id <= v.lastID; id++ { // came and went since then
+		gone = gone || v.instances[id] == ""
 	}
 	if gone {
 		if err := s.takeOverGone(qctx); err != nil {
