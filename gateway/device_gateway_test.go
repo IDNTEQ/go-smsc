@@ -20,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1468,5 +1469,33 @@ func TestDevice_GoneWhileMarking(t *testing.T) {
 	d.expect("sms.mt")
 	if id := <-sent; id != resp.MessageID {
 		t.Errorf("sent %q, submitted %q", id, resp.MessageID)
+	}
+}
+
+// A store that takes nothing now holds up the message's own receipt, and not the
+// other devices. Stop waits for what has to be stored.
+func TestDevice_SlowStore(t *testing.T) {
+	h := newDevTest(t, nil)
+	d, _ := h.connect(nil)
+	telling, goOn := make(chan struct{}), make(chan struct{})
+	var ended atomic.Bool
+	k := &mtKeeper{
+		send:   func() error { return nil },
+		sent:   func(string) { telling <- struct{}{}; <-goOn },
+		unsent: func() {},
+		quiet:  func(onWire bool) { time.Sleep(50 * time.Millisecond); ended.Store(onWire) },
+	}
+	h.gw.submit(submitBody("1", 1, 1, devMSISDN, 0, 0x7f, 0xf6, 0, []byte{1}), k)
+	<-telling
+	mt := d.expect("sms.mt")
+	d.send(map[string]any{"type": "sms.mt.result", "re": mt["id"], "outcome": "rp-ack"})
+	waitUntil(t, "the result", func() bool { return h.gw.State(h.dev.ID).InFlight == 0 })
+	if ended.Load() {
+		t.Error("ended before it was stored as sent")
+	}
+	close(goOn)
+	h.gw.Stop()
+	if !ended.Load() {
+		t.Error("Stop did not wait for the end to be stored")
 	}
 }

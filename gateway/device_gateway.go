@@ -338,14 +338,14 @@ func (g *DeviceGateway) Stop() {
 		}
 		<-done
 	}
-	g.receipts.Wait()
-	marked := make(chan struct{})
+	stored := make(chan struct{})
 	go func() {
+		g.receipts.Wait()
 		g.marks.Wait()
-		close(marked)
+		close(stored)
 	}()
 	select {
-	case <-marked:
+	case <-stored:
 	case <-time.After(stopCloseWait): // the database is away
 	}
 }

@@ -27,10 +27,11 @@ type mtEntry struct {
 	sm        *submitSM
 	tpdu      []byte
 	submitted time.Time
-	timer     *time.Timer // result timeout while sent on a live connection
-	keeper    *mtKeeper   // nil: nobody stores it
-	marked    bool        // stored as sent, so it may be sent
-	onWire    bool        // the device may have it
+	timer     *time.Timer   // result timeout while sent on a live connection
+	keeper    *mtKeeper     // nil: nobody stores it
+	marked    bool          // stored as sent, so it may be sent
+	onWire    bool          // the device may have it
+	told      chan struct{} // closed when keeper.sent is done; nil before the first send
 }
 
 // mtKeeper tells the router what happens to an MT. Until it goes to its device it
@@ -224,8 +225,14 @@ func (g *DeviceGateway) sendMTLocked(s *deviceSession, e *mtEntry) {
 	s.conn.send(msgSMSMT{Type: "sms.mt", ID: e.gid, TPDU: hex.EncodeToString(e.tpdu),
 		SC: g.cfg.SCAddress, ExpiresMs: g.cfg.MTTimeout.Milliseconds()})
 	e.timer = time.AfterFunc(g.cfg.MTTimeout, func() { g.mtTimeout(s, e) })
-	if !e.onWire && e.keeper != nil {
-		e.keeper.sent(e.smscID)
+	if !e.onWire && e.keeper != nil { // it can wait for the database, and every device needs the lock
+		e.told = make(chan struct{})
+		g.marks.Add(1)
+		go func() {
+			defer g.marks.Done()
+			defer close(e.told)
+			e.keeper.sent(e.smscID)
+		}()
 	}
 	e.onWire = true
 }
@@ -251,16 +258,21 @@ func (g *DeviceGateway) settleLocked(s *deviceSession, e *mtEntry, o receiptOutc
 	if g.stopped {
 		return
 	}
-	if !wantsReceipt(e.sm.RegisteredDelivery, o.Delivered) {
-		if e.keeper != nil {
-			go e.keeper.quiet(e.onWire)
-		}
+	wanted, onWire, told, done := wantsReceipt(e.sm.RegisteredDelivery, o.Delivered), e.onWire, e.told, time.Now()
+	if !wanted && e.keeper == nil {
 		return
 	}
 	g.receipts.Add(1)
 	go func() {
 		defer g.receipts.Done()
-		g.emitReceipt(e, s.dev.MSISDN, o, time.Now())
+		if told != nil {
+			<-told
+		}
+		if wanted {
+			g.emitReceipt(e, s.dev.MSISDN, o, done)
+		} else {
+			e.keeper.quiet(onWire)
+		}
 	}()
 }
 
