@@ -74,6 +74,7 @@ type Router struct {
 	mtRoutes        *MTRouteTable
 	moRoutes        *MORouteTable
 	routeConfig     *RouteConfigStore
+	devices         *DeviceGateway
 	msisdnAffinity  *ShardMap[string] // MSISDN → northbound connID
 	clientsKnown    atomic.Bool       // msisdnAffinity has the last client of each number in it (trustClients)
 	clientsMu       sync.Mutex
@@ -234,6 +235,10 @@ func (r *Router) refuse(c *Connection, connID string, seqNum, status uint32, sou
 func (r *Router) SetServer(s *Server) {
 	r.server = s
 }
+
+// SetDevices sets the device gateway, whose devices can be connected to another
+// instance.
+func (r *Router) SetDevices(g *DeviceGateway) { r.devices = g }
 
 // SetPoolManager sets the next hops the MT routes choose from.
 func (r *Router) SetPoolManager(pm *PoolManager) {

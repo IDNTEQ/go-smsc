@@ -181,6 +181,10 @@ func (r *Router) keepMT(p *PendingSubmit) *mtKeeper {
 				r.logger.Error("cannot store that a message was not sent", zap.String("gw_msg_id", m.GwMsgID), zap.Error(err))
 			}
 		},
+		pass: func(to int32) {
+			m.Sent, m.Lane = false, deviceLane(to)
+			r.park(&m)
+		},
 		quiet: func(onWire bool) {
 			if onWire {
 				r.store.NoReceipt(m.GwMsgID)

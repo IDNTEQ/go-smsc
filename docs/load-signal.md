@@ -15,7 +15,8 @@ A client that binds with `interface_version` 5.0 gets `congestion_state` (TLV 0x
 SMPP calls 90 "nearly congested". Here it is a wait of 3 seconds. What a second of waiting is worth is our choice, the
 standard does not say.
 
-- The value is per client account, over all its sessions at this gateway.
+- The value is per client account, over all its sessions. With several gateways it covers all of them; what the others
+  have in memory is known from a second ago.
 - A message that the next hop refused as one too many (`ESME_RTHROTTLED`), and one that no connected pool can take, still
   counts as never given.
 - Messages that were tried and wait for their next attempt or for their handset do not count. Many switched-off phones
@@ -50,3 +51,5 @@ A client that did not bind with SMPP 5.0 gets ENROUTE instead of SCHEDULED, whic
 |---|---|
 | `smscgw_account_unsent{account}` | messages accepted and never given to a next hop |
 | `smscgw_account_congestion_state{account}` | the value that the client gets |
+
+With several gateways each reports both for all of them: take the maximum, not the sum.

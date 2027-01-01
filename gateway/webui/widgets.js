@@ -59,6 +59,8 @@ function node(p, o) {
 class Orbit extends SmscWidget {
   render(d) {
     const inst = this.getAttribute("instance") || d.instance || "";
+    const many = (d.instances ?? []).length;
+    const centre = many > 1 ? plural(many, "instance") : inst;
     const esmes = (d.esmes ?? []).filter((e) => e.sessions > 0).sort((a, b) => a.id.localeCompare(b.id));
     const idle = (d.esmes ?? []).filter((e) => !e.sessions && e.enabled !== false).length;
     const els = [...(d.elements ?? [])].sort((a, b) => a.name.localeCompare(b.name));
@@ -95,7 +97,7 @@ class Orbit extends SmscWidget {
     if (!esmes.length) more.push(`<text x="${CX}" y="92" text-anchor="middle" class="note">no ESME bound</text>`);
     if (!els.length) more.push(`<text x="${CX}" y="520" text-anchor="middle" class="note">no next-hop pool</text>`);
     const anyDown = els.some((e) => !idleDevice(e) && (!e.healthy || !e.active));
-    return `<svg class="orbit" viewBox="0 0 640 610" role="group" aria-label="go-smsc ${esc(inst)}: ${plural(esmes.length, "ESME")} bound above, ${plural(els.length, "next-hop pool")} below">
+    return `<svg class="orbit" viewBox="0 0 640 610" role="group" aria-label="go-smsc ${esc(centre)}: ${plural(esmes.length, "ESME")} bound above, ${plural(els.length, "next-hop pool")} below">
 <circle class="spin" cx="${CX}" cy="${CY}" r="${TRACK + 16}" fill="none" stroke="var(--c-line)" stroke-dasharray="2 8"/>
 <circle cx="${CX}" cy="${CY}" r="150" fill="none" stroke="var(--c-track)"/>
 <text x="16" y="24" class="lane">ESMES</text><text x="16" y="596" class="lane">NETWORK ELEMENTS</text>
@@ -103,7 +105,7 @@ class Orbit extends SmscWidget {
 <circle cx="${CX}" cy="${CY}" r="66" fill="var(--c-panel-solid)" stroke="${anyDown ? "var(--c-warn)" : "var(--c-accent)"}" stroke-width="2"/>
 <circle class="pulse" cx="${CX}" cy="${CY}" r="80" fill="none" stroke="var(--c-accent)" stroke-width="1"/>
 <text x="${CX}" y="${CY - 4}" text-anchor="middle" fill="var(--c-text)" font-size="18" font-family="var(--f-display)" font-weight="600">go-smsc</text>
-<text x="${CX}" y="${CY + 16}" text-anchor="middle" fill="var(--c-text-2)" font-size="12" font-family="var(--f-mono)">${esc(inst)}</text>
+<text x="${CX}" y="${CY + 16}" text-anchor="middle" fill="var(--c-text-2)" font-size="12" font-family="var(--f-mono)">${esc(centre)}</text>
 <text x="${CX}" y="${CY + 34}" text-anchor="middle" fill="var(--c-text-3)" font-size="11" font-family="var(--f-mono)">${idle ? esc(`${idle} not bound`) : ""}</text>
 <g font-family="var(--f-body)">${nodes.join("")}</g>${more.join("")}</svg>`;
   }

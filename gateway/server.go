@@ -545,6 +545,7 @@ type ConnectionInfo struct {
 	BindMode     string    `json:"bind_mode"`
 	TotalSubmits uint64    `json:"total_submits"`
 	CurrentTPS   uint64    `json:"current_tps"`
+	Instance     string    `json:"instance,omitempty"` // when there are several
 }
 
 // ConnectionDetail extends ConnectionInfo with optional client config details.

@@ -14,6 +14,7 @@ import (
 
 	"go.uber.org/zap/zaptest"
 
+	"github.com/idnteq/go-smsc/internal/testport"
 	"github.com/idnteq/go-smsc/smpp"
 )
 
@@ -134,14 +135,7 @@ func receipt(src, dst, id, stat string, report []byte) []byte {
 	return b.Bytes()
 }
 
-func freePort(t *testing.T) int {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = ln.Close() }()
-	return ln.Addr().(*net.TCPAddr).Port
-}
+func freePort(t *testing.T) int { return testport.Free(t) }
 
 // TestOTAReceiptPassthrough: an engine submits an OTA packet through the
 // gateway; the receipt reaches the engine with PID, DCS and TLV 0x1400

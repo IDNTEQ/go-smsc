@@ -142,7 +142,10 @@ func NewFiveG(cfg FiveGConfig, store *MessageStore, receipts smpp.DeliverHandler
 // instanceIDs fills the NF instance ids that are not configured from the
 // store, making and storing new ones the first time.
 func (c *FiveGConfig) instanceIDs(store *MessageStore) error {
-	const key = "5g:nf-instance-ids"
+	key := "5g:nf-instance-ids"
+	if store != nil { // each instance is a network function of its own
+		key += ":" + store.instance
+	}
 	var stored struct{ GMSC, IWMSC string }
 	if store != nil {
 		if err := store.GetJSON(key, &stored); err != nil && !errors.Is(err, ErrNotFound) {

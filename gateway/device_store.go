@@ -124,6 +124,7 @@ type DeviceStore struct {
 	byID     map[string]*Device
 	byHash   map[string]*Device
 	byMSISDN map[string]*Device
+	changed  chan struct{} // gets a token when another instance changed some
 }
 
 // NewDeviceStore loads the devices persisted in store.
@@ -133,8 +134,16 @@ func NewDeviceStore(store *MessageStore) (*DeviceStore, error) {
 		byID:     map[string]*Device{},
 		byHash:   map[string]*Device{},
 		byMSISDN: map[string]*Device{},
+		changed:  make(chan struct{}, 1),
 	}
-	store.onSettings(ds.read)
+	store.onSettings(func() error {
+		err := ds.read()
+		select {
+		case ds.changed <- struct{}{}:
+		default:
+		}
+		return err
+	})
 	return ds, ds.read()
 }
 

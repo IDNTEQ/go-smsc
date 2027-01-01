@@ -150,6 +150,7 @@ type rawClient struct {
 	seq      uint32
 	answers  chan uint32 // command_status of each submit_sm_resp
 	receipts chan string
+	results  map[string][]string // the stat of each receipt, by destination
 }
 
 func (p *gatewayProcess) bind(id string) *rawClient {
@@ -160,7 +161,7 @@ func (p *gatewayProcess) bind(id string) *rawClient {
 		t.Fatalf("%v\n%s", err, p.log())
 	}
 	t.Cleanup(func() { _ = c.Close() })
-	rc := &rawClient{t: t, c: c, answers: make(chan uint32, 1000), receipts: make(chan string, 5000)}
+	rc := &rawClient{t: t, c: c, answers: make(chan uint32, 1000), receipts: make(chan string, 5000), results: map[string][]string{}}
 	rc.send(smpp.CmdBindTransceiver, []byte(id+"\x00pw-"+id+"\x00\x00\x34\x00\x00\x00"))
 	if _, status, _, _, err := readRawPDU(c); err != nil || status != 0 {
 		t.Fatalf("bind %s: 0x%X %v", id, status, err)
@@ -175,11 +176,14 @@ func (p *gatewayProcess) bind(id string) *rawClient {
 			case smpp.CmdSubmitSMResp:
 				rc.answers <- status
 			case smpp.CmdDeliverSM:
+				_, stat, _ := strings.Cut(string(body), "stat:")
+				stat = strings.Fields(stat + " ?")[0]
+				from, _, _, _ := smpp.ParseDeliverSM(body)
 				rc.mu.Lock()
+				rc.results[from] = append(rc.results[from], stat)
 				_, _ = c.Write(rawPDU(smpp.CmdDeliverSMResp, 0, seq, []byte{0}))
 				rc.mu.Unlock()
-				_, stat, _ := strings.Cut(string(body), "stat:")
-				rc.receipts <- strings.Fields(stat + " ?")[0]
+				rc.receipts <- stat
 			}
 		}
 	}()

@@ -385,14 +385,14 @@ version is set; the error names all of them at once, without their values.
 | `GW_SERVER_SYSTEM_ID` | `smscgw` | system_id in the bind responses to clients. A client that binds with SMPP 5.0 also gets `sc_interface_version` |
 | `GW_BOOTSTRAP_CLIENTS` | | Client accounts to create at the start if they do not exist: `system_id:password`, comma-separated. Every SMPP client needs an account; more settings are in the admin UI |
 | `GW_BOOTSTRAP_FILE` | | JSON file with next-hop pools, MT routes and devices ([Next hops](#next-hops)) |
-| `GW_INSTANCE` | the SMPP listen address | Name of this gateway: the `instance` label of the stage metrics, the manifest, and the audience of console sign-ins. A restart under the same name takes over the messages at once, under another one after at most 15 seconds. Without a host in the listen address, the host name is used |
+| `GW_INSTANCE` | the SMPP listen address | Name of this gateway: the `instance` label of the stage metrics, the manifest, and the audience of console sign-ins. A restart under the same name takes over the messages at once, under another one after 15 seconds. Every one of [several gateways](docs/postgresql.md#several-gateways) needs a name of its own. Without a host in the listen address, the host name is used |
 | `GW_MODE` | `production` | `lab` or `production`, shown as a badge in the admin UI |
 | `GW_HTTP_ADDR` | `:8080` | REST API and admin UI address |
 | `GW_HTTP_TLS_CERT`, `GW_HTTP_TLS_KEY` | | TLS of the REST API and admin UI. The SMPP certificate is not used for them |
 | `GW_HTTP_PLAINTEXT` | `false` | Needed to serve HTTP without TLS while the SMPP listener has it (`GW_TLS_CERT`), for example behind a proxy that ends TLS |
 | `GW_TLS_CERT`, `GW_TLS_KEY` | | TLS of the northbound SMPP listener |
 | `GW_METRICS_ADDR` | `:9090` | Prometheus metrics address |
-| `GW_JWT_SECRET` | | Signs admin sessions. Without it a random key is used and a restart signs everyone out |
+| `GW_JWT_SECRET` | | Signs admin sessions. Without it a random key is used: a restart signs everyone out, and a sign-in counts at one instance only |
 | `GW_IDENTITY_SECRET_FILE` | | Key shared with the IDNTEQ console; when set, the console's signed user header is accepted ([docs/admin.md](docs/admin.md)) |
 | `GW_SECRET_KEY_FILE` | | Key (32 bytes or more; `openssl rand -hex 32`) that seals the passwords of next-hop pools in the database (AES-256-GCM). Without it a pool with a password cannot be stored. The gateway does not start with another key than the one the database was used with first |
 | `GW_AUDIT_RETENTION_DAYS` | `400` | Days the audit log is kept |

@@ -122,6 +122,7 @@ type deviceConn struct {
 	dev         *Device // the token's device; refreshed at hello
 	remote      string
 	connectedAt time.Time
+	claimed     time.Time      // when the device became this instance's; set before attach ends
 	sess        *deviceSession // set by attach; guarded by g.mu
 
 	out       chan outFrame

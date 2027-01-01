@@ -18,9 +18,9 @@ import (
 // several lets more than one instance run, with short claims, for one test.
 func several(t *testing.T) {
 	shortClaims(t)
-	old, every := severalInstances, watchEvery
-	severalInstances, watchEvery = true, 50*time.Millisecond
-	t.Cleanup(func() { severalInstances, watchEvery = old, every })
+	every := watchEvery
+	watchEvery = 50 * time.Millisecond
+	t.Cleanup(func() { watchEvery = every })
 }
 
 // twoStores opens the store of two instances, and waits until both know it.
@@ -249,8 +249,8 @@ func TestInstances_OneConnection(t *testing.T) {
 	}
 	// The connection goes, and with it the instance.
 	sub, _ := a.router.poolManager.GetSubmitter("sb")
+	a.router.store.abandon() // first, or it can take the connection again
 	sub.(*SMPPSubmitter).pool.Drop()
-	a.router.store.abandon()
 	id := b.submit(t, testDest)
 	if d := b.collect(1, 10*time.Second)[id]; d == nil {
 		t.Error("no receipt")

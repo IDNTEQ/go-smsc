@@ -31,6 +31,7 @@ type mtEntry struct {
 	keeper    *mtKeeper     // nil: nobody stores it
 	marked    bool          // stored as sent, so it may be sent
 	onWire    bool          // the device may have it
+	moved     int32         // the instance that gets it, when markMT is done
 	told      chan struct{} // closed when keeper.sent is done; nil before the first send
 }
 
@@ -41,6 +42,7 @@ type mtKeeper struct {
 	sent   func(smscID string)
 	unsent func()            // it was not sent after all: the gateway stops or the device has gone
 	quiet  func(onWire bool) // it has ended, and nobody asked for a receipt
+	pass   func(to int32)    // not sent: another instance has the device
 }
 
 // deviceSession is the gateway's state for one device: its live connection
@@ -183,7 +185,11 @@ func (g *DeviceGateway) markMT(device string, e *mtEntry) {
 		}
 		s := g.sessions[device]
 		if s == nil || s.inflight != e { // it has ended meanwhile
+			to := e.moved
 			g.mu.Unlock()
+			if to != 0 && err == nil {
+				e.keeper.pass(to)
+			}
 			return
 		}
 		if err != nil { // somebody else has it, or the store closes
@@ -210,8 +216,12 @@ func (g *DeviceGateway) markMT(device string, e *mtEntry) {
 			s.queue = append([]*mtEntry{e}, s.queue...)
 			back = false
 		}
+		to := e.moved
 		g.mu.Unlock()
 		if !back {
+			if to != 0 {
+				e.keeper.pass(to)
+			}
 			return
 		}
 	}
@@ -371,8 +381,15 @@ func identityMismatch(d *Device, h *deviceMsg) string {
 // answered gets err 998, MTs not yet sent move to the new session. An older
 // live connection of the same device is closed with 4409.
 func (g *DeviceGateway) attach(c *deviceConn, h *deviceMsg) (websocket.StatusCode, string) {
+	g.startClaim(c.dev.ID)
+	err := g.claimDevice(c)
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	g.endClaimLocked(c.dev.ID)
+	if err != nil {
+		g.logger.Warn("cannot claim a device", zap.String("device", c.dev.String()), zap.Error(err))
+		return claimFailed()
+	}
 	if g.stopped {
 		return websocket.StatusGoingAway, "gateway stopping"
 	}
@@ -456,6 +473,7 @@ func (g *DeviceGateway) detach(c *deviceConn) {
 		g.armHoldLocked(s)
 	}
 	g.mu.Unlock()
+	g.letGoDevice(s.dev.ID)
 	g.logger.Info("device disconnected", zap.String("device", s.dev.String()), zap.String("session", s.id))
 }
 

@@ -49,7 +49,7 @@ export default function devices(ctx) {
     columns: [
       { key: "name", label: "Name", sort: true },
       { key: "msisdn", label: "Number", mono: true, sort: true },
-      { key: "connected", label: "State", render: (d) => (d.connected ? k.chip("up", "connected") : k.chip("not bound", "not connected")) },
+      { key: "connected", label: "State", render: (d) => (d.connected ? k.chip("up", d.instance ? `connected to ${d.instance}` : "connected") : k.chip("not bound", "not connected")) },
       { key: "remote", label: "From", mono: true, wide: true },
       { key: "queued", label: "Queued", align: "right" },
       { key: "tunnel", label: "SIM tunnel", render: (d) => (d.tunnel ? "yes" : "no"), wide: true },

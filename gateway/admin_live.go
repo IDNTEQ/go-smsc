@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -21,15 +23,17 @@ const liveInterval = 2 * time.Second
 // (ESMEs), next-hop pools, the queue, throttling and the session events.
 // Handsets never appear, only counts.
 type LiveSnapshot struct {
-	TS       time.Time      `json:"ts"`
-	Instance string         `json:"instance"`
-	Version  string         `json:"version"`
-	Mode     string         `json:"mode"`
-	ESMEs    []LiveESME     `json:"esmes"`
-	Elements []LiveElement  `json:"elements"`
-	Queue    LiveQueue      `json:"queue"`
-	Throttle LiveThrottle   `json:"throttle"`
-	Events   []SessionEvent `json:"events"`
+	TS       time.Time `json:"ts"`
+	Instance string    `json:"instance"`
+	// Instances are all of them, when there are several. The numbers are for all.
+	Instances []LiveInstance `json:"instances,omitempty"`
+	Version   string         `json:"version"`
+	Mode      string         `json:"mode"`
+	ESMEs     []LiveESME     `json:"esmes"`
+	Elements  []LiveElement  `json:"elements"`
+	Queue     LiveQueue      `json:"queue"`
+	Throttle  LiveThrottle   `json:"throttle"`
+	Events    []SessionEvent `json:"events"`
 	// Paths are the delivery paths with traffic since the start (stage
 	// metrics), Core the 5G core when the 5G module runs.
 	Paths []LivePath `json:"paths"`
@@ -154,12 +158,15 @@ type liveFeed struct {
 	throttled int64
 	pools     map[string]poolState
 	paths     map[string]uint64
+
+	started   time.Time
+	elsewhere []instanceStatus // what the other instances said last
 }
 
 type poolState struct{ active, connections int }
 
 func newLiveFeed(a *AdminAPI) *liveFeed {
-	return &liveFeed{a: a, subs: map[chan []byte]struct{}{}}
+	return &liveFeed{a: a, subs: map[chan []byte]struct{}{}, started: time.Now().UTC()}
 }
 
 // Start runs the snapshot builder and the audit retention until ctx ends.
@@ -260,10 +267,63 @@ func (f *liveFeed) serve(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// build reads the gateway's state now.
+// build returns the state of all instances now.
 func (f *liveFeed) build() LiveSnapshot {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	a := f.a
+	s := f.own()
+	store := a.router.store
+	if store == nil {
+		return s
+	}
+	f.elsewhere = f.ask(store, &s)
+	for i := range f.elsewhere {
+		s.add(&f.elsewhere[i].Live)
+	}
+	// The store has what waits there for all of them.
+	q := store.SubmitQueues()
+	s.Queue.Ready += q[queueReady]
+	s.Queue.Retry, s.Queue.Coverage = q[queueRetry], q[queueCoverage]
+	s.Queue.Receipts = store.PendingRetryCount()
+	for i := range s.Elements {
+		e := &s.Elements[i]
+		if e.Waiting += store.LaneWaiting(e.Name); e.Waiting == 0 {
+			e.LimitedBy = ""
+		}
+	}
+	return s
+}
+
+// ask tells the other instances what this one does, and returns what they do.
+func (f *liveFeed) ask(store *MessageStore, s *LiveSnapshot) []instanceStatus {
+	if store.Alone() {
+		return nil
+	}
+	r := f.a.router
+	me := instanceStatus{Name: store.instance, Started: f.started, Live: *s,
+		Totals: instanceTotals{r.TotalSubmits(), r.TotalDLRs(), r.TotalMO(), r.TotalForwarded(), r.TotalThrottled()}}
+	if f.a.server != nil {
+		me.Sessions = f.a.server.ListConnections()
+	}
+	others, err := store.exchangeStatus(&me)
+	if err != nil {
+		store.logger.Debug("cannot read what the other instances do", zap.Error(err))
+		others = f.elsewhere
+	}
+	all := append([]instanceStatus{me}, others...)
+	for i := range all {
+		s.Instances = append(s.Instances, all[i].view())
+	}
+	s.Instances[0].Answers = true
+	slices.SortFunc(s.Instances, func(a, b LiveInstance) int { return strings.Compare(a.Name, b.Name) })
+	s.Events = eventsOfAll(all)
+	return others
+}
+
+// own reads the state of this instance: without what waits in the store, which
+// is for all of them.
+func (f *liveFeed) own() LiveSnapshot {
 	a := f.a
 	now := time.Now()
 	dt := now.Sub(f.at).Seconds()
@@ -354,8 +414,12 @@ func (f *liveFeed) build() LiveSnapshot {
 			if cfg := pm.GetConfig(p.Name); cfg != nil {
 				el.MaxTPS, el.RateUnset = cfg.maxTPS(), cfg.checkAgreed() != nil
 			}
-			el.Waiting, el.LimitedBy = a.router.heldBack(p.Name)
+			el.Waiting, el.LimitedBy = a.router.heldHere(p.Name)
+			st := poolState{active: el.Active, connections: el.Connections}
 			if sub, ok := pm.GetSubmitter(p.Name); ok {
+				if sp, ok := sub.(*SMPPSubmitter); ok { // of its part here
+					st.connections = sp.pool.Stats().Connections
+				}
 				if w, ok := sub.(windowed); ok {
 					el.WindowUsed, el.WindowSize = w.Window()
 				}
@@ -365,7 +429,7 @@ func (f *liveFeed) build() LiveSnapshot {
 				}
 			}
 			s.Elements = append(s.Elements, el)
-			pools[p.Name] = poolState{active: el.Active, connections: el.Connections}
+			pools[p.Name] = st
 		}
 	}
 	f.sent = sent
@@ -376,6 +440,7 @@ func (f *liveFeed) build() LiveSnapshot {
 				continue
 			}
 			switch {
+			case st.connections == 0 && a.poolManager.onlyElsewhere(name):
 			case st.active == 0:
 				a.events.Add(EventCrit, fmt.Sprintf("%s down · 0 of %s", name, plural(st.connections, "connection")))
 			case st.connections > 0 && st.active < st.connections:
@@ -393,13 +458,7 @@ func (f *liveFeed) build() LiveSnapshot {
 	}
 	f.pools = pools
 
-	// The queue.
-	if store != nil {
-		q := store.SubmitQueues()
-		s.Queue.Ready, s.Queue.Retry, s.Queue.Coverage = q[queueReady], q[queueRetry], q[queueCoverage]
-		s.Queue.Receipts = store.PendingRetryCount()
-	}
-	s.Queue.Ready += a.router.inMemory()
+	s.Queue.Ready = a.router.inMemory()
 	in, out, thr := a.router.TotalSubmits(), a.router.TotalForwarded(), a.router.TotalThrottled()
 	s.Queue.InRate = rate(uint64(in), uint64(f.in))
 	s.Queue.OutRate = rate(uint64(out), uint64(f.out))
