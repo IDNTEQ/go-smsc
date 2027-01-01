@@ -62,6 +62,7 @@ type MessageStore struct {
 	// The other instances (instances.go).
 	view         atomic.Pointer[view]
 	numbers      atomic.Pointer[[]int] // groups of numbers whose next attempts this one makes
+	retryMu      sync.Mutex            // held from taking messages by their group until hooks.retrying has them
 	channel      string                // for notifications
 	watchedSince time.Time             // of runWatch: when it has seen the database since
 	watchedAt    time.Time

@@ -91,6 +91,34 @@ func TestInstances_ShareWhatWaits(t *testing.T) {
 	}
 }
 
+// A group of numbers moves only when none of its handsets is being sent a message.
+func TestInstances_NumbersInUse(t *testing.T) {
+	several(t)
+	url := pgtest.URL(t)
+	a := openStoreAs(t, url, "a", testLogger(t))
+	var mu sync.Mutex
+	var busy []string
+	for i := range 1000 { // all groups, as good as certain
+		busy = append(busy, fmt.Sprint("999100", i))
+	}
+	a.watch(storeHooks{taken: func([]*PendingSubmit) {}, retrying: func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return busy
+	}})
+	waitUntil(t, "all numbers", func() bool { return len(*a.numbers.Load()) == numberGroups })
+	b := openStoreAs(t, url, "b", testLogger(t))
+	waitUntil(t, "half of them", func() bool { return len(*a.numbers.Load()) == numberGroups/2 })
+	time.Sleep(10 * watchEvery)
+	if n := len(*b.numbers.Load()); n > numberGroups/8 {
+		t.Errorf("b has %d groups that a works on", n)
+	}
+	mu.Lock()
+	busy = nil
+	mu.Unlock()
+	waitUntil(t, "the other half", func() bool { return len(*b.numbers.Load()) == numberGroups/2 })
+}
+
 // When an instance dies, another one that runs takes its messages: what was not
 // sent waits again, what may have been is for the hook.
 func TestInstances_TakeOverWhileRunning(t *testing.T) {

@@ -696,6 +696,19 @@ func (r *Router) stopRetrying(msisdn, pool string) {
 	r.dropHandsetLocked(msisdn, h)
 }
 
+// retryingNumbers returns the handsets whose messages retryHeld works on.
+func (r *Router) retryingNumbers() []string {
+	r.stateMu.Lock()
+	defer r.stateMu.Unlock()
+	var list []string
+	for msisdn, h := range r.handsets {
+		if h.retrying {
+			list = append(list, msisdn)
+		}
+	}
+	return list
+}
+
 // beginDelivery counts a delivery in. It returns false when the gateway stops.
 func (r *Router) beginDelivery() bool {
 	r.stateMu.Lock()
@@ -734,6 +747,7 @@ func (r *Router) RecoverDeliveries() error {
 	var failed error
 	started := false
 	r.store.watch(storeHooks{
+		retrying: r.retryingNumbers,
 		taken: func(list []*PendingSubmit) {
 			if !started { // in the call of watch
 				failed = r.recover(list)

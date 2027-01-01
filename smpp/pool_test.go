@@ -288,6 +288,7 @@ func TestPoolShare(t *testing.T) {
 	const delay = 300 * time.Millisecond
 	var mu sync.Mutex
 	unanswered := map[*fakeConn]int{}
+	dropped := false // Drop does not wait for answers
 	f := startFakeSMSC(t, func(c *fakeConn, p *PDU) {
 		switch p.CommandID {
 		case CmdSubmitSM:
@@ -303,7 +304,7 @@ func TestPoolShare(t *testing.T) {
 			return
 		case CmdUnbind:
 			mu.Lock()
-			if unanswered[c] > 0 {
+			if unanswered[c] > 0 && !dropped {
 				t.Errorf("unbind with %d submits not answered", unanswered[c])
 			}
 			mu.Unlock()
@@ -349,6 +350,9 @@ func TestPoolShare(t *testing.T) {
 	}
 	go func() {
 		time.Sleep(delay)
+		mu.Lock()
+		dropped = true
+		mu.Unlock()
 		p.Drop()
 		p.SetShare(2)
 	}()

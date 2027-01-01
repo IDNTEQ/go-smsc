@@ -54,7 +54,9 @@ type storeHooks struct {
 	taken func([]*PendingSubmit) // messages of an instance that is gone, which may have been sent
 	look  func(*view)            // every second
 	note  func(kind, arg string) // an instance has something for the others
-	cut   func()                 // the claim can have ended: no database for that long
+	// retrying returns the numbers whose messages are being sent again.
+	retrying func() []string
+	cut      func() // the claim can have ended: no database for that long
 }
 
 // Kinds of notes.
@@ -223,8 +225,9 @@ func (s *MessageStore) lookAround(ctx context.Context) error {
 		return err
 	}
 	if before := s.seen(); before != nil {
+		gone = gone && s.sureOfExpiry() // of an expired one; one that stopped is surely gone
 		for id := range before.instances {
-			gone = gone && s.sureOfExpiry() || v.instances[id] == ""
+			gone = gone || v.instances[id] == ""
 		}
 	}
 	if gone {
@@ -238,7 +241,24 @@ func (s *MessageStore) lookAround(ctx context.Context) error {
 	}
 	s.numbers.Store(&mine)
 	s.view.Store(v)
-	return s.free(qctx, leaseNumbers, surplus...)
+	return s.freeNumbers(qctx, surplus)
+}
+
+// freeNumbers gives back groups of numbers, except those in which a message is
+// being sent again: the next one for the same handset waits for it. They are still
+// too many at the next look.
+func (s *MessageStore) freeNumbers(ctx context.Context, slots []int) error {
+	if len(slots) == 0 || !s.retryMu.TryLock() {
+		return nil
+	}
+	defer s.retryMu.Unlock()
+	var busy []string
+	if f := s.currentHooks().retrying; f != nil {
+		busy = f()
+	}
+	_, err := s.db.Exec(ctx, `DELETE FROM leases WHERE name = $1 AND slot = ANY($2::int[]) AND owner = $3
+		AND NOT slot = ANY(SELECT `+groupOfNumber+` FROM unnest($4::text[]) AS msisdn)`, leaseNumbers, slots, s.id, notNil(busy))
+	return err
 }
 
 // sureOfExpiry: after an outage of the database every claim has ended, and the

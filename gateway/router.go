@@ -1061,6 +1061,8 @@ func (r *Router) drainSubmitRetries(ctx context.Context) bool {
 	}
 	defer r.deliveries.Done()
 
+	r.store.retryMu.Lock()
+	defer r.store.retryMu.Unlock()
 	pending, err := r.store.DrainSubmitRetries(submitRetryBatch)
 	if err != nil {
 		r.logger.Warn("drain submit retries error", zap.Error(err))
