@@ -24,6 +24,7 @@ export default function sessions(ctx) {
       { key: "system_id", label: "Account", render: (c) => accountLink(c.system_id), sort: true },
       { key: "remote_addr", label: "From", mono: true },
       { key: "bind_mode", label: "Mode", sort: true },
+      ...((conns ?? []).some((c) => c.instance) ? [{ key: "instance", label: "Instance", mono: true, sort: true }] : []),
       { key: "bound_since", label: "Bound since", render: (c) => k.datetime(c.bound_since), sort: true },
       { key: "current_tps", label: "Per second", align: "right", sort: true },
       { key: "in_flight", label: "In flight", align: "right", sort: true },

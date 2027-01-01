@@ -114,24 +114,30 @@ func (l *lane) noteLimit() {
 // there are any, the limit that makes them wait ("" when none is reached: the
 // gateway itself or the database is busy).
 func (r *Router) heldBack(pool string) (waiting int, limit string) {
+	waiting, limit = r.heldHere(pool)
+	if r.store != nil && r.lane(pool) != nil {
+		waiting += r.store.LaneWaiting(pool)
+	}
+	if waiting == 0 {
+		limit = ""
+	}
+	return waiting, limit
+}
+
+// heldHere is heldBack without the messages in the store, which are for all
+// instances, and with the limit also when none waits here.
+func (r *Router) heldHere(pool string) (waiting int, limit string) {
 	l := r.lane(pool)
 	if l == nil {
 		return 0, ""
 	}
 	waiting = len(l.ch)
-	if r.store != nil {
-		waiting += r.store.LaneWaiting(pool)
-	}
 	if s, ok := l.sub.(interface{ Stats() smpp.PoolStats }); ok {
 		// These left the queue and wait for a place in the window or their turn.
 		st := s.Stats()
 		waiting += st.WaitingWindow + st.WaitingRate
 	}
-	limit = l.limit()
-	if waiting == 0 {
-		limit = ""
-	}
-	return waiting, limit
+	return waiting, l.limit()
 }
 
 // laneCollector reports the limits of the next hops when Prometheus asks.
@@ -366,6 +372,12 @@ func (r *Router) fillLanes(ctx context.Context) {
 			continue // for the others
 		}
 		l := r.lane(name)
+		if to, ok := laneInstance(name); ok {
+			if to != r.store.id && r.store.runs(to) {
+				continue
+			}
+			l = r.lane(DevicePoolName)
+		}
 		for {
 			room := submitRetryBatch
 			if l != nil {

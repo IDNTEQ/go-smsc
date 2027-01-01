@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"slices"
 	"strings"
@@ -45,6 +46,7 @@ type view struct {
 	lastID    int32            // of the last one that started
 	leases    map[string][]lease
 	revision  int64
+	loads     map[string]Load // of the other instances together, by account
 
 	// Something waits there.
 	lanes           []string
@@ -67,6 +69,7 @@ const (
 	noteLane   = "lane"   // messages for a next hop
 	noteClient = "client" // a receipt for an account
 	noteMO     = "mo"     // an MO for an account
+	noteDevice = "device" // a device has connected
 	noteAlert  = "alert"  // the handset with this number is back
 )
 
@@ -196,18 +199,36 @@ var (
 func (s *MessageStore) lookAround(ctx context.Context) error {
 	qctx, cancel := context.WithTimeout(ctx, queryTimeout)
 	defer cancel()
-	v := &view{at: time.Now(), instances: map[int32]string{}, leases: map[string][]lease{}}
+	v := &view{at: time.Now(), instances: map[int32]string{}, leases: map[string][]lease{}, loads: map[string]Load{}}
 	gone := false
 	b := &pgx.Batch{}
-	b.Queue("SELECT id, name, expires < now() FROM instances").Query(func(rows pgx.Rows) error {
+	if s.seen() != nil && !s.Alone() {
+		loads, err := json.Marshal(s.LocalLoads())
+		if err != nil {
+			return err
+		}
+		b.Queue("UPDATE instances SET loads = $2::json WHERE id = $1", s.id, string(loads))
+	}
+	b.Queue("SELECT id, name, expires < now(), coalesce(loads, '{}') FROM instances").Query(func(rows pgx.Rows) error {
 		var id int32
 		var name string
 		var expired bool
-		_, err := pgx.ForEachRow(rows, []any{&id, &name, &expired}, func() error {
+		var loads []byte
+		_, err := pgx.ForEachRow(rows, []any{&id, &name, &expired, &loads}, func() error {
 			if expired && id != s.id {
 				gone = true
-			} else {
-				v.instances[id] = name
+				return nil
+			}
+			v.instances[id] = name
+			if id == s.id {
+				return nil
+			}
+			theirs := map[string]Load{}
+			if err := json.Unmarshal(loads, &theirs); err != nil {
+				s.logger.Debug("the load of an instance", zap.String("instance", name), zap.Error(err))
+			}
+			for account, l := range theirs {
+				v.loads[account] = v.loads[account].plus(l)
 			}
 			return nil
 		})
@@ -358,7 +379,7 @@ func (s *MessageStore) setUp(ctx context.Context, name string, slots []int) erro
 func (s *MessageStore) lookAt(ctx context.Context, name string) (*view, error) {
 	ctx, cancel := context.WithTimeout(ctx, queryTimeout)
 	defer cancel()
-	v := &view{instances: map[int32]string{}, leases: map[string][]lease{}}
+	v := &view{at: time.Now(), instances: map[int32]string{}, leases: map[string][]lease{}}
 	b := &pgx.Batch{}
 	b.Queue("SELECT id, name FROM instances WHERE expires > now()").Query(func(rows pgx.Rows) error {
 		var id int32

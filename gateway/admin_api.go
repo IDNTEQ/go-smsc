@@ -305,15 +305,21 @@ func (a *AdminAPI) handleMe(w http.ResponseWriter, r *http.Request) {
 // --- Stats ---
 
 func (a *AdminAPI) handleStats(w http.ResponseWriter, r *http.Request) {
+	totals := instanceTotals{a.router.TotalSubmits(), a.router.TotalDLRs(), a.router.TotalMO(), a.router.TotalForwarded(), a.router.TotalThrottled()}
+	connections := a.connectionCount()
+	for _, st := range a.live.others() {
+		totals.add(st.Totals)
+		connections += len(st.Sessions)
+	}
 	stats := map[string]any{
 		"version":          Version,
-		"pools":            a.poolManager.AllHealth(),
-		"connections":      a.connectionCount(),
-		"total_submits":    a.router.TotalSubmits(),
-		"total_dlrs":       a.router.TotalDLRs(),
-		"total_mo":         a.router.TotalMO(),
-		"total_forwarded":  a.router.TotalForwarded(),
-		"total_throttled":  a.router.TotalThrottled(),
+		"pools":            a.healthOfAll(),
+		"connections":      connections,
+		"total_submits":    totals.Submits,
+		"total_dlrs":       totals.DLRs,
+		"total_mo":         totals.MO,
+		"total_forwarded":  totals.Forwarded,
+		"total_throttled":  totals.Throttled,
 		"affinity_size":    a.router.AffinitySize(),
 		"correlation_size": a.router.CorrelationSize(),
 		"submit_retries":   a.router.SubmitRetryCount(),
@@ -351,11 +357,7 @@ func (a *AdminAPI) handleAudit(w http.ResponseWriter, r *http.Request) {
 // --- Sessions ---
 
 func (a *AdminAPI) handleConnections(w http.ResponseWriter, r *http.Request) {
-	if a.server == nil {
-		writeJSON(w, http.StatusOK, []ConnectionInfo{})
-		return
-	}
-	writeJSON(w, http.StatusOK, a.server.ListConnections())
+	writeJSON(w, http.StatusOK, a.sessionsOfAll())
 }
 
 func (a *AdminAPI) handleConnectionDetail(w http.ResponseWriter, r *http.Request) {
@@ -364,6 +366,18 @@ func (a *AdminAPI) handleConnectionDetail(w http.ResponseWriter, r *http.Request
 		return
 	}
 	detail := a.server.GetConnectionDetail(r.PathValue("id"))
+	for _, c := range a.sessionsOfAll() {
+		if c.ID != r.PathValue("id") || c.Instance == "" || c.Instance == a.router.store.instance {
+			continue
+		}
+		if detail == nil {
+			detail = &ConnectionDetail{ConnectionInfo: c}
+			continue
+		}
+		detail.InFlight += c.InFlight
+		detail.TotalSubmits += c.TotalSubmits
+		detail.CurrentTPS += c.CurrentTPS
+	}
 	if detail == nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "connection not found"})
 		return
@@ -658,7 +672,7 @@ func (a *AdminAPI) handleDeleteMORoute(w http.ResponseWriter, r *http.Request) {
 // --- Pools ---
 
 func (a *AdminAPI) handleListPools(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, a.poolManager.ListWithHealth())
+	writeJSON(w, http.StatusOK, a.poolsOfAll())
 }
 
 func (a *AdminAPI) handleGetPool(w http.ResponseWriter, r *http.Request) {

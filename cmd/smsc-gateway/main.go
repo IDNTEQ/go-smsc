@@ -166,6 +166,7 @@ func run(stop context.Context, cfg gateway.Config, logger *zap.Logger) error {
 		if err != nil {
 			return err
 		}
+		router.SetDevices(deviceGW)
 		if err := poolManager.AddSubmitter(gateway.DevicePoolName, deviceGW.Submitter()); err != nil {
 			return err
 		}

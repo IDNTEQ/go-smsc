@@ -245,8 +245,8 @@ func (r *Router) redeliver(to string, batch []*storedDeliver) bool {
 			} else if errors.As(err, &nack) && (nack.status == smpp.StatusThrottled || nack.status == smpp.StatusMsgQFull) {
 				full.Store(true)
 			}
+			answered <- struct{}{} // its session has room again; the store can be slower
 			r.settle(to, d, err)
-			answered <- struct{}{}
 		}()
 	}
 	for waiting > 0 && next() {

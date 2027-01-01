@@ -122,6 +122,7 @@ type DeviceGateway struct {
 	sessions map[string]*deviceSession // by device id
 	conns    map[*deviceConn]struct{}  // every upgraded connection, before and after hello
 	connWG   sync.WaitGroup
+	claiming map[string]int // by device id, connections between hello and session (device_share.go)
 
 	auth *authLimiter
 
@@ -152,6 +153,7 @@ func NewDeviceGateway(cfg DeviceConfig, store *DeviceStore, handler smpp.Deliver
 		logger:   logger,
 		sessions: map[string]*deviceSession{},
 		conns:    map[*deviceConn]struct{}{},
+		claiming: map[string]int{},
 		auth:     newAuthLimiter(cfg.AuthFailures, authGlobalFactor*cfg.AuthFailures, time.Minute),
 	}
 	if len(cfg.Addrs) == 0 {
@@ -453,7 +455,8 @@ func (g *DeviceGateway) newMsgID() string {
 	return g.msgPrefix + strconv.FormatUint(g.msgSeq.Add(1), 10)
 }
 
-// expiryLoop closes connections whose token expired.
+// expiryLoop closes connections whose token expired, or was revoked at another
+// instance.
 func (g *DeviceGateway) expiryLoop() {
 	t := time.NewTicker(g.cfg.ExpiryCheck)
 	defer t.Stop()
@@ -461,7 +464,10 @@ func (g *DeviceGateway) expiryLoop() {
 		select {
 		case <-g.ctx.Done():
 			return
+		case <-g.store.changed: // at another instance
 		case <-t.C:
+		}
+		{
 			now := time.Now()
 			g.mu.Lock()
 			var expired []string
@@ -493,6 +499,7 @@ func (g *DeviceGateway) Revoke(id string) (*Device, error) {
 // DeviceState is the live state of a device for admins.
 type DeviceState struct {
 	Connected   bool      `json:"connected"`
+	Instance    string    `json:"instance,omitempty"` // another one that it is connected to
 	Session     string    `json:"session,omitempty"`
 	Remote      string    `json:"remote,omitempty"`
 	ConnectedAt time.Time `json:"connected_at,omitzero"`
@@ -505,6 +512,10 @@ type DeviceState struct {
 func (g *DeviceGateway) State(id string) DeviceState {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	ms := g.store.store
+	if owner, elsewhere := otherOwner(ms, ms.seen(), id); elsewhere {
+		return DeviceState{Connected: true, Instance: ms.seen().instances[owner]}
+	}
 	s, ok := g.sessions[id]
 	if !ok {
 		return DeviceState{}

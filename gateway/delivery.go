@@ -805,6 +805,9 @@ func (r *Router) lookAtStore(v *view) {
 	if r.server != nil {
 		r.server.look(v)
 	}
+	if r.devices != nil {
+		r.devices.look(v)
+	}
 	r.store.followSettings(v)
 }
 
@@ -812,7 +815,8 @@ func (r *Router) lookAtStore(v *view) {
 func (r *Router) noted(kind, arg string) {
 	switch kind {
 	case noteLane:
-		if r.lane(arg) != nil {
+		to, device := laneInstance(arg)
+		if r.lane(arg) != nil || device && to == r.store.id {
 			r.store.expect(func(v *view) { v.lanes = append(slices.Clone(v.lanes), arg) })
 			r.refillLanes()
 		}
@@ -827,6 +831,10 @@ func (r *Router) noted(kind, arg string) {
 				v.clients, v.movers = append(slices.Clone(v.clients), arg), append(slices.Clone(v.movers), arg)
 			})
 			r.redelivery.pokeSoon()
+		}
+	case noteDevice:
+		if r.devices != nil {
+			go r.devices.connectedElsewhere(arg)
 		}
 	case noteAlert:
 		r.handsetBack(arg)

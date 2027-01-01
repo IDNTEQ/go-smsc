@@ -18,9 +18,9 @@ import (
 // several lets more than one instance run, with short claims, for one test.
 func several(t *testing.T) {
 	shortClaims(t)
-	old, every := severalInstances, watchEvery
-	severalInstances, watchEvery = true, 50*time.Millisecond
-	t.Cleanup(func() { severalInstances, watchEvery = old, every })
+	every := watchEvery
+	watchEvery = 50 * time.Millisecond
+	t.Cleanup(func() { watchEvery = every })
 }
 
 // twoStores opens the store of two instances, and waits until both know it.

@@ -19,7 +19,7 @@ as [`UNKNOWN`](delivery-retry.md#unknown-outcomes), and all others are sent.
 
 | What fails | What happens |
 |---|---|
-| go-smsc | After the restart it goes on. Messages in the window of a next hop end as `UNKNOWN`, or `DELIVRD` if their answer was stored |
+| go-smsc | After the restart it goes on, or another instance does ([several gateways](#several-gateways)). Messages in the window of a next hop end as `UNKNOWN`, or `DELIVRD` if their answer was stored |
 | PostgreSQL stops or cannot be reached | New messages are refused (`ESME_RSYSERR`, REST 503) and no message is sent. Results that come meanwhile are kept in memory and stored when it is back. The gateway does not stop |
 | Its disk is full | The same |
 | PostgreSQL crashes | Nothing is lost that was accepted, as long as its disk is there |
@@ -41,10 +41,42 @@ go-smsc does not promote a standby; that is the job of a tool such as Patroni or
 `synchronous_standby_names` so that a commit waits for the standby. Otherwise a failover can lose the last commits, and a message whose
 "about to be sent" was among them can be sent twice.
 
-## One gateway at a time
+## Several gateways
 
-One gateway at a time uses a database. A second one that is started waits 15 seconds and then ends with an error. If the first one is gone by then,
-the second takes over its messages. A gateway with the same name (`GW_INSTANCE`) takes over at once: the first one, should it still run, sends nothing more and ends.
+Several go-smsc can use one database, for more throughput and so that one can fail. Start each with the same settings and the same
+`GW_SECRET_KEY_FILE`, a `GW_INSTANCE` of its own, and the same `GW_JWT_SECRET` so that a sign-in to the admin UI counts at all of them. Clients can bind to
+any of them, for example through a TCP load balancer, and a client can have sessions at several.
+
+| What | How it is shared |
+|---|---|
+| Waiting messages, receipts, MO and callbacks | Any instance takes them, each one is taken once |
+| The connections and `max_tps` of a next-hop pool | Divided, so that the operator sees no more than was agreed. An instance without a connection passes its messages on to one that has it |
+| `max_binds` of a client | Counts at all instances together |
+| `max_tps` of a client, `GW_RATE_LIMIT_TPS` | Divided by where its sessions are. The limit of an API key is divided by the number of instances |
+| Receipts and MO | Go to a session of the client, wherever it is |
+| A handset app (`device` pool) | Its newest connection counts, at any instance |
+| Settings and admin actions | Changed at one, in use at the others within about a second |
+| The dashboard, sessions and pools in the admin UI | For all instances. Prometheus metrics are per instance |
+
+**One fails.** Its claim ends after 15 seconds without the database. Then another instance takes over its messages and its part of the pools:
+what was not sent is sent, what was with a next hop ends as `UNKNOWN`, or `DELIVRD` if the answer was stored. A frozen instance that wakes up later sends nothing of it
+again and exits. A restart under the same name takes over at once. Until the takeover:
+
+- a pool with one connection, if it was there, sends nothing (with two or more the others go on);
+- a client with `max_binds` 1 that was bound there is refused elsewhere.
+
+**One stops** (SIGTERM). It hands over at once, and no result gets lost. So restart them one after the other, for example for an upgrade.
+
+An instance that cannot reach the database for 15 seconds while others run closes its next-hop connections, because another one may have them by then.
+
+What to know:
+
+- Instances do not connect to each other, only to the database. Notes between them go through `LISTEN` and `NOTIFY`; if one gets lost, it costs a second.
+- With a database on one server that server is the part that must not fail: use [a standby](#a-standby).
+- The SMSC can send a receipt over any connection. An instance that did not send the message finds it in the database. A receipt for a submit that the
+  SMSC refused is the exception: it counts only at the instance that got the refusal.
+- To find the client of an MO, the database keeps which client sent to a number last: about 100 bytes per number, one row each.
+- `GW_5G_GMSC_INSTANCE_ID` and `GW_5G_IWMSC_INSTANCE_ID`, if set, must differ between the instances, and so must the address the 5G core reaches them at.
 
 ## Size and upkeep
 
@@ -52,7 +84,7 @@ the second takes over its messages. A gateway with the same name (`GW_INSTANCE`)
   is about 9 GB for each day that is kept: `GW_MESSAGE_TTL_HOURS` (24) for the log, `cdr_retention_days` (90) for the CDRs.
 - The log and the CDRs are in partitions. Old ones are dropped, which costs nothing and leaves no holes.
 - Leave autovacuum on. go-smsc sets it up for its `messages` table, which changes all the time.
-- A connection pooler in transaction mode does not work. go-smsc needs 13 connections.
+- A connection pooler in transaction mode does not work. Each go-smsc needs 14 connections.
 - Useful settings for more than 1,000 messages per second: `shared_buffers` of a quarter of the memory, `max_wal_size` 8 GB or
   more, `checkpoint_timeout` 15 minutes, `wal_compression` on.
 

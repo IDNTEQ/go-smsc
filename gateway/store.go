@@ -595,6 +595,12 @@ func (s *MessageStore) LaneWaiting(pool string) int {
 	return n
 }
 
+// runs reports whether an instance is running.
+func (s *MessageStore) runs(id int32) bool {
+	_, ok := s.seen().instances[id]
+	return ok
+}
+
 // SetClientOf stores that a client was the last one that sent to a number.
 func (s *MessageStore) SetClientOf(msisdn, account string) {
 	s.w.put(&change{kind: changeClientOf, id: keyShard(msisdn), number: pgText(msisdn), account: pgText(account), lazy: true})
@@ -1035,6 +1041,15 @@ func (s *MessageStore) RunCleanup(ctx context.Context, interval, ttl time.Durati
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
+		// One instance does it; the lease goes with it.
+		if first, _ := s.takeSlots(ctx, "cleanup", true, 0); len(first) == 0 {
+			select {
+			case <-ticker.C:
+				continue
+			case <-ctx.Done():
+				return
+			}
+		}
 		deleted, err := s.Cleanup(ctx, ttl)
 		if err != nil && ctx.Err() == nil {
 			logger.Warn("store cleanup error", zap.Error(err))

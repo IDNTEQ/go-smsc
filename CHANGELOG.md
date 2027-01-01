@@ -16,8 +16,10 @@
   had and did not answer ends as `UNKNOWN`. Before, both got no result.
 - CDRs are written in the same transaction as the change of the message, so none is missing or there twice after a crash.
 - The message log and the CDRs are removed in whole partitions: of 6 hours or a day for the log, of a day for the CDRs.
-- A receipt, an MO or a callback that waits is taken by one worker in the database, and the connections of a next-hop pool are leased
-  there. That prepares for several gateways with one database; a second one is still refused.
+- **Several gateways can share one database** ([docs/postgresql.md](docs/postgresql.md#several-gateways)). They divide the connections and the rate of each next-hop pool,
+  clients and handset apps can connect to any of them, and when one dies another takes over its messages after 15 seconds. None is sent twice: what
+  was with a next hop then ends as `UNKNOWN`. The admin UI shows all of them.
+- Messages that waited for a handset follow each other at once when it is back. One that came while another was being sent waited 15 to 30 seconds.
 - Library: `smpp.Pool` has `ConnectShare`, `SetShare` and `Drop`, for programs that share the connections and the rate of a pool.
 - Library: `NewMessageStore` takes a context, the database URL and the instance name; `Config.DataDir`, `SecretKey` and `SecretKeyPath` are gone, `Config.SecretBox` is new.
 

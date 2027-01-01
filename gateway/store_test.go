@@ -42,23 +42,22 @@ func TestStore_TakesOverAfterACrash(t *testing.T) {
 	storeDelivery(t, first, &PendingSubmit{GwMsgID: gwID("forwarded"), ConnID: "a", MSISDN: "1", Sent: true, SmscMsgID: "S1"})
 
 	// Another one does not get them while the first is alive.
-	if s, err := NewMessageStore(t.Context(), url, "other", zap.NewNop()); err == nil {
-		_ = s.Close()
-		t.Fatal("two gateways use the database")
-	} else if !strings.Contains(err.Error(), `"test" is running`) {
-		t.Fatal(err)
-	}
-
-	first.abandon()
-	start := time.Now()
 	second, err := NewMessageStore(t.Context(), url, "other", zap.NewNop())
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = second.Close() })
-	if took := time.Since(start); took > claimTime+2*time.Second {
+	if list, err := second.activeDeliveries(); err != nil || len(list) != 0 {
+		t.Errorf("taken from one that runs: %+v %v", list, err)
+	}
+
+	first.abandon()
+	start := time.Now()
+	waitUntil(t, "the takeover", second.Alone)
+	if took := time.Since(start); took > 2*claimTime+2*time.Second {
 		t.Errorf("took over after %s", took)
 	}
+	waitUntil(t, "all numbers", func() bool { return len(*second.numbers.Load()) == numberGroups })
 	due, err := second.DrainSubmitRetries(0)
 	if err != nil || len(due) != 1 || due[0].GwMsgID != gwID("new") || string(due[0].RawBody) != "x" {
 		t.Errorf("waiting: %+v %v", due, err)

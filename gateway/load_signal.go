@@ -32,11 +32,14 @@ const (
 	minRate    = 10.0 // messages per second, for a start from nothing
 )
 
-// Load is what the load signal of an account is made of. Loads of several
-// gateways add up.
+// Load is what the load signal of an account is made of.
 type Load struct {
-	Unsent    int     // accepted and never given to a next hop
-	PerSecond float64 // given to a next hop for the first time
+	Unsent    int     `json:"unsent"`     // accepted and never given to a next hop
+	PerSecond float64 `json:"per_second"` // given to a next hop for the first time
+}
+
+func (l Load) plus(o Load) Load {
+	return Load{l.Unsent + o.Unsent, l.PerSecond + o.PerSecond}
 }
 
 // Congestion is the congestion_state for a load, 0 to 99.
@@ -155,11 +158,15 @@ func (s *MessageStore) LocalLoads() map[string]Load {
 	return s.load.loads(s.accounts.ready)
 }
 
-// Load returns the load of an account: what is in memory and what waits in the
-// store for room at a next hop.
+// Load returns the load of an account at all instances: what is in memory, that
+// of the others as of their last look, and what waits in the store for room at a
+// next hop.
 func (s *MessageStore) Load(account string) Load {
 	stored := s.accounts.ready(account)
 	l := s.load.of(account, stored)
+	if v := s.seen(); v != nil {
+		l = l.plus(v.loads[account])
+	}
 	l.Unsent += stored
 	return l
 }

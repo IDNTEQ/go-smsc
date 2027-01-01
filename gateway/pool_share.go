@@ -172,6 +172,14 @@ func (pm *PoolManager) onlyElsewhere(name string) bool {
 // passOn puts a message for a pool that only other instances are connected to
 // where they find it. It returns false if this one can send it, or nobody.
 func (r *Router) passOn(p *PendingSubmit) bool {
+	if r.devices != nil && p.Pool == DevicePoolName && r.store != nil {
+		to, elsewhere := r.devices.deviceElsewhere(p.MSISDN)
+		if elsewhere {
+			p.Lane = deviceLane(to)
+			r.park(p)
+		}
+		return elsewhere
+	}
 	if r.store == nil || !r.poolManager.onlyElsewhere(p.Pool) {
 		return false
 	}

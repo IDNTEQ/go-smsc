@@ -200,62 +200,26 @@ func migrate(ctx context.Context, db *pgxpool.Pool, logger *zap.Logger) error {
 	})
 }
 
-// severalInstances lets another instance start while one is running. Not yet:
-// the sessions of clients and devices are not shared.
-var severalInstances = false
-
-// claim registers this instance and takes over the messages of those that are
-// gone: one with the same name (an earlier start of this one, which cannot run
-// any more or must not), and those whose claim has ended.
+// claim registers this instance and takes over the messages of an earlier start
+// of it (the same name), which cannot run any more or must not. Those of other
+// instances that are gone follow when their claims have surely ended
+// (takeOverGone).
 func (s *MessageStore) claim(ctx context.Context) error {
-	waited := severalInstances
-	where := "name = $1"
-	if !severalInstances {
-		where += " OR expires < now()"
-	}
-	for {
-		other, left := "", 0.0
-		err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
-			if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", int64(lockInstances)); err != nil {
-				return err
-			}
-			if err := removeGone(ctx, tx, where, s.instance); err != nil {
-				return err
-			}
-			err := tx.QueryRow(ctx, "SELECT name, extract(epoch FROM expires - now())::float8 FROM instances LIMIT 1").Scan(&other, &left)
-			if severalInstances {
-				other = ""
-			} else if err == nil {
-				return nil
-			}
-			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-				return err
-			}
-			if err := tx.QueryRow(ctx, "INSERT INTO instances (name, expires) VALUES ($1, now() + $2::float8 * interval '1 second') RETURNING id",
-				s.instance, claimTime.Seconds()).Scan(&s.id); err != nil {
-				return err
-			}
-			s.orphans, err = s.takeOver(ctx, tx)
+	return pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", int64(lockInstances)); err != nil {
 			return err
-		})
+		}
+		if err := removeGone(ctx, tx, "name = $1", s.instance); err != nil {
+			return err
+		}
+		err := tx.QueryRow(ctx, "INSERT INTO instances (name, expires) VALUES ($1, now() + $2::float8 * interval '1 second') RETURNING id",
+			s.instance, claimTime.Seconds()).Scan(&s.id)
 		if err != nil {
 			return err
 		}
-		if other == "" {
-			return nil
-		}
-		if waited {
-			return fmt.Errorf("the gateway %q is running with this database; one gateway at a time can use it", other)
-		}
-		waited = true
-		s.logger.Warn("another gateway has used the database until now: waiting for its claim to end",
-			zap.String("instance", other), zap.Float64("seconds", left))
-		select {
-		case <-time.After(time.Duration(left*float64(time.Second)) + 500*time.Millisecond):
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	}
+		s.orphans, err = s.takeOver(ctx, tx)
+		return err
+	})
 }
 
 // A statement that gives messages to an instance (Accept, take) runs behind

@@ -8,6 +8,7 @@ export default function dashboard(ctx) {
   const base = productBase();
   const w = (tag) => h(tag, { base, instance: "" });
   const setup = h("div"); // what a new gateway still lacks
+  const instances = h("div"); // when there are several
   const limits = h("div"); // which limit holds the throughput back now
   const tiles = h("div");
   const picked = h("div", { class: "kit-stack" });
@@ -22,6 +23,7 @@ export default function dashboard(ctx) {
     setup,
     tiles,
     limits,
+    instances,
     h("div", { class: "kit-cols smsc-dash" },
       k.panel({ title: "Sessions", class: "smsc-orbit" }, orbit),
       h("div", { class: "kit-stack" },
@@ -87,6 +89,19 @@ export default function dashboard(ctx) {
       e.rate_unset ? h("p", {}, k.chip("warn", "rate not set"), " ", poolLink(e), " sends without a limit. Enter the messages per second agreed with the operator.") : null,
       heldBy(e) ? h("p", {}, k.chip("warn", "limit reached"), " ", poolLink(e), ` is ${heldBy(e)}: ${e.limited_by === "rate" ? `${k.num(e.max_tps)} per s` : `${k.num(e.window_used)} of ${k.num(e.window_size)}`}, ${k.num(e.waiting)} waiting.`) : null,
     ].filter(Boolean)));
+    const all = d.instances ?? [];
+    instances.replaceChildren(...(all.length > 1 ? [k.panel({ title: "Instances" }, k.table({
+      label: "Instances",
+      rows: all,
+      columns: [
+        { key: "name", label: "Name", mono: true },
+        { key: "version", label: "Version" },
+        { key: "started", label: "Running since", render: (i) => k.datetime(i.started) },
+        { key: "sessions", label: "Sessions", align: "right" },
+        { key: "in_rate", label: "In per s", align: "right", render: (i) => rate(i.in_rate) },
+        { key: "out_rate", label: "Out per s", align: "right", render: (i) => rate(i.out_rate) },
+      ],
+    }))] : []));
     const q = d.queue ?? {};
     const els = d.elements ?? [];
     const hops = els.filter((e) => !idleDevice(e));

@@ -308,3 +308,21 @@ func TestLoadMeterRateWithMessagesInTheStore(t *testing.T) {
 		}
 	})
 }
+
+// The load of an account covers what it has at every instance.
+func TestInstances_Load(t *testing.T) {
+	a, b := twoStores(t)
+	for i := range 40 {
+		a.load.add("x", fmt.Sprint("a", i))
+		b.load.add("x", fmt.Sprint("b", i))
+	}
+	b.load.add("y", "b")
+	for _, s := range []*MessageStore{a, b} {
+		waitUntil(t, "the load of both", func() bool { return s.Load("x").Unsent == 80 && s.Load("y").Unsent == 1 })
+	}
+	if got := a.Load("x").Congestion(); got != 99 {
+		t.Errorf("congestion %d", got)
+	}
+	b.abandon()
+	waitUntil(t, "a alone", func() bool { return a.Load("x").Unsent == 40 && a.Load("y").Unsent == 0 })
+}

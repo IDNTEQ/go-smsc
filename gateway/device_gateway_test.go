@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -30,6 +31,7 @@ import (
 	"go.uber.org/zap/zaptest"
 	"go.uber.org/zap/zaptest/observer"
 
+	"github.com/idnteq/go-smsc/internal/pgtest"
 	"github.com/idnteq/go-smsc/smpp"
 )
 
@@ -67,9 +69,15 @@ type devTest struct {
 
 func newDevTest(t *testing.T, mod func(*DeviceConfig)) *devTest {
 	t.Helper()
+	return newDevTestAt(t, "", pgtest.URL(t), mod)
+}
+
+// newDevTestAt does that for one of several instances.
+func newDevTestAt(t *testing.T, instance, url string, mod func(*DeviceConfig)) *devTest {
+	t.Helper()
 	obs, logs := observer.New(zapcore.DebugLevel)
 	logger := zap.New(zapcore.NewTee(zaptest.NewLogger(t).Core(), obs))
-	store := openTestStore(t)
+	store := openStoreAs(t, url, cmp.Or(instance, "test"), logger)
 	cfg := Config{ListenAddr: fmt.Sprintf("127.0.0.1:%d", freePort(t)), ForwardQueueSize: 100,
 		ReconnectGraceSec: 5, RejectReceiptWaitMs: 100}
 	router := NewRouter(store, newTestMetrics(), cfg, logger)
@@ -100,6 +108,16 @@ func newDevTest(t *testing.T, mod func(*DeviceConfig)) *devTest {
 	srv := NewServer(cfg, testAccounts(t, store, "engine:secret"), newTestMetrics(), logger)
 	srv.SetRouter(router)
 	router.SetServer(srv)
+	router.SetDevices(gw)
+	if instance != "" {
+		if err := router.RecoverDeliveries(); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		go router.RunRetryLoop(ctx, 200*time.Millisecond, time.Hour)
+		go router.RunSubmitRetryLoop(ctx, 50*time.Millisecond)
+	}
 	if err := srv.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -123,6 +141,10 @@ func newDevTest(t *testing.T, mod func(*DeviceConfig)) *devTest {
 	}
 	t.Cleanup(func() { _ = h.engine.Close() })
 
+	if devs := ds.List(); len(devs) > 0 { // created at another instance
+		h.dev = devs[0]
+		return h
+	}
 	h.dev, h.token, err = ds.Create(DeviceSpec{Name: "card 96", MSISDN: devMSISDN, ICCID: devICCID, IMSI: devIMSI})
 	if err != nil {
 		t.Fatal(err)
