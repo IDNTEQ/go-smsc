@@ -173,7 +173,7 @@ func TestServer_SessionsInTurnPerClient(t *testing.T) {
 	for _, id := range []string{"a", "a", "b", "b"} {
 		c := NewConnection("pending", nil, srv.logger)
 		c.SystemID, c.connConfig = id, &ConnectionConfig{}
-		if !srv.admit(c) {
+		if srv.admit(c) != nil {
 			t.Fatal("not admitted")
 		}
 		c.bound.Store(true)

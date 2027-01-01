@@ -206,7 +206,8 @@ func (r *Router) unknownReceipt(d *smpp.Deliver, smscID, status string, start ti
 	if err != nil || record != nil {
 		return record, err
 	}
-	e.looked = true
+	// Another instance can have sent it and not stored the answer yet.
+	e.looked = r.store.Alone()
 	corr, _ := r.holdReceipt(smscID, e, false)
 	return corr, nil
 }
@@ -278,6 +279,8 @@ func (r *Router) lookForHeld(smscID string, e *earlyReceipt) {
 		e.timer.Reset(time.Second)
 	case corr != nil:
 		delete(r.early.byID, smscID)
+	case !r.store.Alone() && time.Since(e.start) < r.earlyReceiptWait-r.lookAfter():
+		e.timer.Reset(r.lookAfter())
 	default:
 		e.looked = true
 		e.timer = time.AfterFunc(max(0, r.earlyReceiptWait-time.Since(e.start)), func() { r.expireEarlyReceipt(smscID, e) })

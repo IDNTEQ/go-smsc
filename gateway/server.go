@@ -39,6 +39,11 @@ type Server struct {
 
 	disconnects map[string]time.Time // connID → when its last session that can receive ended
 
+	// session_share.go; connMu guards them.
+	others     map[string]otherSessions // by connID, the sessions at other instances
+	admitting  int                      // binds that are being counted
+	admittedAt time.Time                // when the last one was
+
 	router     *Router
 	accounts   *ConnectionConfigStore // clients that may bind
 	metrics    *Metrics
@@ -168,6 +173,7 @@ func (s *Server) acceptLoop() {
 func (s *Server) handleConnection(c *Connection) {
 	defer func() {
 		if left, was := s.leave(c); was {
+			s.freeSlot(c)
 			s.metrics.NorthboundConnections.Set(float64(s.connectionCount()))
 			s.logger.Info("engine disconnected", zap.String("conn_id", c.ID), zap.Int("sessions_left", left))
 			s.Events.Add(EventWarn, c.ID+" unbound"+sessionsLeft(left))
@@ -221,21 +227,31 @@ func (s *Server) sessions() iter.Seq[*Connection] {
 }
 
 // admit adds a session whose credentials are right to those of its client,
-// under the system_id as its stable ID. It returns false when the client has
-// max_binds of its account already.
-func (s *Server) admit(c *Connection) bool {
+// under the system_id as its stable ID. It returns errTooManyBinds when the
+// client has max_binds of its account already.
+func (s *Server) admit(c *Connection) error {
+	s.connMu.Lock()
+	s.admitting++
+	s.connMu.Unlock()
+	err := s.takeSlot(c)
 	s.connMu.Lock()
 	defer s.connMu.Unlock()
+	s.admitting--
+	c.admitted = time.Now()
+	s.admittedAt = c.admitted
+	if err != nil {
+		return err
+	}
 	list := s.conns[c.SystemID]
-	if c.connConfig.MaxBinds > 0 && len(list) >= c.connConfig.MaxBinds {
-		return false
+	if n := c.connConfig.MaxBinds; c.lease == 0 && n > 0 && len(list) >= n { // without a store these are all
+		return errTooManyBinds
 	}
 	c.ID = c.SystemID
 	s.conns[c.ID] = append(slices.Clone(list), c)
 	if c.BindMode != smpp.BindTransmitter {
 		delete(s.disconnects, c.ID)
 	}
-	return true
+	return nil
 }
 
 // leave removes a session that ended. It returns how many its client has left
@@ -255,7 +271,7 @@ func (s *Server) leave(c *Connection) (left int, was bool) {
 		s.conns[c.ID] = list
 	}
 	canReceive := func(c *Connection) bool { return c.BindMode != smpp.BindTransmitter }
-	if canReceive(c) && !slices.ContainsFunc(list, canReceive) {
+	if canReceive(c) && !slices.ContainsFunc(list, canReceive) && !s.others[c.ID].receives {
 		s.disconnects[c.ID] = time.Now()
 	}
 	return len(list), true
@@ -278,8 +294,9 @@ func (s *Server) onBind(c *Connection, systemID string) {
 	s.Events.Add(EventOK, systemID+" bound · "+bindModeName(c.BindMode))
 }
 
-// Kick closes the bound sessions of systemID and returns how many there were.
-// The client may bind again; to keep it out, disable its account first.
+// Kick closes the bound sessions of systemID, at all instances, and returns how
+// many there were. The client may bind again; to keep it out, disable its account
+// first.
 func (s *Server) Kick(systemID string) int {
 	s.connMu.RLock()
 	list := s.conns[systemID]
@@ -290,6 +307,13 @@ func (s *Server) Kick(systemID string) int {
 			_ = c.Close()
 			n++
 		}
+	}
+	if store := s.store(); store != nil {
+		elsewhere, err := store.freeOthers(clientLease + systemID)
+		if err != nil {
+			s.logger.Error("cannot close the sessions at other instances", zap.String("conn_id", systemID), zap.Error(err))
+		}
+		n += elsewhere
 	}
 	return n
 }

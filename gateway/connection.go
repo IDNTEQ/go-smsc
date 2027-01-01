@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -52,6 +53,9 @@ type Connection struct {
 
 	// Per-connection config (nil if using global auth).
 	connConfig *ConnectionConfig
+
+	lease    int64     // its place among the sessions of the client at all instances, 0 without a store
+	admitted time.Time // when it was one of them (Server.admit)
 }
 
 // SubmitHandler is called when the engine sends a submit_sm.
@@ -93,9 +97,9 @@ type BindConfig struct {
 	// onAuthFailed is told about a failed authentication; reached is true
 	// when the address has just reached the limit with it.
 	onAuthFailed func(c *Connection, reached bool)
-	// admit adds the session to those of its client; false when the client
-	// has max_binds of them already.
-	admit func(c *Connection) bool
+	// admit adds the session to those of its client; errTooManyBinds when the
+	// client has max_binds of them already.
+	admit func(c *Connection) error
 }
 
 // ReadLoop reads PDUs from the engine and dispatches them. It blocks until
@@ -308,9 +312,15 @@ func (c *Connection) handleBind(pdu *smpp.PDU, cfg BindConfig) bool {
 
 	// Counted against max_binds before the answer, so that two binds at the
 	// same time cannot both get the last place.
-	if cfg.admit != nil && !cfg.admit(c) {
-		c.logger.Warn("bind rejected: max_binds reached", zap.Int("max_binds", connCfg.MaxBinds))
-		return refuse(smpp.StatusBindFail, "too many binds")
+	if cfg.admit != nil {
+		switch err := cfg.admit(c); {
+		case errors.Is(err, errTooManyBinds):
+			c.logger.Warn("bind rejected: max_binds reached", zap.Int("max_binds", connCfg.MaxBinds))
+			return refuse(smpp.StatusBindFail, err.Error())
+		case err != nil:
+			c.logger.Error("bind rejected: the session cannot be counted", zap.Error(err))
+			return refuse(smpp.StatusSysErr, "the database does not answer")
+		}
 	}
 	_ = c.sendResponse(respCmdID, smpp.StatusOK, pdu.SequenceNumber, respBody)
 	c.smpp50.Store(version >= 0x50)

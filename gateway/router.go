@@ -74,7 +74,10 @@ type Router struct {
 	mtRoutes        *MTRouteTable
 	moRoutes        *MORouteTable
 	routeConfig     *RouteConfigStore
-	msisdnAffinity  *ShardMap[string]       // MSISDN → northbound connID
+	msisdnAffinity  *ShardMap[string] // MSISDN → northbound connID
+	clientsKnown    atomic.Bool       // msisdnAffinity has the last client of each number in it (trustClients)
+	clientsMu       sync.Mutex
+	clientsSince    int32                   // the last instance that had started then
 	smscCorrelation *ShardMap[*correlation] // downstream smscMsgID → correlation
 	gwCorrelation   *ShardMap[*correlation] // gwMsgID → correlation (for cleanup)
 	store           *MessageStore
@@ -262,6 +265,11 @@ func (r *Router) SetMORoutes(routes []*MORoute) {
 // SetRouteConfig sets the route configuration store.
 func (r *Router) SetRouteConfig(rc *RouteConfigStore) {
 	r.routeConfig = rc
+	if r.store != nil {
+		r.store.onSettings(r.store.loadPaused)
+		r.store.onSettings(r.followRoutes)
+		r.store.onSettings(r.followPools)
+	}
 }
 
 // StartForwardWorkers starts the goroutines that choose the next hop of each
@@ -399,7 +407,8 @@ func (r *Router) handleSubmit(c *Connection, connID string, seqNum uint32, body 
 		effectiveTPS = c.ConnConfig().MaxTPS
 	}
 	if c != nil && effectiveTPS > 0 {
-		if !r.server.takeTPS(connID, effectiveTPS, time.Now()) {
+		now := time.Now()
+		if !r.server.takeTPS(connID, r.server.partOfTPS(connID, effectiveTPS, now.Unix()), now) {
 			r.logger.Debug("submit throttled",
 				zap.String("conn_id", connID),
 				zap.Int("limit", effectiveTPS),
@@ -417,7 +426,7 @@ func (r *Router) handleSubmit(c *Connection, connID string, seqNum uint32, body 
 
 	// Update MSISDN → connID affinity.
 	if destAddr != "" {
-		r.msisdnAffinity.Set(destAddr, connID)
+		r.noteClientOf(destAddr, connID)
 	}
 
 	// What is acknowledged must survive a crash, so it is stored first.
@@ -781,7 +790,7 @@ func (r *Router) handleMO(d *smpp.Deliver, start time.Time, wait time.Duration) 
 
 	// Existing MSISDN affinity fallback.
 	r.metrics.RouteResolutions.WithLabelValues("mo", "fallback").Inc()
-	connID, _ := r.msisdnAffinity.Get(sourceAddr) // none: any engine
+	connID := r.clientOf(sourceAddr) // none: any engine
 	return r.sendMO(connID, "true", d, start, wait)
 }
 

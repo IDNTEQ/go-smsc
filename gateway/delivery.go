@@ -798,9 +798,14 @@ func (r *Router) RecoverDeliveries() error {
 // retry loops look by themselves.
 func (r *Router) lookAtStore(v *view) {
 	r.webhooks.look(v.targets)
+	r.trustClients(v)
 	if r.poolManager != nil {
 		r.poolManager.balance(v)
 	}
+	if r.server != nil {
+		r.server.look(v)
+	}
+	r.store.followSettings(v)
 }
 
 // noted handles a note of another instance.
@@ -814,6 +819,13 @@ func (r *Router) noted(kind, arg string) {
 	case noteClient:
 		if r.server != nil && r.server.canReceive(arg) {
 			r.store.expect(func(v *view) { v.clients = append(slices.Clone(v.clients), arg) })
+			r.redelivery.pokeSoon()
+		}
+	case noteMO:
+		if r.server != nil && (r.server.canReceive(arg) || r.mayGoToAny(arg)) {
+			r.store.expect(func(v *view) {
+				v.clients, v.movers = append(slices.Clone(v.clients), arg), append(slices.Clone(v.movers), arg)
+			})
 			r.redelivery.pokeSoon()
 		}
 	case noteAlert:

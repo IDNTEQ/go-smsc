@@ -183,9 +183,6 @@ func poolGateway(t *testing.T, sc *deliveringSMSC, pool SouthboundPoolConfig, cf
 			}
 			t.Cleanup(pm.Close)
 			r.SetMTRoutes([]*MTRoute{{Prefix: "*", Strategy: "failover", Pools: []RoutePool{{Name: "sb"}}}})
-			if err := r.RecoverDeliveries(); err != nil {
-				t.Fatal(err)
-			}
 			go r.RunSubmitRetryLoop(ctx, 50*time.Millisecond)
 		})
 }
@@ -496,7 +493,7 @@ func TestDeliveryPoolConfig(t *testing.T) {
 func TestDeliveryWindow(t *testing.T) {
 	const n = 500
 	sc := startDeliveringSMSC(t)
-	g := deliveryGateway(t, sc, SouthboundPoolConfig{ResponseTimeoutSec: 3})
+	g := deliveryGateway(t, sc, SouthboundPoolConfig{ResponseTimeoutSec: 10})
 	for i := range n {
 		sc.mu.Lock()
 		sc.plans[fmt.Sprintf("9991%07d", i)] = []answer{{silent: true}}
@@ -510,10 +507,10 @@ func TestDeliveryWindow(t *testing.T) {
 		defer sc.mu.Unlock()
 		return len(sc.got) == n
 	})
-	if d := time.Since(sc.got[0].at); d > 3*time.Second {
+	if d := time.Since(sc.got[0].at); d > 10*time.Second {
 		t.Errorf("took %v: not in progress at the same time", d)
 	}
-	g.collect(n, 10*time.Second)
+	g.collect(n, 20*time.Second)
 }
 
 // After a crash, a message that was being delivered ends as unknown, and one

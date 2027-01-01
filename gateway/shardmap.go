@@ -75,6 +75,17 @@ func (sm *ShardMap[V]) Delete(key string) {
 	}
 }
 
+// Clear removes every key.
+func (sm *ShardMap[V]) Clear() {
+	for i := range sm.shards {
+		s := &sm.shards[i]
+		s.mu.Lock()
+		sm.count.Add(-int64(len(s.m)))
+		clear(s.m)
+		s.mu.Unlock()
+	}
+}
+
 // Len returns the total number of entries. O(1) via atomic counter.
 func (sm *ShardMap[V]) Len() int {
 	return int(sm.count.Load())

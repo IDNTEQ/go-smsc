@@ -47,19 +47,25 @@ func NewAPIKeyStore(store *MessageStore) *APIKeyStore {
 }
 
 // Allow takes one request from the key's rate limit (requests per second,
-// with a burst of one second). A key without a limit is always allowed.
+// with a burst of one second). A key without a limit is always allowed. Each
+// instance has an equal part of the limit.
 func (ks *APIKeyStore) Allow(k *APIKey, now time.Time) bool {
 	if k.RateLimit <= 0 {
 		return true
 	}
 	ks.mu.Lock()
 	defer ks.mu.Unlock()
+	limit := float64(k.RateLimit)
+	if ks.store != nil {
+		limit /= float64(ks.store.live())
+	}
+	most := max(1, limit)
 	b := ks.buckets[k.ID]
 	if b == nil {
-		b = &keyBucket{tokens: float64(k.RateLimit), last: now}
+		b = &keyBucket{tokens: most, last: now}
 		ks.buckets[k.ID] = b
 	}
-	b.tokens = min(float64(k.RateLimit), b.tokens+now.Sub(b.last).Seconds()*float64(k.RateLimit))
+	b.tokens = min(most, b.tokens+now.Sub(b.last).Seconds()*limit)
 	b.last = now
 	if b.tokens < 1 {
 		return false

@@ -74,6 +74,11 @@ type MessageStore struct {
 	changeMu     sync.Mutex
 	revision     int64 // of the settings, as far as it was looked at
 	ownChanges   map[int64]bool
+	readers      []func() error // settings_follow.go
+	readAgain    atomic.Int64   // when settings are to be read again, 0: not
+	// settingsMu is held for writing while the settings are read again, and for
+	// reading while the admin API changes some: first in the store, then in memory.
+	settingsMu sync.RWMutex
 
 	sizes struct {
 		messages, log atomic.Int64
@@ -590,6 +595,22 @@ func (s *MessageStore) LaneWaiting(pool string) int {
 	return n
 }
 
+// SetClientOf stores that a client was the last one that sent to a number.
+func (s *MessageStore) SetClientOf(msisdn, account string) {
+	s.w.put(&change{kind: changeClientOf, id: keyShard(msisdn), number: pgText(msisdn), account: pgText(account), lazy: true})
+}
+
+// ClientOf returns the client that sent to a number last, "" for none.
+func (s *MessageStore) ClientOf(msisdn string) (account string, err error) {
+	ctx, cancel := s.query()
+	defer cancel()
+	err = s.db.QueryRow(ctx, "SELECT account FROM number_clients WHERE msisdn = $1", pgText(msisdn)).Scan(&account)
+	if errors.Is(err, pgx.ErrNoRows) {
+		err = nil
+	}
+	return account, err
+}
+
 // Lanes returns the next hops that stored messages wait for.
 func (s *MessageStore) Lanes() []string {
 	s.laneMu.Lock()
@@ -820,6 +841,9 @@ func (s *MessageStore) EnqueueRetry(id string, pending *PendingDeliver, mine boo
 	c := &change{kind: changeKeep, id: keyShard(d.key), deliver: d, mine: mine}
 	if !mine && !s.Alone() {
 		c.note = noteClient + ":" + d.TargetConnID
+		if d.isMO() {
+			c.note = noteMO + ":" + d.TargetConnID
+		}
 	}
 	err := s.w.write(c)
 	if err != nil {

@@ -32,6 +32,7 @@ const groupOfNumber = "(hashtext(ltrim(msisdn, '+')) & 255)"
 const leaseNumbers = "numbers"
 
 type lease struct {
+	n     int64 // no other one had this number
 	slot  int
 	owner int32
 	up    bool
@@ -39,6 +40,7 @@ type lease struct {
 
 // view is what the database said about the instances and their work.
 type view struct {
+	at        time.Time        // it is not older than this
 	instances map[int32]string // running, by id; this one included
 	lastID    int32            // of the last one that started
 	leases    map[string][]lease
@@ -63,7 +65,8 @@ type storeHooks struct {
 // Kinds of notes.
 const (
 	noteLane   = "lane"   // messages for a next hop
-	noteClient = "client" // a receipt or MO for an account
+	noteClient = "client" // a receipt for an account
+	noteMO     = "mo"     // an MO for an account
 	noteAlert  = "alert"  // the handset with this number is back
 )
 
@@ -107,10 +110,17 @@ func (s *MessageStore) expect(add func(*view)) {
 	s.view.CompareAndSwap(old, &v) // a newer one has it
 }
 
+// live returns how many instances are running.
+func (s *MessageStore) live() int {
+	if v := s.seen(); v != nil {
+		return max(1, len(v.instances))
+	}
+	return 1
+}
+
 // Alone reports whether no other instance is running.
 func (s *MessageStore) Alone() bool {
-	v := s.seen()
-	return v == nil || len(v.instances) <= 1
+	return s.live() == 1
 }
 
 // runWatch looks at the database until ctx ends.
@@ -186,7 +196,7 @@ var (
 func (s *MessageStore) lookAround(ctx context.Context) error {
 	qctx, cancel := context.WithTimeout(ctx, queryTimeout)
 	defer cancel()
-	v := &view{instances: map[int32]string{}, leases: map[string][]lease{}}
+	v := &view{at: time.Now(), instances: map[int32]string{}, leases: map[string][]lease{}}
 	gone := false
 	b := &pgx.Batch{}
 	b.Queue("SELECT id, name, expires < now() FROM instances").Query(func(rows pgx.Rows) error {
@@ -205,10 +215,10 @@ func (s *MessageStore) lookAround(ctx context.Context) error {
 	})
 	b.Queue("SELECT last_value FROM instances_id_seq").QueryRow(func(row pgx.Row) error { return row.Scan(&v.lastID) })
 	b.Queue("SELECT n FROM settings_revision").QueryRow(func(row pgx.Row) error { return row.Scan(&v.revision) })
-	b.Queue("SELECT name, slot, owner, up FROM leases").Query(func(rows pgx.Rows) error {
+	b.Queue("SELECT name, n, slot, owner, up FROM leases").Query(func(rows pgx.Rows) error {
 		var name string
 		var l lease
-		_, err := pgx.ForEachRow(rows, []any{&name, &l.slot, &l.owner, &l.up}, func() error {
+		_, err := pgx.ForEachRow(rows, []any{&name, &l.n, &l.slot, &l.owner, &l.up}, func() error {
 			v.leases[name] = append(v.leases[name], l)
 			return nil
 		})
@@ -356,9 +366,9 @@ func (s *MessageStore) lookAt(ctx context.Context, name string) (*view, error) {
 		_, err := pgx.ForEachRow(rows, []any{&id, &name}, func() error { v.instances[id] = name; return nil })
 		return err
 	})
-	b.Queue("SELECT slot, owner, up FROM leases WHERE name = $1", name).Query(func(rows pgx.Rows) error {
+	b.Queue("SELECT n, slot, owner, up FROM leases WHERE name = $1", name).Query(func(rows pgx.Rows) error {
 		var l lease
-		_, err := pgx.ForEachRow(rows, []any{&l.slot, &l.owner, &l.up}, func() error { v.leases[name] = append(v.leases[name], l); return nil })
+		_, err := pgx.ForEachRow(rows, []any{&l.n, &l.slot, &l.owner, &l.up}, func() error { v.leases[name] = append(v.leases[name], l); return nil })
 		return err
 	})
 	return v, s.db.SendBatch(ctx, b).Close()
