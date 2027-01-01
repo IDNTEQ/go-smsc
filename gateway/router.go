@@ -558,10 +558,13 @@ func (r *Router) send(sub Submitter, pol *DeliveryPolicy, p *PendingSubmit) {
 // forwardPlain sends a submit to a pool without a delivery policy: its SMSC
 // accepts it and reports the delivery in a receipt.
 func (r *Router) forwardPlain(sub Submitter, p *PendingSubmit) {
-	gwMsgID, connID, destAddr, rawBody := p.GwMsgID, p.ConnID, p.MSISDN, p.RawBody
+	gwMsgID, connID, destAddr := p.GwMsgID, p.ConnID, p.MSISDN
 	defer r.handing(p)()
-	resp, path, release, err := r.submitSouth(sub, destAddr, rawBody, nil)
+	resp, path, release, err := r.submitSouth(sub, p, p.RawBody, nil)
 	defer release()
+	if r.plainElsewhere(p, err) {
+		return
+	}
 	bp := r.metrics.Stage.attempt(resp, err, false, path)
 	if err != nil {
 		r.logger.Warn("southbound submit failed",
@@ -1204,11 +1207,28 @@ func (r *Router) retrySubmit(p *PendingSubmit) {
 	r.send(sub, pol, p)
 }
 
+// plainElsewhere sends a submit that a pool without a delivery policy did not
+// get, because its connection was gone, to the next pool of the route. It
+// returns false if there is none.
+func (r *Router) plainElsewhere(p *PendingSubmit, err error) bool {
+	if !r.neverSent(err) {
+		return false
+	}
+	next, pol, ok := r.nextSouth(p, reasonNotConnected)
+	if ok && (!p.inLane || !r.handOver(p)) {
+		r.send(next, pol, p)
+	}
+	return ok
+}
+
 // retryPlain sends a failed submit again to a pool without a delivery policy.
 func (r *Router) retryPlain(sub Submitter, p *PendingSubmit) {
 	defer r.handing(p)()
-	resp, path, release, err := r.submitSouth(sub, p.MSISDN, p.RawBody, nil)
+	resp, path, release, err := r.submitSouth(sub, p, p.RawBody, nil)
 	defer release()
+	if r.plainElsewhere(p, err) {
+		return
+	}
 	bp := r.metrics.Stage.attempt(resp, err, false, path)
 	if err == nil && resp.Error != nil {
 		if se, ok := resp.Error.(*smpp.StatusError); ok && !se.Transient() {

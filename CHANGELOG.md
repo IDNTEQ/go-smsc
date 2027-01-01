@@ -14,6 +14,16 @@
   answered. Before, the client got none.
 - Library: `Router.Drain`, `Router.InProgress` and `Server.StopAccepting`; `Server.Stop` no longer waits.
 
+### Two gateways in a route
+
+- When a gateway is lost, messages that still waited for room in its window go to the next pool of the route at once. Up to 64
+  of them waited until it was back or for three minutes. What it may have delivered still ends as `UNKNOWN` and is not sent again.
+- When a network gateway stops and refuses messages, they go to the next pool at once. They waited for the retry schedule, a
+  minute by default ([docs/delivery-retry.md](docs/delivery-retry.md#when-a-gateway-goes)).
+- `smscgw_path_fallback_total` counts both, with the reasons `not_connected` and `not_ready`.
+- Library: `smpp.ErrNotBound` marks a submit that the SMSC did not get, and `Pool.ReserveUnless` ends the wait for a lost
+  connection when the caller has another way.
+
 ### Receipts
 
 - A client session that hangs with its connection still up no longer holds up receipts and MO messages of other clients, or

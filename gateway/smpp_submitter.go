@@ -22,7 +22,7 @@ func NewSMPPSubmitter(pool *smpp.Pool) *SMPPSubmitter {
 
 // SubmitRaw forwards the raw submit_sm body byte-for-byte to the SMPP pool.
 func (s *SMPPSubmitter) SubmitRaw(body []byte) (*smpp.SubmitResponse, error) {
-	send, err := s.Reserve()
+	send, err := s.Reserve(nil)
 	if err != nil {
 		return nil, err
 	}
@@ -30,8 +30,8 @@ func (s *SMPPSubmitter) SubmitRaw(body []byte) (*smpp.SubmitResponse, error) {
 }
 
 // Reserve waits for a place in the window and for the turn under max_tps.
-func (s *SMPPSubmitter) Reserve() (func([]byte) (*smpp.SubmitResponse, error), error) {
-	slot, err := s.pool.Reserve()
+func (s *SMPPSubmitter) Reserve(leave func() bool) (func([]byte) (*smpp.SubmitResponse, error), error) {
+	slot, err := s.pool.ReserveUnless(leave)
 	if err != nil {
 		return nil, err
 	}

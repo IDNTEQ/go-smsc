@@ -2,7 +2,9 @@ package smpp
 
 import (
 	"context"
+	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -231,6 +233,48 @@ func TestPoolStopSending(t *testing.T) {
 			}
 			if _, err := p.Reserve(); err == nil {
 				t.Error("a new submit got a place")
+			}
+		})
+	}
+}
+
+// A submit that waits while no connection is bound ends when the caller has
+// another way for it, and waits on when it has none.
+func TestPoolReserveUnless(t *testing.T) {
+	for name, cfg := range map[string]PoolConfig{
+		"window": {Connections: 1, WindowSize: 1, ReconnectDelay: time.Minute},
+		"rate":   {Connections: 1, WindowSize: 10, MaxTPS: 1, ReconnectDelay: time.Minute},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := testPool(t, cfg, time.Minute)
+			go func() { _, _ = p.SubmitRaw([]byte("x")) }()
+			waitFor(t, "the first submit on its way", func() bool { return p.Stats().InFlight == 1 })
+			if name == "rate" { // takes the turn, so that the next one waits for it
+				go func() { _, _ = p.SubmitRaw([]byte("x")) }()
+				waitFor(t, "the second submit to wait", func() bool { return p.Stats().WaitingRate == 1 })
+			}
+			var other atomic.Bool
+			var asked atomic.Int32
+			done := make(chan error, 1)
+			go func() {
+				_, err := p.ReserveUnless(func() bool { asked.Add(1); return other.Load() })
+				done <- err
+			}()
+			waitFor(t, "the submit to wait", func() bool { st := p.Stats(); return st.WaitingWindow == 1 || st.WaitingRate == 2 })
+			time.Sleep(3 * rebindCheck)
+			if asked.Load() != 0 {
+				t.Error("asked while the connection was bound")
+			}
+			_ = p.conns[0].client.Close()
+			waitFor(t, "the question", func() bool { return asked.Load() > 1 })
+			select {
+			case err := <-done:
+				t.Fatalf("ended without another way: %v", err)
+			default:
+			}
+			other.Store(true)
+			if err := <-done; !errors.Is(err, ErrNotBound) {
+				t.Errorf("error %v, want ErrNotBound", err)
 			}
 		})
 	}

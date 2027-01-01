@@ -31,7 +31,7 @@ type Metrics struct {
 	// whose route no longer leads to a pool with one. Label: route_now
 	// (pool_without_policy, pool_down, no_route).
 	HeldRouteChanged *prometheus.CounterVec
-	// PathFallback counts messages a pool did not serve that went to the next
+	// PathFallback counts messages a pool did not serve or take that went to the next
 	// pool of the route in the same attempt. Labels: from, to (pools), reason.
 	PathFallback *prometheus.CounterVec
 
@@ -144,7 +144,7 @@ func NewMetrics(instance string) *Metrics {
 		}, []string{"route_now"}),
 		PathFallback: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "smscgw_path_fallback_total",
-			Help: "Messages a pool did not serve (e.g. the 5G module for a subscriber without 5G registration) that went to the next pool of their route",
+			Help: "Messages a pool did not serve (e.g. the 5G module for a subscriber without 5G registration) or did not take (not connected, stopping) that went to the next pool of their route",
 		}, []string{"from", "to", "reason"}),
 		PoolHealthGauge: prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Name: "smscgw_pool_healthy",

@@ -452,7 +452,7 @@ func TestPeerUnbindCrossesSubmit(t *testing.T) {
 			first <- result{resp, err}
 		}()
 		waitFor(t, "the unbind", func() bool { return !client.IsBound() })
-		if _, err := client.SubmitRaw(body); !errors.Is(err, errNotBound) {
+		if _, err := client.SubmitRaw(body); !errors.Is(err, ErrNotBound) {
 			t.Errorf("submit after the unbind: %v, want not bound", err)
 		}
 		close(release)
