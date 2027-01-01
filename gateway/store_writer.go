@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"slices"
 	"sync"
 	"time"
@@ -55,6 +56,7 @@ const (
 	changeKeep                        // a receipt or MO that waits for its client (deliver)
 	changeLetGo                       // the client did not take it: any instance can try it
 	changeKept                        // the client has it
+	changeClientOf                    // a client sent to a number (number, account)
 	changeHTTP                        // a callback that waits (http), new or for its next attempt
 	changeHTTPDone                    // the target has it, or it is given up
 	changeCallback                    // the state of a callback in the log (log)
@@ -72,18 +74,19 @@ type ended struct {
 
 // change is one change of a message. Which fields count depends on kind.
 type change struct {
-	kind    changeKind
-	id      msgUUID
-	p       *PendingSubmit
-	at      time.Time
-	cost    float64
-	end     *ended
-	log     *MessageLogEntry
-	deliver *storedDeliver
-	http    *queuedCallback
-	again   bool   // it may have been written already
-	mine    bool   // changeKeep: a session here has it
-	note    string // for the other instances, when it is committed
+	kind            changeKind
+	id              msgUUID
+	p               *PendingSubmit
+	at              time.Time
+	cost            float64
+	end             *ended
+	log             *MessageLogEntry
+	deliver         *storedDeliver
+	http            *queuedCallback
+	number, account string
+	again           bool   // it may have been written already
+	mine            bool   // changeKeep: a session here has it
+	note            string // for the other instances, when it is committed
 
 	// done gets the result; it must not wait for anything. Nil: nobody wants it.
 	done func(error)
@@ -496,6 +499,10 @@ const (
 		SELECT k, a, mo, at, m, s, d, e, b, CASE WHEN mine THEN $11::int END
 		FROM unnest($1::text[], $2::text[], $3::boolean[], $4::timestamptz[], $5::text[], $6::text[], $7::text[], $8::smallint[], $9::bytea[], $10::boolean[]) AS u(k, a, mo, at, m, s, d, e, b, mine)
 		ON CONFLICT DO NOTHING`
+	// The others forget a client that is not the last one any more.
+	sqlClientOf = `WITH u AS (INSERT INTO number_clients AS n (msisdn, account) SELECT * FROM unnest($1::text[], $2::text[])
+			ON CONFLICT (msisdn) DO UPDATE SET account = excluded.account WHERE n.account <> excluded.account RETURNING msisdn, xmax <> 0 AS moved)
+		SELECT pg_notify($3, 'number:' || msisdn) FROM u WHERE moved`
 	sqlLetGo = `UPDATE to_clients SET owner = NULL WHERE key = ANY($1::text[]) AND owner = $2`
 	sqlKept  = `DELETE FROM to_clients WHERE key = ANY($1::text[]) RETURNING key`
 	sqlHTTP  = `INSERT INTO to_http (id, target, due, queued, attempts, url, msg_id, payload)
@@ -627,6 +634,17 @@ func (w *writer) queue(b *pgx.Batch, kind changeKind, cs []*change) error {
 			keys[i] = x.deliver.key
 		}
 		b.Queue(sqlLetGo, keys, w.owner)
+	case changeClientOf:
+		last := map[string]string{}
+		for _, x := range cs {
+			last[x.number] = x.account
+		}
+		numbers := slices.Sorted(maps.Keys(last)) // two instances lock them in the same order
+		accounts := make([]string, len(numbers))
+		for i, n := range numbers {
+			accounts[i] = last[n]
+		}
+		b.Queue(sqlClientOf, numbers, accounts, w.channel)
 	case changeKept:
 		keys := make([]string, len(cs))
 		for i, x := range cs {

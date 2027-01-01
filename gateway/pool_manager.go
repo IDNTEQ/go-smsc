@@ -195,7 +195,8 @@ func (pm *PoolManager) watch(onPool func(string, Submitter, int, *DeliveryPolicy
 
 // waitingPool is a pool that is tried again until it connects.
 type waitingPool struct {
-	cancel context.CancelFunc // ends the attempts
+	cancel   context.CancelFunc // ends the attempts
+	unstored bool               // it is stored when it connects
 }
 
 // Policy returns the delivery policy of the named pool, nil if it has none.
@@ -331,7 +332,7 @@ func (pm *PoolManager) AddRetrying(ctx context.Context, cfg *SouthboundPoolConfi
 	pm.logger.Warn("southbound pool not connected, trying again", zap.String("name", cfg.Name),
 		zap.Duration("every", pm.retry), zap.Error(err))
 	ctx, cancel := context.WithCancel(ctx)
-	w := &waitingPool{cancel: cancel}
+	w := &waitingPool{cancel: cancel, unstored: connected != nil}
 	pm.waiting[cfg.Name] = w
 	pm.configs[cfg.Name] = cfg
 	go func() {

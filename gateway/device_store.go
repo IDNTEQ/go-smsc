@@ -134,15 +134,28 @@ func NewDeviceStore(store *MessageStore) (*DeviceStore, error) {
 		byHash:   map[string]*Device{},
 		byMSISDN: map[string]*Device{},
 	}
-	err := store.ScanPrefix("device:", func(_ string, data []byte) error {
+	store.onSettings(ds.read)
+	return ds, ds.read()
+}
+
+// read brings the devices to what is stored.
+func (ds *DeviceStore) read() error {
+	n := &DeviceStore{byID: map[string]*Device{}, byHash: map[string]*Device{}, byMSISDN: map[string]*Device{}}
+	err := ds.store.ScanPrefix("device:", func(_ string, data []byte) error {
 		var d Device
 		if err := json.Unmarshal(data, &d); err != nil {
 			return nil // skip malformed
 		}
-		ds.index(&d)
+		n.index(&d)
 		return nil
 	})
-	return ds, err
+	if err != nil {
+		return err
+	}
+	ds.mu.Lock()
+	defer ds.mu.Unlock()
+	ds.byID, ds.byHash, ds.byMSISDN = n.byID, n.byHash, n.byMSISDN
+	return nil
 }
 
 func (ds *DeviceStore) index(d *Device) {

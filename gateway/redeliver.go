@@ -108,7 +108,7 @@ func (r *Router) RunRetryLoop(ctx context.Context, interval, maxAge time.Duratio
 // mayGoToAny reports whether the MO of a client go to any other one now: it is
 // away for longer than the grace, or it is "", for an MO without a client.
 func (r *Router) mayGoToAny(client string) bool {
-	if r.server.canReceive(client) {
+	if r.server.canReceive(client) || r.server.receivesElsewhere(client) {
 		return false
 	}
 	at, away := r.server.DisconnectedAt(client)

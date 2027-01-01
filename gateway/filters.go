@@ -121,15 +121,23 @@ func NewFilters(store *MessageStore) (*Filters, error) {
 	if store == nil {
 		return f, nil
 	}
-	err := store.ScanPrefix(filterNumberPrefix, func(key string, _ []byte) error {
-		f.numbers.Set(strings.TrimPrefix(key, filterNumberPrefix), struct{}{})
+	store.onSettings(f.read)
+	return f, f.read()
+}
+
+// read brings the filters to what is stored.
+func (f *Filters) read() error {
+	stored := map[string]struct{}{}
+	err := f.store.ScanPrefix(filterNumberPrefix, func(key string, _ []byte) error {
+		stored[strings.TrimPrefix(key, filterNumberPrefix)] = struct{}{}
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return err
 	}
-	for prefix, m := range map[string]map[string]*FilterRule{filterSenderPrefix: f.senders, filterKeywordPrefix: f.keywords} {
-		err := store.ScanPrefix(prefix, func(key string, data []byte) error {
+	senders, keywords := map[string]*FilterRule{}, map[string]*FilterRule{}
+	for prefix, m := range map[string]map[string]*FilterRule{filterSenderPrefix: senders, filterKeywordPrefix: keywords} {
+		err := f.store.ScanPrefix(prefix, func(key string, data []byte) error {
 			var r FilterRule
 			if err := json.Unmarshal(data, &r); err != nil {
 				return fmt.Errorf("%s: %w", key, err)
@@ -138,10 +146,26 @@ func NewFilters(store *MessageStore) (*Filters, error) {
 			return nil
 		})
 		if err != nil {
-			return nil, err
+			return err
 		}
 	}
-	return f, nil
+	var gone []string
+	f.numbers.Range(func(n string, _ struct{}) bool {
+		if _, ok := stored[n]; !ok {
+			gone = append(gone, n)
+		}
+		return true
+	})
+	for _, n := range gone {
+		f.numbers.Delete(n)
+	}
+	for n := range stored {
+		f.numbers.Set(n, struct{}{})
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.senders, f.keywords = senders, keywords
+	return nil
 }
 
 // ---- checking ----

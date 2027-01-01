@@ -21,6 +21,8 @@ import (
 
 // receiptGateway is a router, server and bound engine for receipt tests.
 type receiptGateway struct {
+	srv    *Server
+	addr   string
 	router *Router
 	got    chan *smpp.Deliver
 	engine *smpp.Client
@@ -46,12 +48,18 @@ func startReceiptGateway(t *testing.T, ctx context.Context, cfg Config, south fu
 	srv := NewServer(cfg, testAccounts(t, store, "engine:secret"), newTestMetrics(), logger)
 	srv.SetRouter(router)
 	router.SetServer(srv)
+	if cfg.Instance != "" { // one of several
+		if err := router.RecoverDeliveries(); err != nil {
+			t.Fatal(err)
+		}
+		go router.RunRetryLoop(ctx, 200*time.Millisecond, time.Hour)
+	}
 	if err := srv.Start(); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(srv.Stop)
 
-	g := &receiptGateway{router: router, got: make(chan *smpp.Deliver, 4096)}
+	g := &receiptGateway{srv: srv, addr: cfg.ListenAddr, router: router, got: make(chan *smpp.Deliver, 4096)}
 	host, portStr, _ := net.SplitHostPort(cfg.ListenAddr)
 	var port int
 	if _, err := fmt.Sscan(portStr, &port); err != nil {

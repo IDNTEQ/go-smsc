@@ -55,6 +55,19 @@ func (s *MessageStore) ownChange(row pgx.Row) error {
 	return nil
 }
 
+// settingsChanged reports whether another instance changed the settings since
+// the last call. What this one changes it applies itself.
+func (s *MessageStore) settingsChanged(revision int64) bool {
+	s.changeMu.Lock()
+	defer s.changeMu.Unlock()
+	others := false
+	for ; s.revision < revision; s.revision++ {
+		others = others || !s.ownChanges[s.revision+1]
+		delete(s.ownChanges, s.revision+1)
+	}
+	return others
+}
+
 // setNew stores a value unless there is one with that key.
 func (s *MessageStore) setNew(key string, v any) error {
 	data, err := json.Marshal(v)

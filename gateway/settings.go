@@ -50,14 +50,21 @@ type SettingsStore struct {
 // A nil store keeps them in memory only.
 func NewSettingsStore(store *MessageStore) (*SettingsStore, error) {
 	ss := &SettingsStore{store: store}
-	s := DefaultSettings
 	if store != nil {
-		if err := store.GetJSON(settingsKey, &s); err != nil && !errors.Is(err, ErrNotFound) {
-			return nil, err
+		store.onSettings(ss.read)
+	}
+	return ss, ss.read()
+}
+
+func (ss *SettingsStore) read() error {
+	s := DefaultSettings
+	if ss.store != nil {
+		if err := ss.store.GetJSON(settingsKey, &s); err != nil && !errors.Is(err, ErrNotFound) {
+			return err
 		}
 	}
 	ss.cur.Store(&s)
-	return ss, nil
+	return nil
 }
 
 // Get returns the current settings.

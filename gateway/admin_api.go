@@ -95,6 +95,14 @@ func (a *AdminAPI) Audit() *AuditLog { return a.audit }
 // handle mounts h at pattern for the least role (or one of the product roles
 // also), signed in, with the body limit.
 func (a *AdminAPI) handle(mux *http.ServeMux, pattern, role string, h http.HandlerFunc, also ...string) {
+	if store := a.router.store; store != nil && !strings.HasPrefix(pattern, "GET ") {
+		change := h
+		h = func(w http.ResponseWriter, r *http.Request) { // not while settings are read again
+			store.settingsMu.RLock()
+			defer store.settingsMu.RUnlock()
+			change(w, r)
+		}
+	}
 	mux.Handle(pattern, limitBody(a.auth.Middleware(Require(role, h, also...))))
 }
 

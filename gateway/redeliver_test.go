@@ -98,12 +98,12 @@ func TestStoredMOAfterTheGrace(t *testing.T) {
 	r.SetServer(srv)
 	other := NewConnection("other", nil, srv.logger)
 	other.SystemID, other.connConfig = "other", &ConnectionConfig{}
-	srv.admit(other)
+	_ = srv.admit(other)
 	other.bound.Store(true)
 	// "gone" has only a transmitter left.
 	tx := NewConnection("gone", nil, srv.logger)
 	tx.SystemID, tx.connConfig, tx.BindMode = "gone", &ConnectionConfig{}, smpp.BindTransmitter
-	srv.admit(tx)
+	_ = srv.admit(tx)
 	tx.bound.Store(true)
 
 	srv.disconnects["gone"] = time.Now()

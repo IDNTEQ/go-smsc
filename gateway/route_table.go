@@ -211,6 +211,17 @@ func (t *MTRouteTable) RemoveRoute(prefix string) bool {
 	return t.removeByPrefixLocked(prefix)
 }
 
+// Replace puts other routes in the place of all there are.
+func (t *MTRouteTable) Replace(routes []*MTRoute) {
+	n := NewMTRouteTable()
+	for _, r := range routes {
+		n.AddRoute(r)
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.routes = n.routes
+}
+
 // ListRoutes returns a copy of all configured routes in evaluation order.
 func (t *MTRouteTable) ListRoutes() []*MTRoute {
 	t.mu.RLock()
@@ -322,6 +333,17 @@ func (t *MORouteTable) RemoveRoute(destPattern, sourcePrefix string) bool {
 		}
 	}
 	return false
+}
+
+// Replace puts other routes in the place of all there are.
+func (t *MORouteTable) Replace(routes []*MORoute) {
+	n := NewMORouteTable()
+	for _, r := range routes {
+		n.AddRoute(r)
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.routes = n.routes
 }
 
 // ListRoutes returns a copy of all configured MO routes in evaluation order.

@@ -2,7 +2,9 @@ package gateway
 
 import (
 	"fmt"
+	"net"
 	"slices"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -276,6 +278,204 @@ func TestInstances_ShareTheRate(t *testing.T) {
 	wg.Wait()
 	if d := time.Since(start); d < 1900*time.Millisecond {
 		t.Errorf("42 messages at 20 per second took %s", d)
+	}
+}
+
+// bindTo binds a client to an instance; got gets what it receives.
+func bindTo(t *testing.T, g *receiptGateway, systemID string, got func(*smpp.Deliver)) (*smpp.Client, error) {
+	t.Helper()
+	host, port, _ := net.SplitHostPort(g.addr)
+	n, _ := strconv.Atoi(port)
+	c := smpp.NewClient(smpp.Config{Host: host, Port: n, SystemID: systemID, Password: "secret", EnquireLinkSec: 30},
+		func(d *smpp.Deliver) error { got(d); return nil }, testLogger(t))
+	err := c.Connect(t.Context())
+	t.Cleanup(func() { _ = c.Close() })
+	return c, err
+}
+
+// A receipt and an MO reach their client at the instance where it is, and
+// max_binds, max_tps and a kick are for its sessions at all of them.
+func TestInstances_ClientElsewhere(t *testing.T) {
+	sc := startDeliveringSMSC(t)
+	a, b := twoGateways(t, sc, SouthboundPoolConfig{Connections: 2})
+	accounts := testAccounts(t, a.router.store, "other:secret")
+	cfg, err := accounts.Get("other")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.MaxBinds = 2
+	if err := accounts.Put(cfg); err != nil {
+		t.Fatal(err)
+	}
+	got := make(chan *smpp.Deliver, 10)
+	atA, err := bindTo(t, a, "other", func(d *smpp.Deliver) { got <- d })
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, "the other knows the session", func() bool { return b.srv.receivesElsewhere("other") })
+
+	// The client of a number, known to the other instance.
+	if r, err := atA.Submit(&smpp.SubmitRequest{MSISDN: testDest, Payload: []byte("x")}); err != nil || r.Error != nil {
+		t.Fatal(err, r)
+	}
+	<-got // its receipt
+	waitUntil(t, "the client of the number", func() bool { return b.router.clientOf(testDest) == "other" })
+	mo := smpp.EncodeSubmitSM(testDest, 1, 1, "123", 1, 1, 0, 0, 0, 0, []byte("hello"))
+	if err := b.router.HandleDeliver(&smpp.Deliver{SourceAddr: testDest, DestAddr: "123", Body: mo, Payload: []byte("hello")}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case d := <-got:
+		if string(d.Payload) != "hello" {
+			t.Errorf("got %q", d.Payload)
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("no MO")
+	}
+	pd := &PendingDeliver{MSISDN: testDest, PDUBody: receipt(testDest, "123", "x", "DELIVRD", nil), ESMClass: 4}
+	if err := b.router.sendNorth("other", gwID("r"), pd, false, handover, func(bool) {}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-got:
+	case <-time.After(5 * time.Second):
+		t.Error("no receipt")
+	}
+
+	if _, err := bindTo(t, b, "other", func(d *smpp.Deliver) { got <- d }); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bindTo(t, a, "other", func(*smpp.Deliver) {}); err == nil {
+		t.Error("a third session with max_binds 2")
+	}
+	waitUntil(t, "half of the rate", func() bool { return a.srv.partOfTPS("other", 10) == 5 && b.srv.partOfTPS("other", 10) == 5 })
+	// Another client sends to the number, at the other instance.
+	b.submit(t, testDest)
+	waitUntil(t, "the client of the number", func() bool { return a.router.clientOf(testDest) == "engine" })
+	waitUntil(t, "it is forgotten", func() bool { _, ok := a.router.msisdnAffinity.Get(testDest); return !ok })
+
+	if n := b.srv.Kick("other"); n != 2 {
+		t.Errorf("%d sessions closed", n)
+	}
+	waitUntil(t, "no session left", func() bool { return a.srv.GetConnection("other") == nil && b.srv.GetConnection("other") == nil })
+	waitUntil(t, "no place taken", func() bool { return countRows(t, a.router.store, "leases WHERE name = 'client:other'") == 0 })
+	if a.srv.GetConnection("engine") == nil {
+		t.Error("another client was closed too")
+	}
+}
+
+// An MO of a client that has left the other instance waits for it for the grace.
+func TestInstances_Grace(t *testing.T) {
+	a, b := twoGateways(t, startDeliveringSMSC(t), SouthboundPoolConfig{Connections: 2})
+	testAccounts(t, a.router.store, "other:secret")
+	c, err := bindTo(t, a, "other", func(*smpp.Deliver) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, "the session", func() bool { return b.srv.receivesElsewhere("other") })
+	if b.router.mayGoToAny("other") {
+		t.Error("its MO go to any client although it is there")
+	}
+	_ = c.Close()
+	waitUntil(t, "the end of the session", func() bool { return !b.srv.receivesElsewhere("other") })
+	if b.router.mayGoToAny("other") {
+		t.Error("its MO go to any client at once")
+	}
+}
+
+// What is changed at one instance holds at the other.
+func TestInstances_Settings(t *testing.T) {
+	several(t)
+	url := pgtest.URL(t)
+	type instance struct {
+		r       *Router
+		rc      *RouteConfigStore
+		pm      *PoolManager
+		filters *Filters
+		set     *SettingsStore
+	}
+	start := func(name string) *instance {
+		store := openStoreAs(t, url, name, testLogger(t))
+		i := &instance{r: NewRouter(store, newTestMetrics(), Config{}, store.logger)}
+		box, err := NewSecretBox(make([]byte, 32))
+		if err != nil {
+			t.Fatal(err)
+		}
+		i.rc = NewRouteConfigStore(store, box)
+		i.r.SetRouteConfig(i.rc)
+		i.pm = NewPoolManager(i.r.HandleDeliver, store.logger)
+		i.r.SetPoolManager(i.pm)
+		t.Cleanup(i.pm.Close)
+		i.r.SetMTRoutes(nil)
+		i.r.SetMORoutes(nil)
+
+		if i.filters, err = NewFilters(store); err != nil {
+			t.Fatal(err)
+		}
+		if i.set, err = NewSettingsStore(store); err != nil {
+			t.Fatal(err)
+		}
+		if err := i.r.RecoverDeliveries(); err != nil {
+			t.Fatal(err)
+		}
+		return i
+	}
+	a, b := start("a"), start("b")
+	pool := func(window int) *SouthboundPoolConfig {
+		sc := startDeliveringSMSC(t)
+		return &SouthboundPoolConfig{Name: "sb", Host: "127.0.0.1", Port: sc.ln.Addr().(*net.TCPAddr).Port, SystemID: "gw", Password: "pw", Connections: 2, WindowSize: window}
+	}
+	cfg := pool(5)
+	change := func(f func() error) {
+		t.Helper()
+		a.r.store.settingsMu.RLock()
+		defer a.r.store.settingsMu.RUnlock()
+		if err := f(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	change(func() error {
+		if err := a.pm.Add(t.Context(), cfg); err != nil {
+			return err
+		}
+		return a.rc.SavePoolConfig(cfg)
+	})
+	change(func() error { return a.rc.SaveMTRoute(&MTRoute{Prefix: "49", Pools: []RoutePool{{Name: "sb"}}}) })
+	change(func() error { _, err := a.filters.AddNumbers([]string{"123"}, "", ""); return err })
+	change(func() error { return a.set.Put(Settings{CDRRetentionDays: 7, CDRChargeOn: CDRSubmit}) })
+	change(func() error { return a.r.store.SetPaused("x", true) })
+	waitUntil(t, "the settings", func() bool {
+		return b.pm.Health("sb").Healthy && len(b.r.mtRoutes.ListRoutes()) == 1 && b.filters.Blocked("123") &&
+			b.set.Get().CDRRetentionDays == 7 && b.r.store.Paused("x")
+	})
+	sub, _ := b.pm.GetSubmitter("sb")
+	change(func() error { _, err := a.filters.RemoveNumbers([]string{"123"}); return err })
+	waitUntil(t, "the filter", func() bool { return !b.filters.Blocked("123") })
+	if now, _ := b.pm.GetSubmitter("sb"); now != sub {
+		t.Error("the pool was connected again although it did not change")
+	}
+	change(func() error { c := pool(7); _ = a.pm.Replace(t.Context(), c); return a.rc.SavePoolConfig(c) })
+	waitUntil(t, "the changed pool", func() bool { return b.pm.GetConfig("sb").WindowSize == 7 })
+	change(func() error { _ = a.pm.Remove("sb"); return a.rc.DeletePoolConfig("sb") })
+	waitUntil(t, "no pool", func() bool { return b.pm.GetConfig("sb") == nil })
+	waitUntil(t, "no lease left", func() bool { return countRows(t, a.r.store, "leases WHERE name LIKE 'pool:%'") == 0 })
+}
+
+// The receipt of a message can come to an instance that did not send it, before
+// the answer is stored.
+func TestInstances_ReceiptElsewhere(t *testing.T) {
+	a, b := twoGateways(t, startDeliveringSMSC(t), SouthboundPoolConfig{Connections: 2})
+	p := &PendingSubmit{GwMsgID: gwID("m"), ConnID: "engine", MSISDN: testDest, SourceAddr: "OTA", RawBody: []byte("x")}
+	storeDelivery(t, a.router.store, &PendingSubmit{GwMsgID: p.GwMsgID, ConnID: p.ConnID, MSISDN: p.MSISDN, SourceAddr: p.SourceAddr, RawBody: p.RawBody, Sent: true})
+	d := &smpp.Deliver{SourceAddr: testDest, DestAddr: "OTA", ESMClass: 0x04, Body: receipt(testDest, "OTA", "S-1", "DELIVRD", nil),
+		Payload: []byte("id:S-1 sub:001 dlvrd:001 submit date:2612080900 done date:2612080900 stat:DELIVRD err:000 text:")}
+	if err := b.router.HandleDeliver(d); err != nil {
+		t.Fatal(err)
+	}
+	p.Sent, p.SmscMsgID = true, "S-1"
+	a.router.store.Answered(p, func() {})
+	if got := b.collect(1, 5*time.Second); got[p.GwMsgID] == nil {
+		t.Errorf("got %v", got)
 	}
 }
 

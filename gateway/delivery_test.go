@@ -183,9 +183,6 @@ func poolGateway(t *testing.T, sc *deliveringSMSC, pool SouthboundPoolConfig, cf
 			}
 			t.Cleanup(pm.Close)
 			r.SetMTRoutes([]*MTRoute{{Prefix: "*", Strategy: "failover", Pools: []RoutePool{{Name: "sb"}}}})
-			if err := r.RecoverDeliveries(); err != nil {
-				t.Fatal(err)
-			}
 			go r.RunSubmitRetryLoop(ctx, 50*time.Millisecond)
 		})
 }
