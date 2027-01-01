@@ -74,7 +74,7 @@ type MessageStore struct {
 	revision     int64 // of the settings, as far as it was looked at
 	ownChanges   map[int64]bool
 	readers      []func() error // settings_follow.go
-	readAgain    bool
+	readAgain    atomic.Int64   // when settings are to be read again, 0: not
 	// settingsMu is held for writing while the settings are read again, and for
 	// reading while the admin API changes some: first in the store, then in memory.
 	settingsMu sync.RWMutex

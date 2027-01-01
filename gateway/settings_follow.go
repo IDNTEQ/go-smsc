@@ -19,16 +19,21 @@ func (s *MessageStore) onSettings(read func() error) {
 	s.readers = append(s.readers, read)
 }
 
+// readAgainAfter is the wait after settings could not be read.
+var readAgainAfter = 5 * time.Second
+
+func now() int64 { return time.Now().UnixNano() }
+
 // followSettings reads the settings again if another instance changed them. It
 // does not wait: a change that is being made here comes first.
 func (s *MessageStore) followSettings(v *view) {
 	if s.settingsChanged(v.revision) {
-		s.readAgain = true
+		s.readAgain.Store(now())
 	}
-	if !s.readAgain || !s.settingsMu.TryLock() {
+	if at := s.readAgain.Load(); at == 0 || at > now() || !s.settingsMu.TryLock() {
 		return
 	}
-	s.readAgain = false
+	s.readAgain.Store(0)
 	s.changeMu.Lock()
 	readers := slices.Clone(s.readers)
 	s.changeMu.Unlock()
@@ -36,7 +41,8 @@ func (s *MessageStore) followSettings(v *view) {
 		defer s.settingsMu.Unlock()
 		for _, read := range readers {
 			if err := read(); err != nil {
-				s.logger.Error("cannot read settings that another instance changed", zap.Error(err))
+				s.logger.Error("cannot read settings that another instance changed: trying again", zap.Error(err))
+				s.readAgain.Store(now() + int64(readAgainAfter))
 			}
 		}
 		s.logger.Info("settings changed by another instance")

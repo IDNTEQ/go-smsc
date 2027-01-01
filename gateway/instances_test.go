@@ -1,11 +1,13 @@
 package gateway
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -507,5 +509,48 @@ func TestInstances_OneAfterTheOther(t *testing.T) {
 				t.Errorf("%s: the next message after %s", dest, d)
 			}
 		}
+	}
+}
+
+// Settings that could not be read are read again without another change.
+func TestInstances_SettingsReadAgain(t *testing.T) {
+	old := readAgainAfter
+	readAgainAfter = 100 * time.Millisecond
+	t.Cleanup(func() { readAgainAfter = old })
+	a, b := twoStores(t)
+	var reads atomic.Int32
+	b.watch(storeHooks{taken: func([]*PendingSubmit) {}, look: b.followSettings})
+	b.onSettings(func() error {
+		if reads.Add(1) == 1 {
+			return errors.New("the database is away")
+		}
+		return nil
+	})
+	if err := a.SetPaused("x", true); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, "the second try", func() bool { return reads.Load() == 2 })
+	time.Sleep(5 * readAgainAfter)
+	if n := reads.Load(); n != 2 {
+		t.Errorf("read %d times", n)
+	}
+}
+
+// A lower max_binds counts the sessions that are there, whatever their place.
+func TestInstances_LowerMaxBinds(t *testing.T) {
+	s := openTestStore(t)
+	for range 4 {
+		if _, err := s.takePlace("client:x", true, 4); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.free(t.Context(), "client:x", 0, 1); err != nil {
+		t.Fatal(err)
+	}
+	if slot, err := s.takePlace("client:x", true, 2); err != nil || slot != -1 {
+		t.Errorf("place %d, %v", slot, err)
+	}
+	if slot, err := s.takePlace("client:x", true, 3); err != nil || slot != 0 {
+		t.Errorf("place %d, %v", slot, err)
 	}
 }

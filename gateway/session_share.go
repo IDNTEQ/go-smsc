@@ -30,13 +30,15 @@ type otherSessions struct {
 
 var errTooManyBinds = errors.New("too many binds")
 
-// takePlace takes the first free slot below n, -1 if there is none.
+// takePlace takes the first free slot below n, -1 if n are taken. After a change
+// of n some of these can be above it.
 func (s *MessageStore) takePlace(name string, up bool, n int) (int, error) {
 	ctx, cancel := s.query()
 	defer cancel()
 	for {
 		rows, err := s.db.Query(ctx, `INSERT INTO leases (name, slot, owner, up)
-			SELECT $1, n, $2, $3 FROM generate_series(0, $4::int - 1) AS n WHERE NOT EXISTS (SELECT FROM leases WHERE name = $1 AND slot = n) ORDER BY n LIMIT 1
+			SELECT $1, n, $2, $3 FROM generate_series(0, $4::int - 1) AS n WHERE NOT EXISTS (SELECT FROM leases WHERE name = $1 AND slot = n)
+				AND (SELECT count(*) FROM leases WHERE name = $1) < $4 ORDER BY n LIMIT 1
 			ON CONFLICT DO NOTHING RETURNING slot`, name, s.id, up, n)
 		if err != nil {
 			return 0, err
@@ -50,7 +52,7 @@ func (s *MessageStore) takePlace(name string, up bool, n int) (int, error) {
 		}
 		// None is free, or another instance was faster.
 		var used int
-		if err := s.db.QueryRow(ctx, "SELECT count(*) FROM leases WHERE name = $1 AND slot < $2", name, n).Scan(&used); err != nil {
+		if err := s.db.QueryRow(ctx, "SELECT count(*) FROM leases WHERE name = $1", name).Scan(&used); err != nil {
 			return 0, err
 		}
 		if used >= n {
