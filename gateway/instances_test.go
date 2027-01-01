@@ -260,3 +260,34 @@ func TestInstances_ShareTheRate(t *testing.T) {
 		t.Errorf("42 messages at 20 per second took %s", d)
 	}
 }
+
+// Messages for one handset go out one after the other also when the instance that
+// makes their next attempts has no connection and passes them on.
+func TestInstances_OneAfterTheOther(t *testing.T) {
+	const takes = 150 * time.Millisecond
+	sc := startDeliveringSMSC(t)
+	sc.parallel = true
+	a, _ := twoGateways(t, sc, SouthboundPoolConfig{Connections: 1, ResponseAfterDelivery: true})
+	var list []*PendingSubmit
+	for i := range 6 { // so that some are in the groups of each
+		dest := fmt.Sprint("9991000", i)
+		sc.mu.Lock()
+		sc.plans[dest] = []answer{{wait: takes}}
+		sc.mu.Unlock()
+		for k := range 3 {
+			list = append(list, &PendingSubmit{GwMsgID: gwID(fmt.Sprint(i, k)), ConnID: "engine", MSISDN: dest, SourceAddr: "OTA", RawBody: submitBody("OTA", 0, 0, dest, 0, 0, 0, 1, []byte("x")),
+				EnqueuedAt: time.Now(), RetryCount: 1, NextAttempt: time.Now(), Deadline: time.Now().Add(time.Hour)})
+		}
+	}
+	storeWaiting(t, a.router.store, list...)
+	for i := range 6 {
+		dest := fmt.Sprint("9991000", i)
+		waitUntil(t, "three messages", func() bool { return len(sc.submits(dest)) == 3 })
+		got := sc.submits(dest)
+		for k := range 2 {
+			if d := got[k+1].at.Sub(got[k].at); d < takes {
+				t.Errorf("%s: the next message after %s", dest, d)
+			}
+		}
+	}
+}

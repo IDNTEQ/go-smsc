@@ -377,7 +377,12 @@ func (r *Router) fillLanes(ctx context.Context) {
 				r.logger.Warn("cannot read the messages waiting for a next hop", zap.String("pool", name), zap.Error(err))
 				break
 			}
+			var again []*PendingSubmit
 			for _, p := range list {
+				if !p.Deadline.IsZero() && !p.NextAttempt.IsZero() {
+					again = append(again, p) // one after the other for each handset
+					continue
+				}
 				if t := (forwardTask{msg: p}); l == nil || !l.put(t) {
 					select {
 					case r.forwardCh <- t:
@@ -386,6 +391,7 @@ func (r *Router) fillLanes(ctx context.Context) {
 					}
 				}
 			}
+			r.retryHeld(again)
 			if len(list) < room {
 				break
 			}

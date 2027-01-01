@@ -43,7 +43,7 @@ const (
 	unroutedDelay = 30 * time.Second
 	// alertSpread is the time over which messages are spread after an alert.
 	alertSpread = 10 * time.Second
-	// busyDelay is the wait when the previous retries for a handset still run.
+	// busyDelay is the wait when too many handsets of a pool are being retried.
 	busyDelay = 15 * time.Second
 	// minRetrying is how many handsets can always be retried at the same time.
 	minRetrying = 64
@@ -467,8 +467,9 @@ func (r *Router) releaseHeld(msisdn string) int {
 // handset is a handset that messages are being delivered to.
 type handset struct {
 	attempts int
-	retrying bool      // retryHeld works on its messages
-	alertAt  time.Time // last alert
+	retrying bool             // retryHeld works on its messages
+	due      []*PendingSubmit // the next of them
+	alertAt  time.Time        // last alert
 }
 
 // handsetLocked returns the state of a handset. The caller holds stateMu.
@@ -632,7 +633,8 @@ func (r *Router) keepHeld(p *PendingSubmit, why *noWay) *DeliveryPolicy {
 
 // retryHeld runs the due messages in the background: a delivery can take
 // minutes. Messages to one handset go one after the other, because it takes
-// one at a time. What cannot start now goes back into the queue.
+// one at a time. What cannot start now, because too many handsets of the pool
+// are being sent to, goes back into the queue.
 func (r *Router) retryHeld(due []*PendingSubmit) {
 	perHandset := map[string][]*PendingSubmit{}
 	for _, p := range due {
@@ -641,16 +643,19 @@ func (r *Router) retryHeld(due []*PendingSubmit) {
 	}
 	for msisdn, list := range perHandset {
 		pool := list[0].Pool // of the last attempt
-		if !r.startRetrying(msisdn, pool) {
+		start, room := r.startRetrying(msisdn, pool, list)
+		if !room {
 			for _, p := range list {
 				p.NextAttempt = time.Now().Add(busyDelay + rand.N(busyDelay))
 				r.waitSoon(p, func(err error) { r.sendUndelivered(p, err.Error()) })
 			}
 			continue
 		}
+		if !start {
+			continue
+		}
 		go func() {
-			defer r.stopRetrying(msisdn, pool)
-			for _, p := range list {
+			for p := r.nextRetry(msisdn, pool); p != nil; p = r.nextRetry(msisdn, pool) {
 				if !r.beginDelivery() {
 					return // still recorded as active, RecoverDeliveries takes it up
 				}
@@ -663,9 +668,10 @@ func (r *Router) retryHeld(due []*PendingSubmit) {
 	}
 }
 
-// startRetrying returns false if the handset's messages are already being
-// retried or too many handsets of the pool are.
-func (r *Router) startRetrying(msisdn, pool string) bool {
+// startRetrying adds messages to those of their handset. start: nobody works on
+// that handset yet, so the caller must. room is false if too many handsets of the
+// pool are being worked on.
+func (r *Router) startRetrying(msisdn, pool string, list []*PendingSubmit) (start, room bool) {
 	limit := minRetrying
 	if l := r.lane(pool); l != nil {
 		limit = max(limit, l.slots)
@@ -673,27 +679,39 @@ func (r *Router) startRetrying(msisdn, pool string) bool {
 	r.stateMu.Lock()
 	defer r.stateMu.Unlock()
 	h := r.handsetLocked(msisdn)
-	if h.retrying || r.retrying[pool] >= limit {
-		r.dropHandsetLocked(msisdn, h)
-		return false
+	if h.retrying {
+		h.due = append(h.due, list...)
+		return false, true
 	}
-	h.retrying = true
+	if r.retrying[pool] >= limit {
+		r.dropHandsetLocked(msisdn, h)
+		return false, false
+	}
+	h.retrying, h.due = true, list
 	if r.retrying == nil {
 		r.retrying = map[string]int{}
 	}
 	r.retrying[pool]++
-	return true
+	return true, true
 }
 
-func (r *Router) stopRetrying(msisdn, pool string) {
+// nextRetry returns the next message for a handset, or nil and ends the work on
+// it.
+func (r *Router) nextRetry(msisdn, pool string) *PendingSubmit {
 	r.stateMu.Lock()
 	defer r.stateMu.Unlock()
 	h := r.handsetLocked(msisdn)
+	if len(h.due) > 0 {
+		p := h.due[0]
+		h.due = h.due[1:]
+		return p
+	}
 	h.retrying = false
 	if r.retrying[pool]--; r.retrying[pool] == 0 {
 		delete(r.retrying, pool)
 	}
 	r.dropHandsetLocked(msisdn, h)
+	return nil
 }
 
 // retryingNumbers returns the handsets whose messages retryHeld works on.
