@@ -29,6 +29,9 @@ type Config struct {
 	MOPayload      []byte  // payload sent as MO/PoR when enabled
 }
 
+// noCongestion is the congestion_state 0: the mock SMSC takes what comes.
+var noCongestion = smpp.TLVSet{smpp.TagCongestionState: {0}}.Encode()
+
 // Server is a mock SMSC that accepts SMPP connections and simulates DLR responses.
 type Server struct {
 	config   Config
@@ -296,7 +299,7 @@ func (s *Server) handleConnection(conn net.Conn) {
 				CommandID:      smpp.CmdSubmitSMResp,
 				CommandStatus:  smpp.StatusOK,
 				SequenceNumber: pdu.SequenceNumber,
-				Body:           respBody,
+				Body:           append(respBody, noCongestion...),
 			}
 			success := rand.Float64() < s.config.DLRSuccessRate
 			if s.config.RespDelayMs > 0 {
@@ -341,6 +344,7 @@ func (s *Server) handleConnection(conn net.Conn) {
 				CommandID:      smpp.CmdEnquireLinkResp,
 				CommandStatus:  smpp.StatusOK,
 				SequenceNumber: pdu.SequenceNumber,
+				Body:           noCongestion,
 			}
 			if err := s.writePDU(conn, resp); err != nil {
 				s.logger.Error("failed to send enquire_link_resp", zap.Error(err))
@@ -375,15 +379,15 @@ func (s *Server) handleConnection(conn net.Conn) {
 				_ = s.writePDU(conn, resp)
 				continue
 			}
-			// Return a canned OK response with minimal body:
-			// message_id (C-string) + final_date (C-string) + message_state + error_code
+			// A message the mock SMSC took is on its way until its receipt, which
+			// this does not look up.
 			msgID, _ := smpp.ReadCString(pdu.Body, 0)
 			var qBody bytes.Buffer
 			qBody.WriteString(msgID)
-			qBody.WriteByte(0x00)                   // null terminator for message_id
-			qBody.WriteByte(0x00)                   // final_date (empty C-string)
-			qBody.WriteByte(smpp.MsgStateDelivered) // message_state
-			qBody.WriteByte(0x00)                   // error_code
+			qBody.WriteByte(0x00)                 // null terminator for message_id
+			qBody.WriteByte(0x00)                 // final_date (empty C-string)
+			qBody.WriteByte(smpp.MsgStateEnRoute) // message_state
+			qBody.WriteByte(0x00)                 // error_code
 			resp := &smpp.PDU{
 				CommandID:      smpp.CmdQuerySMResp,
 				CommandStatus:  smpp.StatusOK,

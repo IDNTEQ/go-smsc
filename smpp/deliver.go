@@ -313,6 +313,12 @@ func ValidityEnd(body []byte, now time.Time) (time.Time, bool) {
 	return parseTime(v, now)
 }
 
+// FormatTime writes t as an absolute SMPP time in UTC.
+func FormatTime(t time.Time) string {
+	t = t.UTC()
+	return t.Format("060102150405") + strconv.Itoa(t.Nanosecond()/1e8) + "00+"
+}
+
 // parseTime reads an SMPP time "YYMMDDhhmmsstnnp" (3.4 section 7.1.1): relative
 // to now if p is R, else absolute at nn quarter hours from UTC.
 func parseTime(v string, now time.Time) (time.Time, bool) {

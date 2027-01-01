@@ -217,7 +217,7 @@ func TestThrottledMessageKeepsItsRetries(t *testing.T) {
 	go r.RunSubmitRetryLoop(ctx, 20*time.Millisecond)
 	r.StartForwardWorkers(1)
 	forward(t, r, 1)
-	waitUntil(t, "the message to wait", func() bool { return r.store.SubmitQueues()[queueRetry] == 1 })
+	waitUntil(t, "the message to wait", func() bool { return r.store.SubmitQueues()[queueReady] == 1 })
 	waitUntil(t, "the second attempt", func() bool { return r.totalForwarded.Load() == 1 })
 }
 

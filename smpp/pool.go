@@ -552,6 +552,67 @@ func (p *Pool) Stats() PoolStats {
 		WindowWaits: p.stats.windowWaits.Load(), RateWaits: p.stats.rateWaits.Load()}
 }
 
+// Congestion returns the highest congestion_state that a bound connection got
+// last, and when the oldest of them came. It is NoCongestionState if the SMSC
+// does not report it on one of them, or nothing is known yet (zero time).
+func (p *Pool) Congestion() (state int, at time.Time) {
+	p.mu.RLock()
+	conns := p.conns
+	p.mu.RUnlock()
+	state, none := NoCongestionState, false
+	for _, c := range conns {
+		if !c.client.IsBound() {
+			continue
+		}
+		v, t := c.client.Congestion()
+		if t.IsZero() {
+			return NoCongestionState, t
+		}
+		none = none || v == NoCongestionState
+		if state = max(state, v); at.IsZero() || t.Before(at) {
+			at = t
+		}
+	}
+	if none {
+		state = NoCongestionState
+	}
+	return state, at
+}
+
+// EnquireLink sends an enquire_link on every bound connection and waits for the
+// answers (see Client.EnquireLink for timeout). They bring the congestion_state.
+func (p *Pool) EnquireLink(timeout time.Duration) {
+	p.mu.RLock()
+	conns := p.conns
+	p.mu.RUnlock()
+	var wg sync.WaitGroup
+	for _, c := range conns {
+		if c.client.IsBound() {
+			wg.Go(func() { _ = c.client.EnquireLink(timeout) })
+		}
+	}
+	wg.Wait()
+}
+
+// QuerySM asks the SMSC on a bound connection where a message is that was sent
+// from the source address of the pool (Submit).
+func (p *Pool) QuerySM(messageID string) (*QuerySMResponse, error) {
+	return p.QuerySMFrom(messageID, p.config.SourceAddr, p.config.SourceAddrTON, p.config.SourceAddrNPI)
+}
+
+// QuerySMFrom is QuerySM for a message with another source address (SubmitRaw).
+func (p *Pool) QuerySMFrom(messageID, sourceAddr string, sourceTON, sourceNPI byte) (*QuerySMResponse, error) {
+	p.mu.RLock()
+	conns := p.conns
+	p.mu.RUnlock()
+	for _, c := range conns {
+		if c.client.IsBound() {
+			return c.client.QuerySM(messageID, sourceAddr, sourceTON, sourceNPI)
+		}
+	}
+	return nil, ErrNotBound
+}
+
 // StopSending makes every submit that is not on the wire yet fail, also those
 // that wait for room in a window or for their turn under MaxTPS. Those sent still get their responses.
 func (p *Pool) StopSending() { p.noMore() }

@@ -97,6 +97,7 @@ func (r *Router) submitSouth(sub Submitter, p *PendingSubmit, body []byte) (*smp
 	// Stored as sent only when it is its turn: a crash while it waits for
 	// room in the window leaves no doubt about it.
 	p.kept = false
+	p.first = false
 	_, waits := sub.(reserver)
 	dev, keeps := sub.(deviceSubmitter)
 	if keeps = keeps && r.store != nil; !waits && !keeps {
@@ -132,12 +133,32 @@ func (r *Router) submitSouth(sub Submitter, p *PendingSubmit, body []byte) (*smp
 	default:
 		resp, err = sub.SubmitRaw(body)
 	}
+	if r.store != nil && notTaken(resp, err) {
+		r.store.notTaken(p)
+	}
 	if err == nil && resp.Error == nil {
 		r.early.mu.Lock()
 		r.early.recording[resp.MessageID] = struct{}{}
 		r.early.mu.Unlock()
 	}
 	return resp, path, release, err
+}
+
+// notTaken reports that the next hop provably has no more to do with a message:
+// it never got it, does not serve the number, or refused it as one too many.
+func notTaken(resp *smpp.SubmitResponse, err error) bool {
+	if err != nil {
+		return errors.Is(err, smpp.ErrNotBound)
+	}
+	if resp == nil || resp.Error == nil {
+		return false
+	}
+	var ns *notServedError
+	if errors.As(resp.Error, &ns) {
+		return true
+	}
+	result, _ := deliveryOutcome(resp, nil)
+	return result == outcomeThrottled
 }
 
 // keepMT stores what the device gateway does with a message.

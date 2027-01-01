@@ -21,6 +21,15 @@
 - Library: `smpp.Pool` has `ConnectShare`, `SetShare` and `Drop`, for programs that share the connections and the rate of a pool.
 - Library: `NewMessageStore` takes a context, the database URL and the instance name; `Config.DataDir`, `SecretKey` and `SecretKeyPath` are gone, `Config.SecretBox` is new.
 
+### Load signal
+
+- Clients that bind with SMPP 5.0 get `congestion_state` in `submit_sm_resp` and `enquire_link_resp`: 90 means that a message waits 3 seconds
+  for its first attempt. `query_sm` is answered, it was refused before. Metrics `smscgw_account_unsent` and
+  `smscgw_account_congestion_state` ([docs/load-signal.md](docs/load-signal.md)).
+- Messages that a pool refused as one too many, or whose pool is down, are in the queue `ready` and no longer in `retry`: no next hop has had them.
+- Library: `Congestion` and `EnquireLink` of `smpp.Client` and `smpp.Pool`, `Pool.QuerySM`, vendor parameters in `QuerySMResponse.TLVs`, and a
+  refused operation is a `*smpp.StatusError`.
+
 ### Stopping
 
 - A stop waits up to 60 s (`GW_DRAIN_TIMEOUT_SEC`, was 10) for messages that are with a next hop, for REST and retried ones

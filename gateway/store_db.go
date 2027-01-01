@@ -307,7 +307,7 @@ func removeGone(ctx context.Context, tx pgx.Tx, where string, args ...any) error
 func (s *MessageStore) takeOver(ctx context.Context, tx pgx.Tx) ([]*PendingSubmit, error) {
 	const gone = " owner IS NOT NULL AND owner NOT IN (SELECT id FROM instances)"
 	for _, sql := range []string{
-		"UPDATE messages SET owner = NULL, waits = true, held = false, lane = '', queue = 0, due = now() WHERE state = 0 AND final IS NULL AND" + gone,
+		"UPDATE messages SET owner = NULL, waits = true, held = false, lane = '', due = now() WHERE state = 0 AND final IS NULL AND" + gone,
 		"UPDATE to_clients SET owner = NULL WHERE" + gone,
 		"UPDATE to_http SET owner = NULL WHERE" + gone,
 	} {
