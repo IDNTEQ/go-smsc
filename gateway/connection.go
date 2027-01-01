@@ -54,7 +54,7 @@ type Connection struct {
 	// Per-connection config (nil if using global auth).
 	connConfig *ConnectionConfig
 
-	slot     int       // of the client's sessions at all instances, -1 without a store
+	lease    int64     // its place among the sessions of the client at all instances, 0 without a store
 	admitted time.Time // when it was one of them (Server.admit)
 }
 

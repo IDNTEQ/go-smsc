@@ -1,7 +1,6 @@
 package gateway
 
 import (
-	"context"
 	"errors"
 	"slices"
 	"strings"
@@ -30,25 +29,25 @@ type otherSessions struct {
 
 var errTooManyBinds = errors.New("too many binds")
 
-// takePlace takes the first free slot below n, -1 if n are taken. After a change
-// of n some of these can be above it.
-func (s *MessageStore) takePlace(name string, up bool, n int) (int, error) {
+// takePlace takes the first free slot below n and returns the number of the
+// lease, 0 if n are taken. After a change of n some of these can be above it.
+func (s *MessageStore) takePlace(name string, up bool, n int) (int64, error) {
 	ctx, cancel := s.query()
 	defer cancel()
 	for {
 		rows, err := s.db.Query(ctx, `INSERT INTO leases (name, slot, owner, up)
-			SELECT $1, n, $2, $3 FROM generate_series(0, $4::int - 1) AS n WHERE NOT EXISTS (SELECT FROM leases WHERE name = $1 AND slot = n)
-				AND (SELECT count(*) FROM leases WHERE name = $1) < $4 ORDER BY n LIMIT 1
-			ON CONFLICT DO NOTHING RETURNING slot`, name, s.id, up, n)
+			SELECT $1, free, $2, $3 FROM generate_series(0, $4::int - 1) AS free WHERE NOT EXISTS (SELECT FROM leases WHERE name = $1 AND slot = free)
+				AND (SELECT count(*) FROM leases WHERE name = $1) < $4 ORDER BY free LIMIT 1
+			ON CONFLICT DO NOTHING RETURNING leases.n`, name, s.id, up, n)
 		if err != nil {
 			return 0, err
 		}
-		slots, err := pgx.CollectRows(rows, pgx.RowTo[int])
+		got, err := pgx.CollectRows(rows, pgx.RowTo[int64])
 		if err != nil {
 			return 0, err
 		}
-		if len(slots) == 1 {
-			return slots[0], nil
+		if len(got) == 1 {
+			return got[0], nil
 		}
 		// None is free, or another instance was faster.
 		var used int
@@ -56,9 +55,18 @@ func (s *MessageStore) takePlace(name string, up bool, n int) (int, error) {
 			return 0, err
 		}
 		if used >= n {
-			return -1, nil
+			return 0, nil
 		}
 	}
+}
+
+// freePlaces gives leases of takePlace back. Not by their slots: another session
+// can have one of these by now.
+func (s *MessageStore) freePlaces(name string, n ...int64) error {
+	ctx, cancel := s.query()
+	defer cancel()
+	_, err := s.db.Exec(ctx, "DELETE FROM leases WHERE name = $1 AND n = ANY($2::bigint[]) AND owner = $3", name, n, s.id)
+	return err
 }
 
 // freeOthers removes the slots that other instances have, and returns how many.
@@ -79,7 +87,7 @@ func (s *Server) store() *MessageStore {
 
 // takeSlot counts a session against max_binds, at all instances.
 func (s *Server) takeSlot(c *Connection) error {
-	c.slot = -1
+	c.lease = 0
 	store := s.store()
 	if store == nil {
 		return nil
@@ -88,14 +96,14 @@ func (s *Server) takeSlot(c *Connection) error {
 	if n <= 0 {
 		n = anySlots
 	}
-	slot, err := store.takePlace(clientLease+c.SystemID, c.BindMode != smpp.BindTransmitter, n)
+	lease, err := store.takePlace(clientLease+c.SystemID, c.BindMode != smpp.BindTransmitter, n)
 	if err != nil {
 		return err
 	}
-	if slot < 0 {
+	if lease == 0 {
 		return errTooManyBinds
 	}
-	c.slot = slot
+	c.lease = lease
 	return nil
 }
 
@@ -103,12 +111,10 @@ func (s *Server) takeSlot(c *Connection) error {
 // not answer, look does it later.
 func (s *Server) freeSlot(c *Connection) {
 	store := s.store()
-	if store == nil || c.slot < 0 {
+	if store == nil || c.lease == 0 {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), queryTimeout)
-	defer cancel()
-	if err := store.free(ctx, clientLease+c.ID, c.slot); err != nil {
+	if err := store.freePlaces(clientLease+c.ID, c.lease); err != nil {
 		s.logger.Debug("cannot give back the place of a session", zap.String("conn_id", c.ID), zap.Error(err))
 	}
 }
@@ -117,7 +123,7 @@ func (s *Server) freeSlot(c *Connection) {
 func (s *Server) look(v *view) {
 	store := s.store()
 	others := map[string]otherSessions{}
-	mine := map[string][]int{}
+	mine := map[string][]int64{}
 	for name, list := range v.leases {
 		id, ok := strings.CutPrefix(name, clientLease)
 		if !ok {
@@ -125,7 +131,7 @@ func (s *Server) look(v *view) {
 		}
 		for _, l := range list {
 			if l.owner == store.id {
-				mine[id] = append(mine[id], l.slot)
+				mine[id] = append(mine[id], l.n)
 				continue
 			}
 			o := others[id]
@@ -150,15 +156,15 @@ func (s *Server) look(v *view) {
 		}
 	}
 	for c := range s.sessions() {
-		i := slices.Index(mine[c.ID], c.slot)
+		i := slices.Index(mine[c.ID], c.lease)
 		switch {
 		case i >= 0:
 			mine[c.ID] = slices.Delete(mine[c.ID], i, i+1)
-		case c.slot >= 0 && c.admitted.Before(v.at):
+		case c.lease != 0 && c.admitted.Before(v.at):
 			closed = append(closed, c)
 		}
 	}
-	// A session that is being admitted has its slot before it is in the list.
+	// A session that is being admitted has its lease before it is in the list.
 	settled := s.admitting == 0 && s.admittedAt.Before(v.at)
 	s.connMu.Unlock()
 
@@ -169,15 +175,13 @@ func (s *Server) look(v *view) {
 	if !settled {
 		return
 	}
-	for id, slots := range mine { // of sessions that are gone
-		if len(slots) == 0 {
+	for id, leases := range mine { // of sessions that are gone
+		if len(leases) == 0 {
 			continue
 		}
-		ctx, cancel := store.query()
-		if err := store.free(ctx, clientLease+id, slots...); err != nil {
+		if err := store.freePlaces(clientLease+id, leases...); err != nil {
 			s.logger.Debug("cannot give back the places of sessions", zap.String("conn_id", id), zap.Error(err))
 		}
-		cancel()
 	}
 }
 
@@ -206,11 +210,9 @@ func (s *Server) partOfTPS(connID string, limit int) int {
 // An MO goes to the client that last sent to its number. Each instance knows
 // that of the submits it got; the database knows it for all of them.
 
-// noteClientOf keeps which client sent to a number last.
+// noteClientOf keeps which client sent to a number last. The store gets it each
+// time: another client can have sent at another instance meanwhile.
 func (r *Router) noteClientOf(msisdn, connID string) {
-	if cur, ok := r.msisdnAffinity.Get(msisdn); ok && cur == connID {
-		return
-	}
 	r.msisdnAffinity.Set(msisdn, connID)
 	if r.store != nil {
 		r.store.SetClientOf(msisdn, connID)

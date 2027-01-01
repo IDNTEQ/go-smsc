@@ -32,6 +32,7 @@ const groupOfNumber = "(hashtext(ltrim(msisdn, '+')) & 255)"
 const leaseNumbers = "numbers"
 
 type lease struct {
+	n     int64 // no other one had this number
 	slot  int
 	owner int32
 	up    bool
@@ -215,10 +216,10 @@ func (s *MessageStore) lookAround(ctx context.Context) error {
 	})
 	b.Queue("SELECT last_value FROM instances_id_seq").QueryRow(func(row pgx.Row) error { return row.Scan(&v.lastID) })
 	b.Queue("SELECT n FROM settings_revision").QueryRow(func(row pgx.Row) error { return row.Scan(&v.revision) })
-	b.Queue("SELECT name, slot, owner, up FROM leases").Query(func(rows pgx.Rows) error {
+	b.Queue("SELECT name, n, slot, owner, up FROM leases").Query(func(rows pgx.Rows) error {
 		var name string
 		var l lease
-		_, err := pgx.ForEachRow(rows, []any{&name, &l.slot, &l.owner, &l.up}, func() error {
+		_, err := pgx.ForEachRow(rows, []any{&name, &l.n, &l.slot, &l.owner, &l.up}, func() error {
 			v.leases[name] = append(v.leases[name], l)
 			return nil
 		})
@@ -366,9 +367,9 @@ func (s *MessageStore) lookAt(ctx context.Context, name string) (*view, error) {
 		_, err := pgx.ForEachRow(rows, []any{&id, &name}, func() error { v.instances[id] = name; return nil })
 		return err
 	})
-	b.Queue("SELECT slot, owner, up FROM leases WHERE name = $1", name).Query(func(rows pgx.Rows) error {
+	b.Queue("SELECT n, slot, owner, up FROM leases WHERE name = $1", name).Query(func(rows pgx.Rows) error {
 		var l lease
-		_, err := pgx.ForEachRow(rows, []any{&l.slot, &l.owner, &l.up}, func() error { v.leases[name] = append(v.leases[name], l); return nil })
+		_, err := pgx.ForEachRow(rows, []any{&l.n, &l.slot, &l.owner, &l.up}, func() error { v.leases[name] = append(v.leases[name], l); return nil })
 		return err
 	})
 	return v, s.db.SendBatch(ctx, b).Close()

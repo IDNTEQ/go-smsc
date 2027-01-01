@@ -272,9 +272,7 @@ func TestStoredMOForAnyClient(t *testing.T) {
 	if took := time.Since(start); took > 8*time.Second { // 30 batches; one each interval is 30 s
 		t.Errorf("6000 MO took %s", took)
 	}
-	if n := g.store.PendingRetryCount(); n > 3000+sessionWindow {
-		t.Errorf("%d stored, want the 3000 receipts", n)
-	}
+	waitUntil(t, "only the 3000 receipts in the store", func() bool { return g.store.PendingRetryCount() == 3000 })
 }
 
 // A session that has missed an answer gets nothing before a sign of life, then

@@ -539,18 +539,47 @@ func TestInstances_SettingsReadAgain(t *testing.T) {
 // A lower max_binds counts the sessions that are there, whatever their place.
 func TestInstances_LowerMaxBinds(t *testing.T) {
 	s := openTestStore(t)
-	for range 4 {
-		if _, err := s.takePlace("client:x", true, 4); err != nil {
+	place := func(n int) int64 {
+		t.Helper()
+		lease, err := s.takePlace("client:x", true, n)
+		if err != nil {
 			t.Fatal(err)
 		}
+		return lease
 	}
-	if err := s.free(t.Context(), "client:x", 0, 1); err != nil {
+	var all []int64
+	for range 4 {
+		all = append(all, place(4))
+	}
+	if err := s.freePlaces("client:x", all[0], all[1]); err != nil {
 		t.Fatal(err)
 	}
-	if slot, err := s.takePlace("client:x", true, 2); err != nil || slot != -1 {
-		t.Errorf("place %d, %v", slot, err)
+	if place(2) != 0 {
+		t.Error("a third session with max_binds 2")
 	}
-	if slot, err := s.takePlace("client:x", true, 3); err != nil || slot != 0 {
-		t.Errorf("place %d, %v", slot, err)
+	again := place(3)
+	if again == 0 {
+		t.Error("no third session with max_binds 3")
+	}
+	// The first session had the same place. Giving that back late is not about this one.
+	if err := s.freePlaces("client:x", all[0]); err != nil {
+		t.Fatal(err)
+	}
+	if place(3) != 0 {
+		t.Error("the place of another session was given back")
+	}
+}
+
+// The last client that sent to a number gets its MO, also if an instance does
+// not know yet that another client sent to it elsewhere.
+func TestInstances_LastClientOfNumber(t *testing.T) {
+	a, b := twoStores(t)
+	ra, rb := &Router{store: a, msisdnAffinity: NewShardMap[string]()}, &Router{store: b, msisdnAffinity: NewShardMap[string]()}
+	for _, step := range []struct {
+		r  *Router
+		id string
+	}{{ra, "x"}, {rb, "y"}, {ra, "x"}} {
+		step.r.noteClientOf("4917", step.id)
+		waitUntil(t, step.id, func() bool { c, err := a.ClientOf("4917"); return err == nil && c == step.id })
 	}
 }
