@@ -302,7 +302,7 @@ func TestStoredMOWaitsForTheGrace(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = c.Close() })
-	if err := store.EnqueueRetry("mo", &PendingDeliver{TargetConnID: "gone", PDUBody: BuildDeliverSMBody("1", "2", 0, []byte("x")), EnqueuedAt: time.Now()}); err != nil {
+	if err := store.EnqueueRetry("mo", &PendingDeliver{TargetConnID: "gone", PDUBody: BuildDeliverSMBody("1", "2", 0, []byte("x")), EnqueuedAt: time.Now()}, false); err != nil {
 		t.Fatal(err)
 	}
 	away := func(since time.Duration) {

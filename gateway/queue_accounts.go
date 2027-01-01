@@ -105,18 +105,44 @@ func (s *MessageStore) AccountQueues() []AccountQueue {
 	return out
 }
 
-// receiptQueues returns how many receipts and MO are stored per account, and how
-// many of them are MO.
-func (s *MessageStore) receiptQueues() (all, mo map[string]int) {
+// receiptQueues returns the accounts for which receipts or MO are stored, and
+// those with MO.
+func (s *MessageStore) receiptQueues() (all, mo map[string]bool) {
+	all, mo = map[string]bool{}, map[string]bool{}
 	s.accounts.mu.Lock()
-	defer s.accounts.mu.Unlock()
-	out := map[string]int{}
 	for acct, c := range s.accounts.counts {
-		if n := c[queueReceipts]; n > 0 {
-			out[acct] = n
+		if c[queueReceipts] > 0 {
+			all[acct] = true
 		}
 	}
-	return out, maps.Clone(s.accounts.mo)
+	for acct := range s.accounts.mo {
+		mo[acct] = true
+	}
+	s.accounts.mu.Unlock()
+	v := s.seen()
+	for _, acct := range v.clients {
+		all[acct] = true
+	}
+	for _, acct := range v.movers {
+		mo[acct] = true
+	}
+	return all, mo
+}
+
+// loadPaused reads which accounts are paused.
+func (s *MessageStore) loadPaused() error {
+	pause := map[string]bool{}
+	err := s.ScanPrefix(pausedPrefix, func(key string, _ []byte) error {
+		pause[strings.TrimPrefix(key, pausedPrefix)] = true
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	s.accounts.mu.Lock()
+	defer s.accounts.mu.Unlock()
+	s.accounts.pause = pause
+	return nil
 }
 
 // Paused reports whether the queue of the account is paused.

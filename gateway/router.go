@@ -234,7 +234,7 @@ func (r *Router) SetServer(s *Server) {
 
 // SetPoolManager sets the next hops the MT routes choose from.
 func (r *Router) SetPoolManager(pm *PoolManager) {
-	r.poolManager = pm
+	r.poolManager, pm.store = pm, r.store
 	pm.onAlert = r.HandleAlert
 	pm.watch(r.openLane, r.closeLane)
 }
@@ -479,6 +479,9 @@ func (r *Router) noSouth(pol *DeliveryPolicy, p *PendingSubmit, why *noWay) {
 // send sends a message to its next hop and handles the result. The raw
 // submit_sm body goes south byte for byte.
 func (r *Router) send(sub Submitter, pol *DeliveryPolicy, p *PendingSubmit) {
+	if r.passOn(p) {
+		return
+	}
 	first := p.RetryCount == 0 && p.NextAttempt.IsZero()
 	if !first {
 		r.metrics.SubmitRetryTotal.Inc()
@@ -692,7 +695,7 @@ func (r *Router) routeReceipt(d *smpp.Deliver, start time.Time, smscID, status s
 	pd := &PendingDeliver{MSISDN: corr.MSISDN, PDUBody: body, ESMClass: esmClass, SourceAddr: sourceAddr, DestAddr: destAddr}
 	if later && r.store != nil {
 		pd.TargetConnID, pd.EnqueuedAt = connID, time.Now()
-		if err = r.keep(corr.GwMsgID, pd); err == nil {
+		if err = r.keep(corr.GwMsgID, pd, false); err == nil {
 			r.metrics.DLRTotal.WithLabelValues(status, "buffered").Inc()
 			r.logReceipt(smscID, status, corr, "buffered")
 		}
@@ -819,6 +822,7 @@ func (r *Router) RunMetricsUpdater(ctx context.Context) {
 				r.metrics.DatabaseUp.Set(up)
 				r.metrics.StoreMessages.Set(float64(r.store.MessageCount()))
 				r.metrics.RetryQueueSize.Set(float64(r.store.PendingRetryCount()))
+				r.metrics.CallbacksWaiting.Set(float64(r.store.WaitingCallbacks()))
 			}
 			if r.poolManager != nil {
 				for _, h := range r.poolManager.AllHealth() {
@@ -1057,6 +1061,8 @@ func (r *Router) drainSubmitRetries(ctx context.Context) bool {
 	}
 	defer r.deliveries.Done()
 
+	r.store.retryMu.Lock()
+	defer r.store.retryMu.Unlock()
 	pending, err := r.store.DrainSubmitRetries(submitRetryBatch)
 	if err != nil {
 		r.logger.Warn("drain submit retries error", zap.Error(err))
@@ -1119,6 +1125,9 @@ func (r *Router) logUnknown(p *PendingSubmit, reason string) {
 func (r *Router) plainElsewhere(p *PendingSubmit, err error) bool {
 	if !r.neverSent(err) {
 		return false
+	}
+	if r.passOn(p) {
+		return true
 	}
 	next, pol, ok := r.nextSouth(p, reasonNotConnected)
 	if ok && (!p.inLane || !r.handOver(p)) {

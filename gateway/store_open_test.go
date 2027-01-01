@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest"
 
@@ -16,14 +17,22 @@ import (
 // openTestStore opens a store in a schema of its own.
 func openTestStore(t testing.TB) *MessageStore {
 	t.Helper()
-	return openStore(t, pgtest.URL(t), zaptest.NewLogger(t, zaptest.Level(zap.InfoLevel)))
+	return openStore(t, pgtest.URL(t), testLogger(t))
 }
 
 // openStore opens the store in the database at url: the second time for a
 // gateway that starts again.
 func openStore(t testing.TB, url string, logger *zap.Logger) *MessageStore {
 	t.Helper()
-	store, err := NewMessageStore(context.Background(), url, "test", logger)
+	return openStoreAs(t, url, "test", logger)
+}
+
+func testLogger(t testing.TB) *zap.Logger { return zaptest.NewLogger(t, zaptest.Level(zap.InfoLevel)) }
+
+// openStoreAs opens the store for the instance with a name.
+func openStoreAs(t testing.TB, url, name string, logger *zap.Logger) *MessageStore {
+	t.Helper()
+	store, err := NewMessageStore(context.Background(), url, name, logger)
 	if err != nil {
 		t.Fatalf("NewMessageStore: %v", err)
 	}
@@ -132,4 +141,34 @@ func logEntry(t testing.TB, s *MessageStore, id string) *MessageLogEntry {
 		t.Fatalf("no log entry %s", id)
 	}
 	return e
+}
+
+// activeDeliveries returns what would be taken over from this gateway and was
+// sent, or still owes its client a receipt.
+func (s *MessageStore) activeDeliveries() ([]*PendingSubmit, error) {
+	rows, err := s.db.Query(context.Background(), "SELECT "+submitColumns+" FROM messages WHERE owner = $1 AND (state = 1 OR final IS NOT NULL OR receipt_due) ORDER BY id", s.id)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, scanSubmit)
+}
+
+// storedDelivers returns receipts and MO that wait for an account.
+func (s *MessageStore) storedDelivers(account string, limit int) ([]*storedDeliver, error) {
+	rows, err := s.db.Query(context.Background(), "SELECT "+deliverColumns+" FROM to_clients WHERE account = $1 ORDER BY key LIMIT $2", account, limit)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, scanDeliver)
+}
+
+// recoverAll is RecoverDeliveries for a store in which the test has put what an
+// instance left behind.
+func (r *Router) recoverAll() error {
+	list, err := r.store.activeDeliveries()
+	if err != nil {
+		return err
+	}
+	r.store.orphans = list
+	return r.RecoverDeliveries()
 }

@@ -159,6 +159,7 @@ type PoolManager struct {
 	ctx     context.Context // ended by Close
 	cancel  context.CancelFunc
 	busy    sync.WaitGroup // connection attempts
+	store   *MessageStore  // with the leases; nil: this instance has every pool for itself
 	retry   time.Duration
 	handler smpp.DeliverHandler
 	logger  *zap.Logger
@@ -253,7 +254,7 @@ func (pm *PoolManager) add(ctx context.Context, cfg *SouthboundPoolConfig, conne
 		return err
 	}
 	defer done()
-	pool, err := pm.connect(ctx, cfg)
+	pool, sh, err := pm.connect(ctx, cfg)
 	pm.mu.Lock()
 	delete(pm.adding, cfg.Name)
 	if err == nil && pm.ctx.Err() != nil {
@@ -263,13 +264,21 @@ func (pm *PoolManager) add(ctx context.Context, cfg *SouthboundPoolConfig, conne
 		if connected != nil {
 			connected()
 		}
-		pm.register(cfg, pool)
+		pm.register(cfg, pool, sh)
 	}
 	pm.mu.Unlock()
 	if err != nil && pool != nil {
-		_ = pool.Close()
+		pm.discard(pool, cfg.Name)
 	}
 	return err
+}
+
+// discard closes a pool that connected after its name was removed or changed.
+func (pm *PoolManager) discard(pool *smpp.Pool, name string) {
+	_ = pool.Close()
+	if pm.GetConfig(name) == nil {
+		pm.giveBack(name)
+	}
 }
 
 // taken reports whether a next hop has the name: a pool, connected or not, or a
@@ -343,7 +352,7 @@ func (pm *PoolManager) keepTrying(ctx context.Context, cfg *SouthboundPoolConfig
 			return
 		case <-t.C:
 		}
-		pool, err := pm.connect(ctx, cfg)
+		pool, sh, err := pm.connect(ctx, cfg)
 		if err != nil {
 			continue // the pool logged why
 		}
@@ -353,11 +362,11 @@ func (pm *PoolManager) keepTrying(ctx context.Context, cfg *SouthboundPoolConfig
 			if connected != nil {
 				connected()
 			}
-			pm.register(cfg, pool)
+			pm.register(cfg, pool, sh)
 		}
 		pm.mu.Unlock()
 		if !ours {
-			_ = pool.Close()
+			pm.discard(pool, cfg.Name)
 		}
 		return
 	}
@@ -380,18 +389,18 @@ func (pm *PoolManager) Replace(ctx context.Context, cfg *SouthboundPoolConfig) e
 		return err
 	}
 	defer done()
-	pool, err := pm.connect(ctx, cfg)
+	pool, sh, err := pm.connect(ctx, cfg)
 	if err != nil {
 		return err
 	}
 	pm.mu.Lock()
 	if _, ok := pm.configs[cfg.Name]; !ok {
 		pm.mu.Unlock()
-		_ = pool.Close()
+		pm.discard(pool, cfg.Name)
 		return fmt.Errorf("pool %q not found", cfg.Name)
 	}
 	old := pm.submitters[cfg.Name]
-	pm.register(cfg, pool)
+	pm.register(cfg, pool, sh)
 	pm.mu.Unlock()
 	if old != nil {
 		_ = old.Close()
@@ -443,16 +452,16 @@ func (cfg *SouthboundPoolConfig) setDefaults() {
 }
 
 // connect builds and connects the SMPP pool of a configuration.
-func (pm *PoolManager) connect(ctx context.Context, cfg *SouthboundPoolConfig) (*smpp.Pool, error) {
+func (pm *PoolManager) connect(ctx context.Context, cfg *SouthboundPoolConfig) (*smpp.Pool, *poolShare, error) {
 	if err := cfg.validate(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	cfg.setDefaults()
 	pol := cfg.policy()
 	password := cfg.Password
 	if cfg.PasswordEnv != "" {
 		if password = os.Getenv(cfg.PasswordEnv); password == "" {
-			return nil, fmt.Errorf("pool %q: environment variable %s is empty", cfg.Name, cfg.PasswordEnv)
+			return nil, nil, fmt.Errorf("pool %q: environment variable %s is empty", cfg.Name, cfg.PasswordEnv)
 		}
 	}
 	timeout := time.Duration(cfg.ResponseTimeoutSec) * time.Second
@@ -514,19 +523,33 @@ func (pm *PoolManager) connect(ctx context.Context, cfg *SouthboundPoolConfig) (
 	}
 
 	pool := smpp.NewPool(smppCfg, poolCfg, pm.handler, pm.logger.Named(cfg.Name))
-	if err := pool.Connect(ctx); err != nil {
-		return nil, fmt.Errorf("connect pool %q: %w", cfg.Name, err)
+	sh, n, err := pm.share(ctx, cfg)
+	if err != nil {
+		return nil, nil, fmt.Errorf("connect pool %q: %w", cfg.Name, err)
 	}
-	return pool, nil
+	sh.pool = pool
+	if err := pool.ConnectShare(ctx, n); err != nil {
+		if pm.GetConfig(cfg.Name) == nil || pm.isWaiting(cfg.Name) { // no connection of it is open
+			pm.giveBack(cfg.Name)
+		}
+		return nil, nil, fmt.Errorf("connect pool %q: %w", cfg.Name, err)
+	}
+	return pool, sh, nil
+}
+
+func (pm *PoolManager) isWaiting(name string) bool {
+	pm.mu.RLock()
+	defer pm.mu.RUnlock()
+	return pm.waiting[name] != nil
 }
 
 // register puts a connected pool under its name and ends the attempts to
 // connect it, if it was waiting. Hold pm.mu.
-func (pm *PoolManager) register(cfg *SouthboundPoolConfig, pool *smpp.Pool) {
+func (pm *PoolManager) register(cfg *SouthboundPoolConfig, pool *smpp.Pool, sh *poolShare) {
 	pm.stopWaiting(cfg.Name)
 	pol := cfg.policy()
 	sub := NewSMPPSubmitter(pool)
-	sub.path, sub.fallbackOn = cfg.Path, cfg.FallbackOn
+	sub.path, sub.fallbackOn, sub.share = cfg.Path, cfg.FallbackOn, sh
 	pm.submitters[cfg.Name] = sub
 	pm.configs[cfg.Name] = cfg
 	if pm.onPool != nil {
@@ -626,6 +649,7 @@ func (pm *PoolManager) Remove(name string) error {
 	if sub != nil {
 		_ = sub.Close()
 	}
+	pm.giveBack(name)
 	pm.logger.Info("southbound pool removed", zap.String("name", name))
 	return nil
 }

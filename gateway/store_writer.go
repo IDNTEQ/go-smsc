@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"sync"
 	"time"
 
@@ -52,6 +53,7 @@ const (
 	changeEnd                         // it has its result (end)
 	changeLog                         // a refused submit, for the log only (log)
 	changeKeep                        // a receipt or MO that waits for its client (deliver)
+	changeLetGo                       // the client did not take it: any instance can try it
 	changeKept                        // the client has it
 	changeHTTP                        // a callback that waits (http), new or for its next attempt
 	changeHTTPDone                    // the target has it, or it is given up
@@ -79,7 +81,9 @@ type change struct {
 	log     *MessageLogEntry
 	deliver *storedDeliver
 	http    *queuedCallback
-	again   bool // it may have been written already
+	again   bool   // it may have been written already
+	mine    bool   // changeKeep: a session here has it
+	note    string // for the other instances, when it is committed
 
 	// done gets the result; it must not wait for anything. Nil: nobody wants it.
 	done func(error)
@@ -97,6 +101,7 @@ var (
 type writer struct {
 	db        *pgxpool.Pool
 	owner     int32
+	channel   string // for notes
 	logger    *zap.Logger
 	cdrs      func() bool // whether CDRs are written
 	back      func()      // called when the database is there again
@@ -124,8 +129,8 @@ type writer struct {
 	batches, changes int64 // for tests and the log
 }
 
-func newWriter(db *pgxpool.Pool, owner int32, logger *zap.Logger) *writer {
-	w := &writer{db: db, owner: owner, logger: logger, cdrs: func() bool { return true }, back: func() {}, claimLost: func() {}}
+func newWriter(db *pgxpool.Pool, owner int32, channel string, logger *zap.Logger) *writer {
+	w := &writer{db: db, owner: owner, channel: channel, logger: logger, cdrs: func() bool { return true }, back: func() {}, claimLost: func() {}}
 	w.work.L, w.room.L = &w.mu, &w.mu
 	w.ctx, w.cancel = context.WithCancel(context.Background())
 	for range writers {
@@ -424,6 +429,15 @@ func (w *writer) transaction(list []*change) error {
 			}
 		}
 	}
+	var notes []string
+	for _, c := range list {
+		if c.note != "" && !slices.Contains(notes, c.note) {
+			notes = append(notes, c.note)
+		}
+	}
+	if notes != nil {
+		b.Queue("SELECT pg_notify($1, n) FROM unnest($2::text[]) AS n", w.channel, notes)
+	}
 	ctx, cancel := context.WithTimeout(w.ctx, writeTimeout)
 	defer cancel()
 	return w.db.SendBatch(ctx, b).Close()
@@ -478,12 +492,15 @@ const (
 		l AS (INSERT INTO message_log (id, ended_at, account, msisdn, source, route, pool, smsc_id, status, dlr_status, reason, callback, callback_reason, reference, key_id)
 			SELECT id, at, account, msisdn, source, route, pool, smsc_id, status, dlr, reason, '', '', '', '' FROM u) ` + insertCDRs +
 		`SELECT at, id, 'submit', smsc_id, account, source, msisdn, route, pool, status, dlr, reason, 0 FROM u WHERE $13 AND status = 'rejected'`
-	sqlKeep = `INSERT INTO to_clients (key, account, mo, at, msisdn, source, dest, esm, body)
-		SELECT * FROM unnest($1::text[], $2::text[], $3::boolean[], $4::timestamptz[], $5::text[], $6::text[], $7::text[], $8::smallint[], $9::bytea[]) ON CONFLICT DO NOTHING`
-	sqlKept = `DELETE FROM to_clients WHERE key = ANY($1::text[]) RETURNING key`
-	sqlHTTP = `INSERT INTO to_http (id, target, due, queued, attempts, url, msg_id, payload)
+	sqlKeep = `INSERT INTO to_clients (key, account, mo, at, msisdn, source, dest, esm, body, owner)
+		SELECT k, a, mo, at, m, s, d, e, b, CASE WHEN mine THEN $11::int END
+		FROM unnest($1::text[], $2::text[], $3::boolean[], $4::timestamptz[], $5::text[], $6::text[], $7::text[], $8::smallint[], $9::bytea[], $10::boolean[]) AS u(k, a, mo, at, m, s, d, e, b, mine)
+		ON CONFLICT DO NOTHING`
+	sqlLetGo = `UPDATE to_clients SET owner = NULL WHERE key = ANY($1::text[]) AND owner = $2`
+	sqlKept  = `DELETE FROM to_clients WHERE key = ANY($1::text[]) RETURNING key`
+	sqlHTTP  = `INSERT INTO to_http (id, target, due, queued, attempts, url, msg_id, payload)
 		SELECT * FROM unnest($1::uuid[], $2::text[], $3::timestamptz[], $4::timestamptz[], $5::int[], $6::text[], $7::uuid[], $8::bytea[])
-		ON CONFLICT (id) DO UPDATE SET due = excluded.due, attempts = excluded.attempts`
+		ON CONFLICT (id) DO UPDATE SET due = excluded.due, attempts = excluded.attempts, owner = NULL`
 	sqlHTTPDone = `DELETE FROM to_http WHERE id = ANY($1::uuid[])`
 	sqlCallback = `UPDATE message_log l SET callback = u.state, callback_reason = u.reason FROM unnest($1::uuid[], $2::text[], $3::text[]) AS u(id, state, reason)
 		WHERE l.id = u.id AND l.ended_at >= $4`
@@ -597,13 +614,19 @@ func (w *writer) queue(b *pgx.Batch, kind changeKind, cs []*change) error {
 		}
 		b.Queue(sqlLog, c.ids, c.at, c.text[0], c.text[1], c.text[2], c.text[3], c.text[4], c.text[5], c.text[6], c.text[7], c.text[8], again, w.cdrs())
 	case changeKeep:
-		mo, esm, bodies := make([]bool, len(cs)), make([]int16, len(cs)), make([][]byte, len(cs))
+		mo, mine, esm, bodies := make([]bool, len(cs)), make([]bool, len(cs)), make([]int16, len(cs)), make([][]byte, len(cs))
 		for i, x := range cs {
 			d := x.deliver
 			c.add(x.id, d.EnqueuedAt, d.key, d.TargetConnID, d.MSISDN, d.SourceAddr, d.DestAddr)
-			mo[i], esm[i], bodies[i] = d.isMO(), int16(d.ESMClass), bytesOf(d.PDUBody)
+			mo[i], mine[i], esm[i], bodies[i] = d.isMO(), x.mine, int16(d.ESMClass), bytesOf(d.PDUBody)
 		}
-		b.Queue(sqlKeep, c.text[0], c.text[1], mo, c.at, c.text[2], c.text[3], c.text[4], esm, bodies)
+		b.Queue(sqlKeep, c.text[0], c.text[1], mo, c.at, c.text[2], c.text[3], c.text[4], esm, bodies, mine, w.owner)
+	case changeLetGo:
+		keys := make([]string, len(cs))
+		for i, x := range cs {
+			keys[i] = x.deliver.key
+		}
+		b.Queue(sqlLetGo, keys, w.owner)
 	case changeKept:
 		keys := make([]string, len(cs))
 		for i, x := range cs {

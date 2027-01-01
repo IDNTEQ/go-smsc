@@ -12,7 +12,8 @@ type SMPPSubmitter struct {
 	sent atomic.Uint64
 	path string // delivery path of the pool (stage metrics)
 
-	fallbackOn []string // SouthboundPoolConfig.FallbackOn
+	fallbackOn []string   // SouthboundPoolConfig.FallbackOn
+	share      *poolShare // nil: not a pool of the PoolManager
 }
 
 // NewSMPPSubmitter creates a Submitter backed by an SMPP connection pool.
@@ -69,9 +70,10 @@ func (s *SMPPSubmitter) ActiveConnections() int {
 	return s.pool.ActiveConnections()
 }
 
-// IsHealthy returns true if the pool has at least one active connection.
+// IsHealthy returns true if the pool has at least one active connection, here or
+// at another instance.
 func (s *SMPPSubmitter) IsHealthy() bool {
-	return s.pool.ActiveConnections() > 0
+	return s.pool.ActiveConnections() > 0 || s.share != nil && s.share.elsewhere.Load()
 }
 
 // Window returns the submits waiting for their response and the window size
@@ -85,5 +87,10 @@ func (s *SMPPSubmitter) StopSending() { s.pool.StopSending() }
 
 // Close shuts down the underlying SMPP pool.
 func (s *SMPPSubmitter) Close() error {
+	if s.share != nil {
+		s.share.mu.Lock()
+		s.share.closed = true
+		s.share.mu.Unlock()
+	}
 	return s.pool.Close()
 }

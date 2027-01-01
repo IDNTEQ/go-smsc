@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -38,6 +39,7 @@ type Pool struct {
 	pace       pacer
 	stats      poolStats
 	mu         sync.RWMutex
+	sharing    sync.Mutex // SetShare
 
 	ctx    context.Context // cancelled by Close
 	cancel context.CancelFunc
@@ -51,6 +53,11 @@ type poolConn struct {
 	client *Client
 	window chan struct{} // buffered channel of size WindowSize
 	index  int
+
+	tried   bool               // Connect has made its first attempt
+	leaving atomic.Bool        // takes no more submits
+	end     context.CancelFunc // of its reconnect loop
+	ended   chan struct{}
 }
 
 // DefaultPoolConfig returns the defaults of PoolConfig. One connection with a
@@ -94,9 +101,8 @@ func NewPool(smppConfig Config, poolConfig PoolConfig, handler DeliverHandler, l
 		logger:     logger,
 		freed:      make(chan struct{}, poolConfig.Connections*poolConfig.WindowSize),
 	}
-	if poolConfig.MaxTPS > 0 {
-		p.pace = pacer{gap: time.Second / time.Duration(poolConfig.MaxTPS), turn: make(chan struct{}, 1)}
-	}
+	p.pace.turn = make(chan struct{}, 1)
+	p.setRate(poolConfig.Connections)
 	p.ctx, p.cancel = context.WithCancel(context.Background())
 	p.sending, p.noMore = context.WithCancel(p.ctx)
 	return p
@@ -107,20 +113,32 @@ func NewPool(smppConfig Config, poolConfig PoolConfig, handler DeliverHandler, l
 // reconnect loops. Returns an error only if ALL connections fail; nothing is
 // left running then.
 func (p *Pool) Connect(ctx context.Context) error {
+	return p.ConnectShare(ctx, p.poolConfig.Connections)
+}
+
+// ConnectShare is Connect for one of several programs that share the connections
+// and the rate agreed with the SMSC (Connections and MaxTPS, for all of them
+// together): this one opens n of the connections and sends at n/Connections of
+// MaxTPS. With 0 it opens none, until SetShare.
+func (p *Pool) ConnectShare(ctx context.Context, n int) error {
+	p.sharing.Lock()
+	defer p.sharing.Unlock()
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	n = min(max(n, 0), p.poolConfig.Connections)
+	p.setRate(n)
 
-	p.conns = make([]*poolConn, p.poolConfig.Connections)
+	p.conns = make([]*poolConn, n)
 	successCount := 0
 
-	for i := 0; i < p.poolConfig.Connections; i++ {
+	for i := range n {
 		// Stagger connection attempts to avoid thundering herd.
 		if i > 0 {
 			select {
 			case <-ctx.Done():
 				p.conns = p.conns[:i] // no nil members
 				if successCount > 0 {
-					p.startReconnectLoops()
+					p.startReconnectLoops(p.conns)
 					return nil
 				}
 				return ctx.Err()
@@ -128,15 +146,10 @@ func (p *Pool) Connect(ctx context.Context) error {
 			}
 		}
 
-		client := NewClientWithWorkers(p.config, p.handler, p.poolConfig.DeliverWorkers, p.poolConfig.DeliverQueueSize, p.logger.With(zap.Int("conn_index", i)))
-		pc := &poolConn{
-			client: client,
-			window: make(chan struct{}, p.poolConfig.WindowSize),
-			index:  i,
-		}
-		p.conns[i] = pc
+		pc := p.newConn(i)
+		p.conns[i], pc.tried = pc, true
 
-		if err := client.Connect(ctx); err != nil {
+		if err := pc.client.Connect(ctx); err != nil {
 			p.logger.Warn("failed to connect pool member",
 				zap.Int("index", i),
 				zap.Error(err),
@@ -151,18 +164,124 @@ func (p *Pool) Connect(ctx context.Context) error {
 		)
 	}
 
-	if successCount == 0 {
-		return fmt.Errorf("all %d pool connections failed", p.poolConfig.Connections)
+	if successCount == 0 && n > 0 {
+		return fmt.Errorf("all %d pool connections failed", n)
 	}
 
-	p.startReconnectLoops()
+	p.startReconnectLoops(p.conns)
 
 	p.logger.Info("SMPP pool connected",
 		zap.Int("active", successCount),
+		zap.Int("here", n),
 		zap.Int("total", p.poolConfig.Connections),
 	)
 
 	return nil
+}
+
+// Drop ends every connection at once, without waiting for answers, like
+// SetShare(0).
+func (p *Pool) Drop() {
+	p.mu.Lock()
+	gone := p.conns
+	if p.ctx.Err() != nil || len(gone) == 0 {
+		p.mu.Unlock()
+		return
+	}
+	p.conns = []*poolConn{}
+	for _, c := range gone {
+		c.leaving.Store(true)
+		c.end()
+	}
+	p.mu.Unlock()
+	for _, c := range gone {
+		<-c.ended
+		_ = c.client.Close()
+	}
+}
+
+func (p *Pool) newConn(i int) *poolConn {
+	return &poolConn{
+		client: NewClientWithWorkers(p.config, p.handler, p.poolConfig.DeliverWorkers, p.poolConfig.DeliverQueueSize, p.logger.With(zap.Int("conn_index", i))),
+		window: make(chan struct{}, p.poolConfig.WindowSize),
+		index:  i,
+	}
+}
+
+// setRate sets the rate for n of the connections.
+func (p *Pool) setRate(n int) {
+	if p.poolConfig.MaxTPS > 0 && n > 0 {
+		p.pace.gap.Store(int64(time.Second) * int64(p.poolConfig.Connections) / int64(p.poolConfig.MaxTPS) / int64(n))
+	}
+}
+
+// SetShare changes how many of the connections this program has (ConnectShare).
+// New ones connect in the background. One that ends takes no more submits, waits
+// for the answers it still gets, and unbinds; SetShare returns when that is done,
+// so that another program can have it then.
+func (p *Pool) SetShare(n int) {
+	p.sharing.Lock()
+	defer p.sharing.Unlock()
+	p.mu.Lock()
+	n = min(max(n, 0), p.poolConfig.Connections)
+	old := p.conns
+	if p.ctx.Err() != nil || n == len(old) {
+		p.mu.Unlock()
+		return
+	}
+	p.setRate(n)
+	if n > len(old) {
+		conns := slices.Clone(old)
+		used := map[int]bool{}
+		for _, c := range old {
+			used[c.index] = true
+		}
+		for i := 0; len(conns) < n; i++ {
+			if !used[i] {
+				conns = append(conns, p.newConn(i))
+			}
+		}
+		p.conns = conns
+		p.startReconnectLoops(conns[len(old):])
+		p.mu.Unlock()
+		return
+	}
+	// Those that are not bound go first.
+	conns := slices.Clone(old)
+	slices.SortStableFunc(conns, func(a, b *poolConn) int {
+		switch x, y := a.client.IsBound(), b.client.IsBound(); {
+		case x == y:
+			return 0
+		case x:
+			return -1
+		default:
+			return 1
+		}
+	})
+	gone := conns[n:]
+	p.conns = conns[:n:n]
+	for _, c := range gone {
+		c.leaving.Store(true)
+		c.end()
+	}
+	p.mu.Unlock()
+
+	var wg sync.WaitGroup
+	for _, c := range gone {
+		wg.Go(func() {
+			<-c.ended
+			for range cap(c.window) { // a place for each answer that comes
+				select {
+				case c.window <- struct{}{}:
+				case <-p.ctx.Done():
+				}
+			}
+			if err := c.client.Close(); err != nil {
+				p.logger.Debug("closing a pool member", zap.Int("index", c.index), zap.Error(err))
+			}
+		})
+	}
+	wg.Wait()
 }
 
 var errStopped = fmt.Errorf("the pool sends no more, it is closed or stopping: %w", ErrNotBound)
@@ -210,19 +329,19 @@ func (p *Pool) ReserveUnless(leave func() bool) (*Slot, error) {
 	p.mu.RLock()
 	conns := p.conns
 	p.mu.RUnlock()
-	if len(conns) == 0 {
+	if conns == nil {
 		return nil, fmt.Errorf("pool not connected")
 	}
 	if p.sending.Err() != nil {
 		return nil, errStopped
 	}
-	s := p.tryReserve(conns)
+	s := p.tryReserve()
 	for {
 		if s == nil {
 			p.stats.windowWaits.Add(1)
 			p.stats.waitingWindow.Add(1)
 			var err error
-			s, err = p.awaitSlot(conns, leave)
+			s, err = p.awaitSlot(leave)
 			p.stats.waitingWindow.Add(-1)
 			if err != nil {
 				return nil, err
@@ -238,7 +357,7 @@ func (p *Pool) ReserveUnless(leave func() bool) (*Slot, error) {
 		// The connection was lost during the wait: another one takes the message,
 		// now if it has room, otherwise later with a new turn.
 		s.Release()
-		if s = p.tryReserve(conns); s != nil {
+		if s = p.tryReserve(); s != nil {
 			return s, nil
 		}
 	}
@@ -246,12 +365,15 @@ func (p *Pool) ReserveUnless(leave func() bool) (*Slot, error) {
 
 // tryReserve takes a place on the next bound connection that has one, round
 // robin; nil if none has.
-func (p *Pool) tryReserve(conns []*poolConn) *Slot {
+func (p *Pool) tryReserve() *Slot {
+	p.mu.RLock()
+	conns := p.conns
+	p.mu.RUnlock()
 	n := uint64(len(conns))
 	start := atomic.AddUint64(&p.nextConn, 1)
 	for i := range n {
 		conn := conns[(start+i)%n]
-		if !conn.client.IsBound() {
+		if !conn.client.IsBound() || conn.leaving.Load() {
 			continue
 		}
 		select {
@@ -272,7 +394,7 @@ func (p *Pool) lost(leave func() bool) bool {
 	return leave != nil && p.ActiveConnections() == 0 && leave()
 }
 
-func (p *Pool) awaitSlot(conns []*poolConn, leave func() bool) (*Slot, error) {
+func (p *Pool) awaitSlot(leave func() bool) (*Slot, error) {
 	deadline := time.NewTimer(p.poolConfig.SubmitTimeout)
 	defer deadline.Stop()
 	check := time.NewTicker(rebindCheck)
@@ -286,7 +408,7 @@ func (p *Pool) awaitSlot(conns []*poolConn, leave func() bool) (*Slot, error) {
 		case <-deadline.C:
 			return nil, errNoRoom
 		}
-		if s := p.tryReserve(conns); s != nil {
+		if s := p.tryReserve(); s != nil {
 			return s, nil
 		}
 		if p.lost(leave) {
@@ -323,7 +445,7 @@ func (s *Slot) Release() {
 // awaitTurn waits until the next submit may go under MaxTPS. It fails when the
 // pool sends no more, or when its connections are gone and leave says so.
 func (p *Pool) awaitTurn(leave func() bool) error {
-	if p.pace.gap == 0 {
+	if p.pace.gap.Load() == 0 {
 		return nil
 	}
 	waited := false
@@ -379,7 +501,7 @@ func (p *Pool) awaitTurn(leave func() bool) error {
 // take their turn one after the other, so that those that waited while the
 // process stood still do not all go when it runs again.
 type pacer struct {
-	gap  time.Duration // 0: no limit
+	gap  atomic.Int64  // a time.Duration; 0: no limit
 	turn chan struct{} // held by the submit whose turn is next
 	free time.Time     // when the next submit may go; under turn
 }
@@ -390,14 +512,15 @@ const timerSlack = 5 * time.Millisecond
 
 // next takes the next turn and returns how long it is away.
 func (l *pacer) next(now time.Time) time.Duration {
+	gap := time.Duration(l.gap.Load())
 	if earliest := now.Add(-timerSlack); l.free.Before(earliest) {
 		l.free = earliest
-		if l.gap > timerSlack {
+		if gap > timerSlack {
 			l.free = now
 		}
 	}
 	d := l.free.Sub(now)
-	l.free = l.free.Add(l.gap)
+	l.free = l.free.Add(gap)
 	return d
 }
 
@@ -408,7 +531,7 @@ type poolStats struct {
 
 // PoolStats says how full a pool is and which limit holds submits back.
 type PoolStats struct {
-	Connections   int    // connections of the pool
+	Connections   int    // connections of the pool that this program has
 	Bound         int    // of these, bound now
 	InFlight      int    // submits sent and not answered yet
 	Window        int    // window size times connections, bound or not
@@ -421,7 +544,10 @@ type PoolStats struct {
 // Stats returns the state of the pool.
 func (p *Pool) Stats() PoolStats {
 	used, size := p.Window()
-	return PoolStats{Connections: p.poolConfig.Connections, Bound: p.ActiveConnections(), InFlight: used, Window: size,
+	p.mu.RLock()
+	conns := len(p.conns)
+	p.mu.RUnlock()
+	return PoolStats{Connections: conns, Bound: p.ActiveConnections(), InFlight: used, Window: size,
 		WaitingWindow: int(p.stats.waitingWindow.Load()), WaitingRate: int(p.stats.waitingRate.Load()),
 		WindowWaits: p.stats.windowWaits.Load(), RateWaits: p.stats.rateWaits.Load()}
 }
@@ -452,46 +578,58 @@ func (p *Pool) Close() error {
 
 // startReconnectLoops runs a reconnect loop per member unless the pool is
 // closed. Callers hold p.mu, which Close takes after cancelling.
-func (p *Pool) startReconnectLoops() {
+func (p *Pool) startReconnectLoops(conns []*poolConn) {
 	if p.ctx.Err() != nil {
 		return
 	}
-	for _, conn := range p.conns {
+	for _, conn := range conns {
+		var ctx context.Context
+		ctx, conn.end = context.WithCancel(p.ctx)
+		conn.ended = make(chan struct{})
 		p.loops.Add(1)
-		go p.reconnectLoop(conn)
+		go p.reconnectLoop(ctx, conn)
 	}
 }
 
 // reconnectLoop connects one member again whenever it is unbound. The members
 // start their loops staggered, so that they do not all bind at once after an
 // outage.
-func (p *Pool) reconnectLoop(conn *poolConn) {
+func (p *Pool) reconnectLoop(ctx context.Context, conn *poolConn) {
 	defer p.loops.Done()
+	defer close(conn.ended)
+	defer conn.end()
 	select {
-	case <-p.ctx.Done():
+	case <-ctx.Done():
 		return
 	case <-time.After(time.Duration(conn.index) * 200 * time.Millisecond % p.poolConfig.ReconnectDelay):
 	}
 	ticker := time.NewTicker(p.poolConfig.ReconnectDelay)
 	defer ticker.Stop()
 
+	if !conn.tried { // one of SetShare
+		p.reconnect(ctx, conn)
+	}
 	for {
 		select {
-		case <-p.ctx.Done():
+		case <-ctx.Done():
 			return
 		case <-ticker.C:
 		}
-		if conn.client.IsBound() {
-			continue
-		}
-		p.logger.Info("attempting to reconnect pool member", zap.Int("index", conn.index))
-		ctx, cancel := context.WithTimeout(p.ctx, 15*time.Second)
-		if err := conn.client.Connect(ctx); err != nil {
-			p.logger.Warn("reconnect failed", zap.Int("index", conn.index), zap.Error(err))
-		} else {
-			p.logger.Info("reconnect successful", zap.Int("index", conn.index))
-		}
-		cancel()
+		p.reconnect(ctx, conn)
+	}
+}
+
+func (p *Pool) reconnect(ctx context.Context, conn *poolConn) {
+	if conn.client.IsBound() {
+		return
+	}
+	p.logger.Info("attempting to connect pool member", zap.Int("index", conn.index))
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	if err := conn.client.Connect(ctx); err != nil {
+		p.logger.Warn("reconnect failed", zap.Int("index", conn.index), zap.Error(err))
+	} else {
+		p.logger.Info("reconnect successful", zap.Int("index", conn.index))
 	}
 }
 

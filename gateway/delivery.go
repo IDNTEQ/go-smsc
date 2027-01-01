@@ -43,7 +43,7 @@ const (
 	unroutedDelay = 30 * time.Second
 	// alertSpread is the time over which messages are spread after an alert.
 	alertSpread = 10 * time.Second
-	// busyDelay is the wait when the previous retries for a handset still run.
+	// busyDelay is the wait when too many handsets of a pool are being retried.
 	busyDelay = 15 * time.Second
 	// minRetrying is how many handsets can always be retried at the same time.
 	minRetrying = 64
@@ -210,6 +210,11 @@ func (r *Router) deliverSouth(sub Submitter, pol *DeliveryPolicy, p *PendingSubm
 	case err == nil && resp.Error != nil && errors.As(resp.Error, &ns):
 		why = ns.Reason
 	}
+	if why == reasonNotConnected && r.passOn(p) {
+		release()
+		r.endAttempt(p.MSISDN, start)
+		return
+	}
 	if why != "" {
 		if next, npol, ok := r.nextSouth(p, why); ok {
 			release()
@@ -220,7 +225,9 @@ func (r *Router) deliverSouth(sub Submitter, pol *DeliveryPolicy, p *PendingSubm
 			if npol == nil {
 				npol = heldPolicy // it keeps its deadline
 			}
-			r.deliverSouth(next, npol, p)
+			if !r.passOn(p) {
+				r.deliverSouth(next, npol, p)
+			}
 			if alerted {
 				// The handset came back during the first leg: what the next
 				// pool held for it is due.
@@ -426,17 +433,25 @@ func (r *Router) HandleAlert(a *smpp.Alert) {
 	if !a.Available || r.store == nil {
 		return
 	}
-	r.stateMu.Lock()
-	h := r.handsets[waitKeyDigits(a.SourceAddr)]
-	if h != nil {
-		h.alertAt = time.Now() // deliverSouth looks at it after the attempt
-	}
-	r.stateMu.Unlock()
+	trying := r.handsetBack(a.SourceAddr)
+	r.store.tell(noteAlert, a.SourceAddr)
 	result := "released"
-	if r.releaseHeld(a.SourceAddr) == 0 && h == nil {
+	if r.releaseHeld(a.SourceAddr) == 0 && !trying {
 		result = "nothing_held"
 	}
 	r.metrics.AlertTotal.WithLabelValues(result).Inc()
+}
+
+// handsetBack notes an alert for the attempts that are going on, which look at
+// it at their end. It returns false if there are none here.
+func (r *Router) handsetBack(msisdn string) bool {
+	r.stateMu.Lock()
+	defer r.stateMu.Unlock()
+	h := r.handsets[waitKeyDigits(msisdn)]
+	if h != nil {
+		h.alertAt = time.Now()
+	}
+	return h != nil
 }
 
 // releaseHeld makes the messages held for a handset due within alertSpread.
@@ -452,8 +467,9 @@ func (r *Router) releaseHeld(msisdn string) int {
 // handset is a handset that messages are being delivered to.
 type handset struct {
 	attempts int
-	retrying bool      // retryHeld works on its messages
-	alertAt  time.Time // last alert
+	retrying bool             // retryHeld works on its messages
+	due      []*PendingSubmit // the next of them
+	alertAt  time.Time        // last alert
 }
 
 // handsetLocked returns the state of a handset. The caller holds stateMu.
@@ -617,7 +633,8 @@ func (r *Router) keepHeld(p *PendingSubmit, why *noWay) *DeliveryPolicy {
 
 // retryHeld runs the due messages in the background: a delivery can take
 // minutes. Messages to one handset go one after the other, because it takes
-// one at a time. What cannot start now goes back into the queue.
+// one at a time. What cannot start now, because too many handsets of the pool
+// are being sent to, goes back into the queue.
 func (r *Router) retryHeld(due []*PendingSubmit) {
 	perHandset := map[string][]*PendingSubmit{}
 	for _, p := range due {
@@ -626,16 +643,19 @@ func (r *Router) retryHeld(due []*PendingSubmit) {
 	}
 	for msisdn, list := range perHandset {
 		pool := list[0].Pool // of the last attempt
-		if !r.startRetrying(msisdn, pool) {
+		start, room := r.startRetrying(msisdn, pool, list)
+		if !room {
 			for _, p := range list {
 				p.NextAttempt = time.Now().Add(busyDelay + rand.N(busyDelay))
 				r.waitSoon(p, func(err error) { r.sendUndelivered(p, err.Error()) })
 			}
 			continue
 		}
+		if !start {
+			continue
+		}
 		go func() {
-			defer r.stopRetrying(msisdn, pool)
-			for _, p := range list {
+			for p := r.nextRetry(msisdn, pool); p != nil; p = r.nextRetry(msisdn, pool) {
 				if !r.beginDelivery() {
 					return // still recorded as active, RecoverDeliveries takes it up
 				}
@@ -648,9 +668,10 @@ func (r *Router) retryHeld(due []*PendingSubmit) {
 	}
 }
 
-// startRetrying returns false if the handset's messages are already being
-// retried or too many handsets of the pool are.
-func (r *Router) startRetrying(msisdn, pool string) bool {
+// startRetrying adds messages to those of their handset. start: nobody works on
+// that handset yet, so the caller must. room is false if too many handsets of the
+// pool are being worked on.
+func (r *Router) startRetrying(msisdn, pool string, list []*PendingSubmit) (start, room bool) {
 	limit := minRetrying
 	if l := r.lane(pool); l != nil {
 		limit = max(limit, l.slots)
@@ -658,27 +679,52 @@ func (r *Router) startRetrying(msisdn, pool string) bool {
 	r.stateMu.Lock()
 	defer r.stateMu.Unlock()
 	h := r.handsetLocked(msisdn)
-	if h.retrying || r.retrying[pool] >= limit {
-		r.dropHandsetLocked(msisdn, h)
-		return false
+	if h.retrying {
+		h.due = append(h.due, list...)
+		return false, true
 	}
-	h.retrying = true
+	if r.retrying[pool] >= limit {
+		r.dropHandsetLocked(msisdn, h)
+		return false, false
+	}
+	h.retrying, h.due = true, list
 	if r.retrying == nil {
 		r.retrying = map[string]int{}
 	}
 	r.retrying[pool]++
-	return true
+	return true, true
 }
 
-func (r *Router) stopRetrying(msisdn, pool string) {
+// nextRetry returns the next message for a handset, or nil and ends the work on
+// it.
+func (r *Router) nextRetry(msisdn, pool string) *PendingSubmit {
 	r.stateMu.Lock()
 	defer r.stateMu.Unlock()
 	h := r.handsetLocked(msisdn)
+	if len(h.due) > 0 {
+		p := h.due[0]
+		h.due = h.due[1:]
+		return p
+	}
 	h.retrying = false
 	if r.retrying[pool]--; r.retrying[pool] == 0 {
 		delete(r.retrying, pool)
 	}
 	r.dropHandsetLocked(msisdn, h)
+	return nil
+}
+
+// retryingNumbers returns the handsets whose messages retryHeld works on.
+func (r *Router) retryingNumbers() []string {
+	r.stateMu.Lock()
+	defer r.stateMu.Unlock()
+	var list []string
+	for msisdn, h := range r.handsets {
+		if h.retrying {
+			list = append(list, msisdn)
+		}
+	}
+	return list
 }
 
 // beginDelivery counts a delivery in. It returns false when the gateway stops.
@@ -712,13 +758,74 @@ func (r *Router) StopDeliveries() {
 }
 
 // RecoverDeliveries ends what was in progress when the gateway stopped without
-// StopDeliveries, and queues again what was not sent yet. If the result was
-// known it is reported, possibly for the second time. The outcome of any other
-// message that was sent is unknown. A message whose receipt was on its way gets one a little later
-// (lost_receipts.go). Call it before the first message can arrive.
+// StopDeliveries; what was not sent yet waits again. Call it before the first
+// message can arrive. From then on the same is done for other instances that are
+// gone.
 func (r *Router) RecoverDeliveries() error {
-	r.webhooks.resume()
-	active, err := r.store.ActiveDeliveries()
+	var failed error
+	started := false
+	r.store.watch(storeHooks{
+		retrying: r.retryingNumbers,
+		taken: func(list []*PendingSubmit) {
+			if !started { // in the call of watch
+				failed = r.recover(list)
+				started = true
+				return
+			}
+			go func() {
+				if !r.beginDelivery() {
+					return // they are this one's, for who takes over from it
+				}
+				defer r.deliveries.Done()
+				if err := r.recover(list); err != nil {
+					r.logger.Error("cannot recover the deliveries of another instance", zap.Error(err))
+				}
+			}()
+		},
+		look: r.lookAtStore,
+		note: r.noted,
+		cut: func() {
+			if r.poolManager != nil {
+				r.poolManager.cutOff()
+			}
+		},
+	})
+	r.lookAtStore(r.store.seen())
+	return failed
+}
+
+// lookAtStore starts what there is to do in the store, whoever put it there. The
+// retry loops look by themselves.
+func (r *Router) lookAtStore(v *view) {
+	r.webhooks.look(v.targets)
+	if r.poolManager != nil {
+		r.poolManager.balance(v)
+	}
+}
+
+// noted handles a note of another instance.
+func (r *Router) noted(kind, arg string) {
+	switch kind {
+	case noteLane:
+		if r.lane(arg) != nil {
+			r.store.expect(func(v *view) { v.lanes = append(slices.Clone(v.lanes), arg) })
+			r.refillLanes()
+		}
+	case noteClient:
+		if r.server != nil && r.server.canReceive(arg) {
+			r.store.expect(func(v *view) { v.clients = append(slices.Clone(v.clients), arg) })
+			r.redelivery.pokeSoon()
+		}
+	case noteAlert:
+		r.handsetBack(arg)
+	}
+}
+
+// recover ends deliveries that an instance left behind when it ended. If the
+// result was known it is reported, possibly for the second time. The outcome of
+// any other message that was sent is unknown. A message whose receipt was on its
+// way gets one a little later (lost_receipts.go).
+func (r *Router) recover(active []*PendingSubmit) error {
 	// Side by side: each waits for its transaction, and thousands one after the
 	// other would hold up the start for minutes.
 	var wg sync.WaitGroup
@@ -748,10 +855,10 @@ func (r *Router) RecoverDeliveries() error {
 		r.logger.Warn("receipts were on their way when the gateway stopped", zap.Int("messages", len(lost)))
 		time.AfterFunc(r.lostReceiptWait, func() { r.endLostReceipts(lost) })
 	}
-	return cmp.Or(err, failed)
+	return failed
 }
 
-// recoverParallel is how many deliveries RecoverDeliveries ends at a time.
+// recoverParallel is how many deliveries recover ends at a time.
 const recoverParallel = 256
 
 func (r *Router) recoverDelivery(p *PendingSubmit) error {

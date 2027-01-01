@@ -22,7 +22,7 @@ func TestReceiptsLostInACrash(t *testing.T) {
 				Sent: true, SmscMsgID: "S-" + id, ReceiptDue: true}
 			storeDelivery(t, r.store, p)
 		}
-		if err := r.RecoverDeliveries(); err != nil {
+		if err := r.recoverAll(); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -44,7 +44,7 @@ func TestReceiptsLostInACrash(t *testing.T) {
 	if more := g.collect(1, 500*time.Millisecond); len(more) != 0 {
 		t.Errorf("a second receipt: %v", more)
 	}
-	waitUntil(t, "no delivery records left", func() bool { a, _ := g.router.store.ActiveDeliveries(); return len(a) == 0 })
+	waitUntil(t, "no delivery records left", func() bool { a, _ := g.router.store.activeDeliveries(); return len(a) == 0 })
 	if n := g.router.store.PendingSubmitRetryCount(); n != 0 {
 		t.Errorf("%d queued to be sent again", n)
 	}
@@ -61,7 +61,7 @@ func TestLostReceiptClaims(t *testing.T) {
 			SmscMsgID: "S-" + id, ReceiptDue: true})
 	}
 	r.lost.routing(gwID("on its way")) // before the recovery: the pools connect first
-	if err := r.RecoverDeliveries(); err != nil {
+	if err := r.recoverAll(); err != nil {
 		t.Fatal(err)
 	}
 	corr, _ := r.smscCorrelation.Get("S-unusable")
@@ -96,7 +96,7 @@ func TestReceiptsAfterACrashSayWhatIsKnown(t *testing.T) {
 			storeDelivery(t, r.store, &p)
 		}
 	})
-	if err := g.router.RecoverDeliveries(); err != nil {
+	if err := g.router.recoverAll(); err != nil {
 		t.Fatal(err)
 	}
 	got := g.collect(3, 10*time.Second)
@@ -125,7 +125,7 @@ func TestReceiptDueRecordEnds(t *testing.T) {
 	g := deliveryGateway(t, sc, SouthboundPoolConfig{})
 	records := func() int {
 		_ = g.router.store.Sync()
-		a, _ := g.router.store.ActiveDeliveries()
+		a, _ := g.router.store.activeDeliveries()
 		return len(a)
 	}
 	g.submit(t, "1")

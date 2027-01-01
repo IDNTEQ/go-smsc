@@ -205,7 +205,7 @@ func TestNoMessageIsLostInACrash(t *testing.T) {
 	// What has no stored result is reported as unknown, whether it was sent or
 	// the crash came right before.
 	unknown, sentUnknown := 0, 0
-	stored, err := store.StoredDelivers("engine", false, []string{}, 10*crashMessages)
+	stored, err := store.storedDelivers("engine", 10*crashMessages)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -264,7 +264,7 @@ func restartRouter(t *testing.T, store *MessageStore) *countingSubmitter {
 	r := NewRouter(store, newTestMetrics(), Config{ForwardQueueSize: 300}, zap.NewNop())
 	r.SetServer(NewServer(Config{}, nil, newTestMetrics(), zap.NewNop()))
 	routeAllTo(t, r, south)
-	if err := r.RecoverDeliveries(); err != nil {
+	if err := r.recoverAll(); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())

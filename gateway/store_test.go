@@ -63,7 +63,7 @@ func TestStore_TakesOverAfterACrash(t *testing.T) {
 	if err != nil || len(due) != 1 || due[0].GwMsgID != gwID("new") || string(due[0].RawBody) != "x" {
 		t.Errorf("waiting: %+v %v", due, err)
 	}
-	active, err := second.ActiveDeliveries()
+	active, err := second.activeDeliveries()
 	if err != nil || len(active) != 1 || active[0].GwMsgID != gwID("sent") {
 		t.Errorf("may have been sent: %+v %v", active, err)
 	}
@@ -155,11 +155,11 @@ func TestStore_TakesNothingAfterATakeover(t *testing.T) {
 func TestStore_ReceiptDroppedTwice(t *testing.T) {
 	s := openTestStore(t)
 	for i := range 2 {
-		if err := s.EnqueueRetry(fmt.Sprint(i), &PendingDeliver{TargetConnID: "a", MSISDN: "1", PDUBody: []byte{byte(i)}}); err != nil {
+		if err := s.EnqueueRetry(fmt.Sprint(i), &PendingDeliver{TargetConnID: "a", MSISDN: "1", PDUBody: []byte{byte(i)}}, false); err != nil {
 			t.Fatal(err)
 		}
 	}
-	list, err := s.StoredDelivers("a", false, nil, 10)
+	list, err := s.storedDelivers("a", 10)
 	if err != nil || len(list) != 2 {
 		t.Fatal(list, err)
 	}

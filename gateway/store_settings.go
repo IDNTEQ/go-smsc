@@ -37,7 +37,22 @@ func (s *MessageStore) SetAll(set map[string]any, del []string) error {
 		b.Queue(`INSERT INTO settings (key, value) SELECT k, v::json FROM unnest($1::text[], $2::text[]) AS u(k, v)
 			ON CONFLICT (key) DO UPDATE SET value = excluded.value`, keys, values)
 	}
+	b.Queue(sqlChanged).QueryRow(s.ownChange)
 	return s.db.SendBatch(ctx, b).Close()
+}
+
+// sqlChanged tells the other instances that the settings have changed.
+const sqlChanged = "UPDATE settings_revision SET n = n + 1 RETURNING n"
+
+func (s *MessageStore) ownChange(row pgx.Row) error {
+	var n int64
+	if err := row.Scan(&n); err != nil {
+		return err
+	}
+	s.changeMu.Lock()
+	defer s.changeMu.Unlock()
+	s.ownChanges[n] = true
+	return nil
 }
 
 // setNew stores a value unless there is one with that key.

@@ -302,14 +302,10 @@ func (r *Router) sendNorth(connID, id string, pd *PendingDeliver, mo bool, wait 
 
 	q := &r.redelivery
 	waiting := d != nil && !answered // the session has it, without an answer
-	if waiting {
-		q.claim(stored.key)
-	}
-	if keepErr := r.keep(id, pd); keepErr != nil {
+	if keepErr := r.keep(id, pd, waiting); keepErr != nil {
 		if !waiting {
 			return keepErr
 		}
-		q.release(stored.key)
 		if err := <-d.result; err != nil { // nowhere else to put it
 			return keepErr
 		}
@@ -336,11 +332,11 @@ func (r *Router) sendNorth(connID, id string, pd *PendingDeliver, mo bool, wait 
 	return nil
 }
 
-func (r *Router) keep(id string, pd *PendingDeliver) error {
+func (r *Router) keep(id string, pd *PendingDeliver, mine bool) error {
 	if r.store == nil {
 		return errNotKept
 	}
-	if err := r.store.EnqueueRetry(id, pd); err != nil {
+	if err := r.store.EnqueueRetry(id, pd, mine); err != nil {
 		return fmt.Errorf("%w: %w", errNotKept, err)
 	}
 	return nil
@@ -361,16 +357,16 @@ func (r *Router) dropDelivered(d *storedDeliver) {
 // it stays in the store for the next pass.
 func (r *Router) settle(client string, d *storedDeliver, err error) {
 	q := &r.redelivery
-	if err == nil {
-		r.dropDelivered(d)
+	if err != nil {
+		r.store.LetGoDeliver(d, func() {
+			if !isNack(err) {
+				q.pokeSoon() // maybe another session takes it
+			}
+		})
+		return
 	}
-	q.release(d.key)
-	switch {
-	case err == nil:
-		if q.takeLeftOver(client) {
-			q.pokeSoon()
-		}
-	case !isNack(err):
-		q.pokeSoon() // maybe another session takes it
+	r.dropDelivered(d)
+	if q.takeLeftOver(client) {
+		q.pokeSoon()
 	}
 }

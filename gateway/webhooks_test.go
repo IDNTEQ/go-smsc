@@ -124,11 +124,13 @@ func queued(t *testing.T, store *MessageStore) []*queuedCallback {
 func makeDue(t *testing.T, r *Router, age time.Duration) *Router {
 	t.Helper()
 	r.StopDeliveries()
-	if _, err := r.store.db.Exec(t.Context(), "UPDATE to_http SET due = now(), queued = queued - $1::float8 * interval '1 second'", age.Seconds()); err != nil {
+	if _, err := r.store.db.Exec(t.Context(), "UPDATE to_http SET owner = NULL, due = now(), queued = queued - $1::float8 * interval '1 second'", age.Seconds()); err != nil {
 		t.Fatal(err)
 	}
 	next := webhookRouter(t, r.store)
-	next.webhooks.resume()
+	if err := next.recoverAll(); err != nil {
+		t.Fatal(err)
+	}
 	return next
 }
 
@@ -231,7 +233,7 @@ func TestHangingTargetIsAlone(t *testing.T) {
 		if len(h.next) > webhookRead {
 			t.Errorf("%d callbacks in memory", len(h.next))
 		}
-		return h.limit == 1 && len(h.flying) <= 1
+		return h.limit == 1 && h.flying <= 1
 	})
 	good.mu.Lock()
 	if good.most > webhookMax {

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -24,6 +25,8 @@ type deliveringSMSC struct {
 	conn  net.Conn
 	got   []submitted
 	plans map[string][]answer // destination -> answers, the last one repeats
+
+	parallel bool // does not wait for an answer before the next submit
 }
 
 type submitted struct {
@@ -111,6 +114,10 @@ func (s *deliveringSMSC) serve(c net.Conn) {
 				}
 			}
 			s.mu.Unlock()
+			if s.parallel {
+				time.AfterFunc(a.wait, func() { s.write(c, smpp.CmdSubmitSMResp, a.status, seq, append([]byte(id), 0)) })
+				continue
+			}
 			time.Sleep(a.wait)
 			switch {
 			case a.silent:
@@ -153,11 +160,18 @@ func (s *deliveringSMSC) submits(dest string) []submitted {
 // deliveryGateway starts a gateway in front of sc. tick runs the retry loop.
 func deliveryGateway(t *testing.T, sc *deliveringSMSC, pool SouthboundPoolConfig) *receiptGateway {
 	t.Helper()
+	pool.Connections, pool.ResponseAfterDelivery = 1, true
+	return poolGateway(t, sc, pool, Config{})
+}
+
+// poolGateway starts a gateway with one pool.
+func poolGateway(t *testing.T, sc *deliveringSMSC, pool SouthboundPoolConfig, cfg Config) *receiptGateway {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	pool.Name, pool.Host, pool.Port = "sb", "127.0.0.1", sc.ln.Addr().(*net.TCPAddr).Port
-	pool.SystemID, pool.Password, pool.Connections = "gw", "pw", 1
-	pool.ResponseAfterDelivery = true
-	return startReceiptGateway(t, ctx, Config{MaxSubmitRetries: 3, RejectReceiptWaitMs: 200},
+	pool.SystemID, pool.Password = "gw", "pw"
+	cfg.MaxSubmitRetries, cfg.RejectReceiptWaitMs = 3, 200
+	return startReceiptGateway(t, ctx, cfg,
 		func(r *Router) {
 			pm := NewPoolManager(r.HandleDeliver, r.logger)
 			r.SetPoolManager(pm)
@@ -169,6 +183,9 @@ func deliveryGateway(t *testing.T, sc *deliveringSMSC, pool SouthboundPoolConfig
 			}
 			t.Cleanup(pm.Close)
 			r.SetMTRoutes([]*MTRoute{{Prefix: "*", Strategy: "failover", Pools: []RoutePool{{Name: "sb"}}}})
+			if err := r.RecoverDeliveries(); err != nil {
+				t.Fatal(err)
+			}
 			go r.RunSubmitRetryLoop(ctx, 50*time.Millisecond)
 		})
 }
@@ -420,7 +437,7 @@ func TestHeldSubmitsInTheStore(t *testing.T) {
 		{GwMsgID: gwID("a"), MSISDN: "+111", NextAttempt: now.Add(time.Hour)},
 		{GwMsgID: gwID("b"), MSISDN: "111", NextAttempt: now.Add(-time.Second)},
 		{GwMsgID: gwID("c"), MSISDN: "1112", NextAttempt: now.Add(time.Hour)},
-		{GwMsgID: gwID("d"), MSISDN: "111", EnqueuedAt: now.Add(-time.Second)}, // no policy
+		{GwMsgID: gwID("d"), MSISDN: "111", Pool: "p", EnqueuedAt: now.Add(-time.Second)}, // no policy
 	} {
 		storeWaiting(t, store, &p)
 	}
@@ -521,7 +538,7 @@ func TestDeliveriesAfterACrash(t *testing.T) {
 	store.abandon()
 	store = openStore(t, url, store.logger) // the gateway starts again
 	r := NewRouter(store, newTestMetrics(), Config{}, store.logger)
-	if err := r.RecoverDeliveries(); err != nil {
+	if err := r.recoverAll(); err != nil {
 		t.Fatal(err)
 	}
 	if st := logEntry(t, store, gwID("sent")); st.DLRStatus != "UNKNOWN" {
@@ -537,7 +554,7 @@ func TestDeliveriesAfterACrash(t *testing.T) {
 	if err != nil || len(due) != 1 || due[0].GwMsgID != gwID("waiting") || due[0].Sent {
 		t.Errorf("queued again: %+v %v", due, err)
 	}
-	if left, _ := store.ActiveDeliveries(); len(left) != 0 {
+	if left, _ := store.activeDeliveries(); len(left) != 0 {
 		t.Errorf("left: %v", left)
 	}
 }
@@ -619,20 +636,34 @@ func TestHeldMessageAfterARouteChange(t *testing.T) {
 // the queue in several batches.
 func TestRetriesToOneHandsetDoNotOverlap(t *testing.T) {
 	r := NewRouter(openTestStore(t), newTestMetrics(), Config{}, openTestStore(t).logger)
-	if !r.startRetrying("+111", "p") || r.startRetrying("111", "p") {
+	list := func(ids ...string) (out []*PendingSubmit) {
+		for _, id := range ids {
+			out = append(out, &PendingSubmit{GwMsgID: gwID(id), MSISDN: "111"})
+		}
+		return out
+	}
+	if start, room := r.startRetrying("+111", "p", list("a")); !start || !room {
+		t.Error("the first does not start")
+	}
+	if start, room := r.startRetrying("111", "p", list("b", "c")); start || !room {
 		t.Error("two workers for one handset")
 	}
-	r.retryHeld([]*PendingSubmit{{GwMsgID: gwID("a"), MSISDN: "111", NextAttempt: time.Now(), Deadline: time.Now().Add(time.Hour)}})
-	if n := r.store.PendingSubmitRetryCount(); n != 1 {
-		t.Errorf("%d messages put back, want 1", n)
+	var got []string
+	for p := r.nextRetry("111", "p"); p != nil; p = r.nextRetry("111", "p") {
+		got = append(got, p.GwMsgID)
 	}
-	r.stopRetrying("111", "p")
-	if !r.startRetrying("111", "p") || len(r.handsets) != 1 {
-		t.Error("handset not free again")
+	if !slices.Equal(got, ids(list("a", "b", "c"))) {
+		t.Errorf("messages %v", got)
 	}
-	r.stopRetrying("111", "p")
 	if len(r.handsets) != 0 || len(r.retrying) != 0 {
 		t.Errorf("left over: %v %v", r.handsets, r.retrying)
+	}
+	for i := range minRetrying {
+		r.startRetrying(fmt.Sprint(i), "p", nil)
+	}
+	r.retryHeld([]*PendingSubmit{{GwMsgID: gwID("d"), MSISDN: "111", Pool: "p", NextAttempt: time.Now(), Deadline: time.Now().Add(time.Hour)}})
+	if n := r.store.PendingSubmitRetryCount(); n != 1 {
+		t.Errorf("%d messages put back, want 1", n)
 	}
 }
 
