@@ -14,6 +14,13 @@
   answered. Before, the client got none.
 - Library: `Router.Drain`, `Router.InProgress` and `Server.StopAccepting`; `Server.Stop` no longer waits.
 
+### Unknown outcomes
+
+- A message that was sent and got no answer is never sent again, whatever the pool: after a timeout, a lost connection or a crash of go-smsc the
+  client gets a receipt with `UNKNOWN` and decides. Before, only pools with `response_after_delivery` worked that way, and
+  other pools sent the message again, so the SMSC could have it twice ([docs/delivery-retry.md](docs/delivery-retry.md#unknown-outcomes)).
+  **Check your application:** it has to handle `stat:UNKNOWN`.
+
 ### Two gateways in a route
 
 - When a gateway is lost, messages that still waited for room in its window go to the next pool of the route at once. Up to 64

@@ -107,8 +107,8 @@ names if that matters.
 
 go-smsc sends an `enquire_link` on every connection of a pool every `enquire_link_sec`, also while messages flow. When no
 answer comes within 10 seconds it closes the connection and connects again 5 seconds later at the latest. So a dead
-connection is found within 25 seconds with the default. The messages in flight on it count as unknown or are sent again,
-as after a crash. While its own receipt queue is full go-smsc does not read, and does not hold a missing answer against
+connection is found within 25 seconds with the default. The messages in flight on it count as unknown, as after a
+crash. While its own receipt queue is full go-smsc does not read, and does not hold a missing answer against
 the other side.
 
 15 seconds suit every provider that publishes a value:
@@ -198,7 +198,7 @@ Set `max_tps` also for a pool with `response_after_delivery`. A window alone doe
 ### Fewest unknown outcomes after a crash
 
 Every message in the window at a crash ends as unknown: go-smsc does not send it again, because the
-handset may have it (an SMSC that accepts first can get it twice). So the window is the largest
+next hop may have it. So the window is the largest
 number of doubtful messages. Set it to rate × answer time and not more: at 200 per second and 2
 seconds that is 400 instead of 5,000.
 

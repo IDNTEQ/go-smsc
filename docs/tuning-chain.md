@@ -54,8 +54,7 @@ that allows 10,000.
 | What stops | Messages with an unknown outcome |
 |---|---|
 | The application | those it had sent to go-smsc and not seen answered: a few |
-| go-smsc, in front of an SMSC that accepts first | its window. They are sent again, so the SMSC can have them twice |
-| go-smsc, in front of a gateway that answers after the delivery | its window. They are not sent again; the sender gets a receipt with `UNKNOWN` |
+| go-smsc | its window. They are not sent again; the sender gets a receipt with `UNKNOWN` |
 | The gateway, or the network behind it | all it had in progress, reported in the same way |
 
 go-smsc writes to the disk every 10 ms. When it crashes, messages it accepted in the last 10 ms or so

@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"cmp"
 	"context"
 	"encoding/binary"
 	"fmt"
@@ -193,11 +194,18 @@ func (h *hop) stopAtOnce() {
 	}
 }
 
+func hopTimeout(pol *DeliveryPolicy) time.Duration {
+	if pol == nil {
+		return 0
+	}
+	return pol.Timeout
+}
+
 // addHop connects a pool to h, with a short enquire_link interval.
 func addHop(t *testing.T, r *Router, name string, h *hop, pol *DeliveryPolicy, cfg smpp.PoolConfig) {
 	t.Helper()
 	pool := smpp.NewPool(smpp.Config{Host: "127.0.0.1", Port: h.ln.Addr().(*net.TCPAddr).Port, SystemID: "gw", InterfaceVersion: 0x50,
-		ResponseTimeout: time.Minute, EnquireLinkSec: 1, EnquireLinkTimeout: 300 * time.Millisecond}, cfg, r.HandleDeliver, zap.NewNop())
+		ResponseTimeout: cmp.Or(hopTimeout(pol), 2*time.Second), EnquireLinkSec: 1, EnquireLinkTimeout: 300 * time.Millisecond}, cfg, r.HandleDeliver, zap.NewNop())
 	if err := pool.Connect(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -385,7 +393,15 @@ func TestPlainNextHopGoes(t *testing.T) {
 	waitUntil(t, "the others with the next pool", func() bool {
 		return testutil.ToFloat64(g.router.metrics.PathFallback.WithLabelValues("lost", "other", reasonNotConnected)) == messages-1
 	})
-	g.collect(messages, 5*time.Second)
+	unknown := 0
+	for _, d := range g.collect(messages, 5*time.Second) {
+		if strings.Contains(string(d.Payload), "stat:UNKNOWN") {
+			unknown++
+		}
+	}
+	if unknown != 1 {
+		t.Errorf("%d unknown outcomes, want the one that was sent", unknown)
+	}
 	other.mu.Lock()
 	defer other.mu.Unlock()
 	for dst, n := range other.taken {

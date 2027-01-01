@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -184,14 +185,29 @@ func TestNoMessageIsLostInACrash(t *testing.T) {
 	for n, at := range south.sent {
 		copies[n] += len(at)
 	}
-	twice := 0
-	for _, n := range copies {
-		twice += n - 1
+	for n, c := range copies {
+		if c != 1 {
+			t.Errorf("message %d was sent %d times", n, c)
+		}
 	}
-	// The results of the last milliseconds are lost, so these are sent again.
-	t.Logf("%d sent before the crash, %d of them sent again", len(before)/4, twice)
-	if len(copies) != crashMessages || twice > crashMessages/10 {
-		t.Fatalf("%d of %d messages sent, %d of them twice", len(copies), crashMessages, twice)
+	// What has no stored result is reported as unknown, whether it was sent or
+	// the crash came right before.
+	unknown, sentUnknown := 0, 0
+	if _, err := store.StoredDelivers(time.Hour, func() bool { return true }, func(d *storedDeliver) bool {
+		if strings.Contains(string(d.PDUBody), "stat:UNKNOWN") {
+			unknown++
+			var n uint32
+			if _, err := fmt.Sscanf(d.MSISDN, "999%d", &n); err == nil && copies[n] == 1 {
+				sentUnknown++
+			}
+		}
+		return false
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("%d sent before the crash, %d unknown, %d of these were sent", len(before)/4, unknown, sentUnknown)
+	if n := len(copies) + unknown - sentUnknown; n != crashMessages {
+		t.Errorf("%d messages were sent or are unknown, want %d", n, crashMessages)
 	}
 }
 
@@ -236,6 +252,7 @@ func restartRouter(t *testing.T, store *MessageStore) *countingSubmitter {
 	t.Helper()
 	south := &countingSubmitter{sent: map[uint32][]time.Time{}}
 	r := NewRouter(store, newTestMetrics(), Config{ForwardQueueSize: 300}, zap.NewNop())
+	r.SetServer(NewServer(Config{}, nil, newTestMetrics(), zap.NewNop()))
 	routeAllTo(t, r, south)
 	if err := r.RecoverDeliveries(); err != nil {
 		t.Fatal(err)

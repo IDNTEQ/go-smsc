@@ -133,10 +133,9 @@ the next hops. Clients stay bound, so receipts and MO still reach them.
   gateway such as ss7-gateway takes up to 50 seconds. Its receipt follows the result and is sent only once, so the gateway
   waits for that too, at most 3 seconds.
 - **Not with a next hop yet:** they stay in the store and go out after the restart.
-- **At the limit** the log says for which clients and pools messages were still in progress, how many, and since when. For a
-  pool with `response_after_delivery` their outcome is unknown: the client gets an `UNKNOWN` receipt and they are not sent
-  again ([delivery retries](docs/delivery-retry.md)). A message for any other pool is sent again, as after any lost
-  connection.
+- **At the limit** the log says for which clients and pools messages were still in progress, how many, and since when. Their
+  outcome is unknown: the client gets an `UNKNOWN` receipt and they are not sent again
+  ([unknown outcomes](docs/delivery-retry.md#unknown-outcomes)).
 - **A second signal** ends the wait and exits at once. Everything is in the store. If the receipt of a delivered message was
   still on its way, the client gets a `DELIVRD` one from the gateway after the restart ([delivery retries](docs/delivery-retry.md#stop-and-crash)).
 

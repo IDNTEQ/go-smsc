@@ -560,12 +560,15 @@ func (r *Router) send(sub Submitter, pol *DeliveryPolicy, p *PendingSubmit) {
 func (r *Router) forwardPlain(sub Submitter, p *PendingSubmit) {
 	gwMsgID, connID, destAddr := p.GwMsgID, p.ConnID, p.MSISDN
 	defer r.handing(p)()
-	resp, path, release, err := r.submitSouth(sub, p, p.RawBody, nil)
+	resp, path, release, err := r.submitPlain(sub, p)
 	defer release()
 	if r.plainElsewhere(p, err) {
 		return
 	}
 	bp := r.metrics.Stage.attempt(resp, err, false, path)
+	if r.plainUnknown(p, resp, err) {
+		return
+	}
 	if err != nil {
 		r.logger.Warn("southbound submit failed",
 			zap.String("conn_id", connID),
@@ -1068,7 +1071,7 @@ func (r *Router) waitThrottled(p *PendingSubmit, reason string) {
 
 // sendUndelivered ends a message with an UNDELIV receipt.
 func (r *Router) sendUndelivered(p *PendingSubmit, reason string) {
-	r.sendFinalReceipt(p, finalReceipt{Stat: "UNDELIV", Err: "001", Reason: reason})
+	r.finish(p, finalReceipt{Stat: "UNDELIV", Err: "001", Reason: reason})
 }
 
 // sendFinalReceipt ends a message for which no receipt of an SMSC comes: log,
@@ -1207,6 +1210,39 @@ func (r *Router) retrySubmit(p *PendingSubmit) {
 	r.send(sub, pol, p)
 }
 
+// submitPlain sends a message to a pool without a delivery policy. It is
+// recorded as sent when it is its turn, so that a crash does not lead to a
+// second copy.
+func (r *Router) submitPlain(sub Submitter, p *PendingSubmit) (*smpp.SubmitResponse, string, func(), error) {
+	sent := *p
+	sent.Sent = true
+	return r.submitSouth(sub, p, p.RawBody, func() { _ = r.recordDelivery(&sent) })
+}
+
+// plainUnknown ends a message that was sent and got no answer: the SMSC may
+// have it, so it is not sent again. The sender decides.
+func (r *Router) plainUnknown(p *PendingSubmit, resp *smpp.SubmitResponse, err error) bool {
+	var se *smpp.StatusError
+	switch {
+	case errors.Is(err, smpp.ErrResponseTimeout):
+		r.logUnknown(p, err.Error())
+		r.giveUp(p, "UNKNOWN", nil, err.Error())
+	case err == nil && errors.As(resp.Error, &se) && se.ConnectionLost:
+		r.logUnknown(p, se.Error())
+		r.giveUp(p, "UNKNOWN", se, se.Error())
+	default:
+		return false
+	}
+	return true
+}
+
+// logUnknown counts and logs a message whose outcome is unknown.
+func (r *Router) logUnknown(p *PendingSubmit, reason string) {
+	r.metrics.SubmitTotal.WithLabelValues("failed_" + outcomeUnknown.String()).Inc()
+	r.logger.Warn("no answer to a submit: its outcome is unknown and it is not sent again",
+		zap.String("conn_id", p.ConnID), zap.String("gw_msg_id", p.GwMsgID), zap.String("dest", p.MSISDN), zap.String("reason", reason))
+}
+
 // plainElsewhere sends a submit that a pool without a delivery policy did not
 // get, because its connection was gone, to the next pool of the route. It
 // returns false if there is none.
@@ -1224,12 +1260,15 @@ func (r *Router) plainElsewhere(p *PendingSubmit, err error) bool {
 // retryPlain sends a failed submit again to a pool without a delivery policy.
 func (r *Router) retryPlain(sub Submitter, p *PendingSubmit) {
 	defer r.handing(p)()
-	resp, path, release, err := r.submitSouth(sub, p, p.RawBody, nil)
+	resp, path, release, err := r.submitPlain(sub, p)
 	defer release()
 	if r.plainElsewhere(p, err) {
 		return
 	}
 	bp := r.metrics.Stage.attempt(resp, err, false, path)
+	if r.plainUnknown(p, resp, err) {
+		return
+	}
 	if err == nil && resp.Error != nil {
 		if se, ok := resp.Error.(*smpp.StatusError); ok && !se.Transient() {
 			r.awaitRejectReceipt(p, se.Status)
