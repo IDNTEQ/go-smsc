@@ -1,18 +1,15 @@
 package gateway
 
 import (
+	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/hkdf"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
-	"strings"
 )
 
 // MinSecretKeyLen is the shortest key GW_SECRET_KEY_FILE may hold, in bytes.
@@ -66,61 +63,43 @@ func (b *SecretBox) Open(sealed, context string) (string, error) {
 	return string(plain), nil
 }
 
-// secretKeyName is the key file the gateway makes in its data directory when
-// GW_SECRET_KEY_FILE is not set.
-const secretKeyName = "secret.key"
-
-// SecretKeyPath is the file the secret key is read from: GW_SECRET_KEY_FILE,
-// else secret.key in the data directory.
-func (c Config) SecretKeyPath() string {
-	if c.SecretKeyFile != "" {
-		return c.SecretKeyFile
+// SecretBox returns the box for the key in GW_SECRET_KEY_FILE, which must
+// exist and hold MinSecretKeyLen bytes or more (surrounding white space is
+// ignored); nil if that is not set.
+func (c Config) SecretBox() (*SecretBox, error) {
+	if c.SecretKeyFile == "" {
+		return nil, nil
 	}
-	return filepath.Join(c.DataDir, secretKeyName)
-}
-
-// SecretKey reads the key that seals pool passwords. With GW_SECRET_KEY_FILE
-// the file must exist and hold MinSecretKeyLen bytes or more (surrounding
-// white space is ignored). Without it, secret.key in the data directory is
-// used, and made on the first start (32 random bytes as hex, mode 0600).
-func (c Config) SecretKey() ([]byte, error) {
-	if c.SecretKeyFile != "" {
-		return readSecretKey(c.SecretKeyFile, "GW_SECRET_KEY_FILE")
-	}
-	path := c.SecretKeyPath()
-	if err := os.MkdirAll(c.DataDir, 0o700); err != nil {
-		return nil, err
-	}
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	switch {
-	case errors.Is(err, os.ErrExist):
-		return readSecretKey(path, path)
-	case err != nil:
-		return nil, fmt.Errorf("secret key: %w", err)
-	}
-	raw := make([]byte, 32)
-	_, _ = rand.Read(raw)
-	key := hex.EncodeToString(raw)
-	if _, err := f.WriteString(key + "\n"); err != nil {
-		_ = f.Close()
-		_ = os.Remove(path)
-		return nil, fmt.Errorf("secret key: %w", err)
-	}
-	if err := f.Close(); err != nil {
-		_ = os.Remove(path)
-		return nil, fmt.Errorf("secret key: %w", err)
-	}
-	return []byte(key), nil
-}
-
-func readSecretKey(path, name string) ([]byte, error) {
-	b, err := os.ReadFile(path)
+	b, err := os.ReadFile(c.SecretKeyFile)
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", name, err)
+		return nil, fmt.Errorf("GW_SECRET_KEY_FILE: %w (make a key with: openssl rand -hex 32)", err)
 	}
-	key := []byte(strings.TrimSpace(string(b)))
-	if len(key) < MinSecretKeyLen {
-		return nil, fmt.Errorf("%s: the key must be %d bytes or more", name, MinSecretKeyLen)
+	box, err := NewSecretBox(bytes.TrimSpace(b))
+	if err != nil {
+		return nil, fmt.Errorf("GW_SECRET_KEY_FILE: %w", err)
 	}
-	return key, nil
+	return box, nil
+}
+
+// secretCheck is a value sealed with the key that the passwords in the
+// database are sealed with.
+const secretCheck = "secret:check"
+
+// Check fails if the passwords in the store are sealed with another key than
+// this one. The first key a store sees becomes its key.
+func (b *SecretBox) Check(store *MessageStore) error {
+	if b == nil {
+		return nil
+	}
+	if err := store.setNew(secretCheck, b.Seal("ok", secretCheck)); err != nil {
+		return err
+	}
+	var sealed string
+	if err := store.GetJSON(secretCheck, &sealed); err != nil {
+		return err
+	}
+	if _, err := b.Open(sealed, secretCheck); err != nil {
+		return errors.New("GW_SECRET_KEY_FILE holds another key than the one the pool passwords in the database are sealed with: all gateways of a database need the same key")
+	}
+	return nil
 }

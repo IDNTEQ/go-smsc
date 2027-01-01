@@ -7,7 +7,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ```bash
 go build ./...                                              # Build all packages
 CGO_ENABLED=0 go build -o smsc-gateway ./cmd/smsc-gateway   # Static binary
-GW_DATA_DIR=./data go run ./cmd/smsc-gateway                # Run from source
+GW_DATABASE_URL=postgres://smsc:secret@localhost:5432/smsc go run ./cmd/smsc-gateway  # Run from source
 
 go test ./... -race -count=1 -timeout 300s                  # Full test suite (matches CI)
 go test ./smpp/... -v                                       # SMPP library tests only
@@ -24,7 +24,7 @@ golangci-lint run                                           # Linter (default co
 This is an SMPP 3.4 / 5.0 gateway with three core packages and a binary entrypoint:
 
 - **`smpp/`** — Protocol library: PDU codec (`pdu.go`), TLV framework (`tlv.go`), all bind modes (`bind.go`), all SMPP operations (`operations.go`, `broadcast.go`), character encoding (`coding.go`), message segmentation (`segment.go`), connection `Pool` with round-robin and windowed flow control, DLR receipt parsing (`handler.go`). Supports SMPP 3.4 and 5.0 with version negotiation.
-- **`gateway/`** — Embeddable SMSC gateway: northbound SMPP `Server` accepting engine connections, `Router` with MSISDN-sticky affinity and DLR correlation, Pebble-backed `MessageStore` with async batch writes, REST API for SMS submission, Admin API (roles, audit log, live events over SSE) + embedded admin pages, Prometheus metrics, `ShardMap` (generic sharded concurrent map), `MTRoute`/`MORoute` tables with failover/round-robin/least-cost strategies, `PoolManager` for named southbound pools
+- **`gateway/`** — Embeddable SMSC gateway: northbound SMPP `Server` accepting engine connections, `Router` with MSISDN-sticky affinity and DLR correlation, `MessageStore` in PostgreSQL (`store*.go`, `schema/`; changes of messages go through one batching writer), REST API for SMS submission, Admin API (roles, audit log, live events over SSE) + embedded admin pages, Prometheus metrics, `ShardMap` (generic sharded concurrent map), `MTRoute`/`MORoute` tables with failover/round-robin/least-cost strategies, `PoolManager` for named southbound pools
 - **`mocksmsc/`** — Mock SMSC server for tests (configurable DLR delay, success rate, MO echo)
 - **`cmd/smsc-gateway/`** — Standalone binary orchestrating the full stack with signal-based graceful shutdown
 - **`e2e/`** — End-to-end tests exercising the full submit→DLR flow
@@ -39,7 +39,7 @@ This is an SMPP 3.4 / 5.0 gateway with three core packages and a binary entrypoi
 
 ### Configuration
 
-All runtime config via `GW_*` environment variables (see `gateway/config.go`); malformed, missing and removed ones stop the start (`gateway/env.go`: add a removed variable to `removedEnv`). `GW_DATA_DIR` is required. Next-hop pools and MT routes come from `GW_BOOTSTRAP_FILE` or the admin API, never from single variables. Key ports: 2776 (SMPP), 8080 (HTTP/REST/Admin), 9090 (Prometheus).
+All runtime config via `GW_*` environment variables (see `gateway/config.go`); malformed, missing and removed ones stop the start (`gateway/env.go`: add a removed variable to `removedEnv`). `GW_DATABASE_URL` is required. Next-hop pools and MT routes come from `GW_BOOTSTRAP_FILE` or the admin API, never from single variables. Key ports: 2776 (SMPP), 8080 (HTTP/REST/Admin), 9090 (Prometheus).
 
 ## Conventions
 

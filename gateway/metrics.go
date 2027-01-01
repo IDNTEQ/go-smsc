@@ -11,6 +11,7 @@ type Metrics struct {
 	AffinityTableSize     prometheus.Gauge
 	CorrelationTableSize  prometheus.Gauge
 	StoreMessages         prometheus.Gauge
+	DatabaseUp            prometheus.Gauge
 	RetryQueueSize        prometheus.Gauge
 	SubmitLatency         prometheus.Histogram
 	DeliverLatency        prometheus.Histogram
@@ -84,9 +85,13 @@ func NewMetrics(instance string) *Metrics {
 			Name: "smscgw_correlation_table_size",
 			Help: "Number of pending SMPP correlations",
 		}),
+		DatabaseUp: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "smscgw_database_up",
+			Help: "1 while PostgreSQL takes writes, 0 while it does not",
+		}),
 		StoreMessages: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "smscgw_store_messages",
-			Help: "Number of messages in Pebble store",
+			Help: "Number of messages without a result in the store",
 		}),
 		RetryQueueSize: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "smscgw_retry_queue_size",
@@ -189,6 +194,7 @@ func NewMetrics(instance string) *Metrics {
 		m.AffinityTableSize,
 		m.CorrelationTableSize,
 		m.StoreMessages,
+		m.DatabaseUp,
 		m.RetryQueueSize,
 		m.SubmitLatency,
 		m.DeliverLatency,

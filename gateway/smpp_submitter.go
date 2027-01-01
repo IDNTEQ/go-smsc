@@ -22,24 +22,31 @@ func NewSMPPSubmitter(pool *smpp.Pool) *SMPPSubmitter {
 
 // SubmitRaw forwards the raw submit_sm body byte-for-byte to the SMPP pool.
 func (s *SMPPSubmitter) SubmitRaw(body []byte) (*smpp.SubmitResponse, error) {
-	send, err := s.Reserve(nil)
+	place, err := s.Reserve(nil)
 	if err != nil {
 		return nil, err
 	}
-	return send(body)
+	return place.SubmitRaw(body)
 }
 
 // Reserve waits for a place in the window and for the turn under max_tps.
-func (s *SMPPSubmitter) Reserve(leave func() bool) (func([]byte) (*smpp.SubmitResponse, error), error) {
+func (s *SMPPSubmitter) Reserve(leave func() bool) (reserved, error) {
 	slot, err := s.pool.ReserveUnless(leave)
 	if err != nil {
 		return nil, err
 	}
-	return func(body []byte) (*smpp.SubmitResponse, error) {
-		s.sent.Add(1)
-		resp, err := slot.SubmitRaw(body)
-		return s.notServed(resp), err
-	}, nil
+	return &smppPlace{slot, s}, nil
+}
+
+type smppPlace struct {
+	*smpp.Slot
+	s *SMPPSubmitter
+}
+
+func (p *smppPlace) SubmitRaw(body []byte) (*smpp.SubmitResponse, error) {
+	p.s.sent.Add(1)
+	resp, err := p.Slot.SubmitRaw(body)
+	return p.s.notServed(resp), err
 }
 
 // Stats says how full the pool is and which limit holds messages back.

@@ -6,7 +6,7 @@ import (
 	"fmt"
 )
 
-// RouteConfigStore provides CRUD for MT routes, MO routes, and pool configs in Pebble.
+// RouteConfigStore provides CRUD for MT routes, MO routes, and pool configs in the store.
 type RouteConfigStore struct {
 	store *MessageStore
 	box   *SecretBox

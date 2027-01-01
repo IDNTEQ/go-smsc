@@ -1,24 +1,9 @@
 package gateway
 
 import (
+	"errors"
 	"testing"
-
-	"github.com/cockroachdb/pebble"
-	"go.uber.org/zap/zaptest"
 )
-
-// openTestStore opens a temporary Pebble-backed MessageStore for testing.
-func openTestStore(t *testing.T) *MessageStore {
-	t.Helper()
-	dir := t.TempDir()
-	logger := zaptest.NewLogger(t)
-	store, err := NewMessageStore(dir, logger)
-	if err != nil {
-		t.Fatalf("NewMessageStore: %v", err)
-	}
-	t.Cleanup(func() { _ = store.Close() })
-	return store
-}
 
 // ---------------------------------------------------------------------------
 // MT Route tests
@@ -160,7 +145,7 @@ func TestRouteConfig_MTRoute_DeleteNonExistent(t *testing.T) {
 	store := openTestStore(t)
 	rc := NewRouteConfigStore(store, testSecretBox)
 
-	// Deleting a non-existent key should not error (Pebble Delete is idempotent).
+	// Deleting a non-existent key should not error.
 	if err := rc.DeleteMTRoute("+999"); err != nil {
 		t.Fatalf("DeleteMTRoute non-existent: %v", err)
 	}
@@ -460,7 +445,7 @@ func TestMessageStore_SetGetDeleteJSON(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error after delete")
 	}
-	if err != pebble.ErrNotFound {
+	if !errors.Is(err, ErrNotFound) {
 		t.Errorf("expected ErrNotFound, got %v", err)
 	}
 }

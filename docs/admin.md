@@ -148,7 +148,7 @@ oldest first, and is recorded in the audit log. CDRs are kept for `cdr_retention
 
 ## Queues
 
-The queue keeps every accepted message on disk until it has an outcome:
+The queue keeps every accepted message in the database until it has an outcome:
 
 - **ready**: accepted, waiting for a free slot in a next-hop window;
 - **waiting to retry**: the last attempt failed for a reason that may pass;

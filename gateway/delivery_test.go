@@ -11,7 +11,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/idnteq/go-smsc/internal/pgtest"
 	"github.com/idnteq/go-smsc/smpp"
+	"go.uber.org/zap/zaptest"
 )
 
 // deliveringSMSC answers submit_sm with the result of the delivery, as a
@@ -228,9 +230,8 @@ func TestDeliveryPermanentFailureKeepsTheReason(t *testing.T) {
 	if d.TLVs.Has(smpp.TagAdditionalStatusInfoText) || d.TLVs.Has(smpp.TagDeliveryFailureReason) {
 		t.Errorf("response-only TLVs in the receipt: %v", d.TLVs)
 	}
-	log, err := g.router.store.QueryMessages(MessageFilter{})
-	if err != nil || len(log) != 1 || !strings.Contains(log[0].Reason, "SIM rejected the message") {
-		t.Errorf("log %+v %v", log, err)
+	if log := endedLog(t, g.router.store, 1); !strings.Contains(log[0].Reason, "SIM rejected the message") {
+		t.Errorf("log %+v", log[0])
 	}
 	time.Sleep(1500 * time.Millisecond)
 	if n := len(sc.submits(testDest)); n != 1 {
@@ -411,15 +412,17 @@ func TestValidityEnd(t *testing.T) {
 func TestHeldSubmitsInTheStore(t *testing.T) {
 	store := openTestStore(t)
 	now := time.Now()
-	for i, p := range []PendingSubmit{
-		{GwMsgID: "a", MSISDN: "+111", NextAttempt: now.Add(time.Hour)},
-		{GwMsgID: "b", MSISDN: "111", NextAttempt: now.Add(-time.Second)},
-		{GwMsgID: "c", MSISDN: "1112", NextAttempt: now.Add(time.Hour)},
-		{GwMsgID: "d", MSISDN: "111", EnqueuedAt: now.Add(-time.Second)}, // no policy
+	names := map[string]string{}
+	for _, n := range []string{"a", "b", "c", "d"} {
+		names[gwID(n)] = n
+	}
+	for _, p := range []PendingSubmit{
+		{GwMsgID: gwID("a"), MSISDN: "+111", NextAttempt: now.Add(time.Hour)},
+		{GwMsgID: gwID("b"), MSISDN: "111", NextAttempt: now.Add(-time.Second)},
+		{GwMsgID: gwID("c"), MSISDN: "1112", NextAttempt: now.Add(time.Hour)},
+		{GwMsgID: gwID("d"), MSISDN: "111", EnqueuedAt: now.Add(-time.Second)}, // no policy
 	} {
-		if err := store.EnqueueSubmitRetry(&p); err != nil {
-			t.Fatal(i, err)
-		}
+		storeWaiting(t, store, &p)
 	}
 	ids := func() string {
 		got, err := store.DrainSubmitRetries(0)
@@ -428,7 +431,7 @@ func TestHeldSubmitsInTheStore(t *testing.T) {
 		}
 		var s []string
 		for _, p := range got {
-			s = append(s, p.GwMsgID)
+			s = append(s, names[p.GwMsgID])
 		}
 		return strings.Join(s, "")
 	}
@@ -499,56 +502,41 @@ func TestDeliveryWindow(t *testing.T) {
 // After a crash, a message that was being delivered ends as unknown, and one
 // that was only waiting its turn is sent.
 func TestDeliveriesAfterACrash(t *testing.T) {
-	store := openTestStore(t)
+	url := pgtest.URL(t)
+	store := openStore(t, url, zaptest.NewLogger(t))
 	past := time.Now().Add(-time.Second)
-	sent := PendingSubmit{GwMsgID: "sent", ConnID: "rest-api", MSISDN: "111", NextAttempt: past}
-	waiting := PendingSubmit{GwMsgID: "waiting", ConnID: "rest-api", MSISDN: "111", NextAttempt: past}
-	for _, p := range []*PendingSubmit{&sent, &waiting} {
-		if err := store.SetMessageStatus(&MessageStatus{GwMsgID: p.GwMsgID, Status: "accepted"}); err != nil {
-			t.Fatal(err)
-		}
-		if err := store.EnqueueSubmitRetry(p); err != nil {
-			t.Fatal(err)
-		}
-	}
+	sent := PendingSubmit{GwMsgID: gwID("sent"), ConnID: "rest-api", MSISDN: "111", NextAttempt: past}
+	waiting := PendingSubmit{GwMsgID: gwID("waiting"), ConnID: "rest-api", MSISDN: "111", NextAttempt: past}
+	storeWaiting(t, store, &sent, &waiting)
 	if due, err := store.DrainSubmitRetries(0); len(due) != 2 || err != nil {
 		t.Fatal(due, err)
 	}
-	sent.Sent = true
-	if err := store.RecordDelivery(&sent); err != nil {
+	if err := store.MarkSent(&sent); err != nil {
 		t.Fatal(err)
 	}
 	// the results of these two were known, but maybe not reported yet
-	for _, p := range []*PendingSubmit{
-		{GwMsgID: "rejected", ConnID: "rest-api", Sent: true, Final: &finalReceipt{Stat: "UNDELIV", Err: "032", Reason: "refused"}},
-		{GwMsgID: "delivered", ConnID: "rest-api", Sent: true, SmscMsgID: "S-1"},
-	} {
-		if err := store.SetMessageStatus(&MessageStatus{GwMsgID: p.GwMsgID, Status: "accepted"}); err != nil {
-			t.Fatal(err)
-		}
-		if err := store.RecordDelivery(p); err != nil {
-			t.Fatal(err)
-		}
-	}
+	storeDelivery(t, store, &PendingSubmit{GwMsgID: gwID("rejected"), ConnID: "rest-api", Sent: true, Final: &finalReceipt{Stat: "UNDELIV", Err: "032", Reason: "refused"}})
+	storeDelivery(t, store, &PendingSubmit{GwMsgID: gwID("delivered"), ConnID: "rest-api", Sent: true, SmscMsgID: "S-1"})
 
-	r := NewRouter(store, newTestMetrics(), Config{}, store.logger) // the gateway starts again
+	store.abandon()
+	store = openStore(t, url, store.logger) // the gateway starts again
+	r := NewRouter(store, newTestMetrics(), Config{}, store.logger)
 	if err := r.RecoverDeliveries(); err != nil {
 		t.Fatal(err)
 	}
-	if st, err := store.GetMessageStatus("sent"); err != nil || st.DLRStatus != "UNKNOWN" {
-		t.Errorf("sent: %+v %v", st, err)
+	if st := logEntry(t, store, gwID("sent")); st.DLRStatus != "UNKNOWN" {
+		t.Errorf("sent: %+v", st)
 	}
-	if st, err := store.GetMessageStatus("rejected"); err != nil || st.DLRStatus != "UNDELIV" || st.Reason != "refused" {
-		t.Errorf("rejected: %+v %v", st, err)
+	if st := logEntry(t, store, gwID("rejected")); st.DLRStatus != "UNDELIV" || st.Reason != "refused" {
+		t.Errorf("rejected: %+v", st)
 	}
-	if st, err := store.GetMessageStatus("delivered"); err != nil || st.Status != "forwarded" || st.SmscMsgID != "S-1" {
-		t.Errorf("delivered: %+v %v", st, err)
+	if st := logEntry(t, store, gwID("delivered")); st.Status != "forwarded" || st.SmscMsgID != "S-1" {
+		t.Errorf("delivered: %+v", st)
 	}
 	due, err := store.DrainSubmitRetries(0)
-	if err != nil || len(due) != 1 || due[0].GwMsgID != "waiting" || due[0].Sent {
+	if err != nil || len(due) != 1 || due[0].GwMsgID != gwID("waiting") || due[0].Sent {
 		t.Errorf("queued again: %+v %v", due, err)
 	}
-	store.EndDelivery(waiting.GwMsgID)
 	if left, _ := store.ActiveDeliveries(); len(left) != 0 {
 		t.Errorf("left: %v", left)
 	}
@@ -574,25 +562,16 @@ func TestRESTMessageGetsTheReason(t *testing.T) {
 	sc.plans["1"] = []answer{absentAlertSet}
 	sc.plans["2"] = []answer{{status: 0x45, tlvs: smpp.TLVSet{smpp.TagAdditionalStatusInfoText: []byte("call barred\x00")}}}
 	g := deliveryGateway(t, sc, SouthboundPoolConfig{})
-	status := func(id string) *MessageStatus {
-		st, err := g.router.store.GetMessageStatus(id)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return st
-	}
-	for dest, want := range map[string]MessageStatus{
-		"1": {Status: "waiting", Reason: "absent subscriber"},
+	for dest, want := range map[string]MessageLogEntry{
+		"1": {Status: "accepted", waiting: true, Reason: "absent subscriber"},
 		"2": {Status: "failed", DLRStatus: "UNDELIV", Reason: "call barred"},
 	} {
-		id := "REST-" + dest
-		if err := g.router.store.SetMessageStatus(&MessageStatus{GwMsgID: id, Status: "accepted"}); err != nil {
-			t.Fatal(err)
-		}
-		g.router.forwardCh <- forwardTask{msg: &PendingSubmit{GwMsgID: id, ConnID: "rest-api", MSISDN: dest, RawBody: BuildSubmitSMBody("3", dest, []byte("hi"))}}
-		waitUntil(t, "status of "+id, func() bool { return status(id).Status != "accepted" })
-		if st := status(id); st.Status != want.Status || st.DLRStatus != want.DLRStatus || !strings.Contains(st.Reason, want.Reason) {
-			t.Errorf("%s: %+v, want %+v", id, st, want)
+		p := &PendingSubmit{GwMsgID: newMsgID(), ConnID: "rest-api", MSISDN: dest, RawBody: BuildSubmitSMBody("3", dest, []byte("hi"))}
+		storeNew(t, g.router.store, p)
+		g.router.forwardCh <- forwardTask{msg: p}
+		waitUntil(t, "a result for "+dest, func() bool { return logEntry(t, g.router.store, p.GwMsgID).Reason != "" })
+		if st := logEntry(t, g.router.store, p.GwMsgID); st.Status != want.Status || st.waiting != want.waiting || st.DLRStatus != want.DLRStatus || !strings.Contains(st.Reason, want.Reason) {
+			t.Errorf("%s: %+v, want %+v", dest, st, want)
 		}
 	}
 }
@@ -604,12 +583,10 @@ func TestExpiredMessageIsNotSent(t *testing.T) {
 	g := deliveryGateway(t, sc, SouthboundPoolConfig{})
 	waitUntil(t, "engine bound", func() bool { return g.router.server.GetConnection("engine") != nil })
 	now := time.Now()
-	if err := g.router.store.EnqueueSubmitRetry(&PendingSubmit{GwMsgID: "GW-old", ConnID: "engine", MSISDN: testDest, SourceAddr: "1",
+	storeWaiting(t, g.router.store, &PendingSubmit{GwMsgID: gwID("GW-old"), ConnID: "engine", MSISDN: testDest, SourceAddr: "1",
 		RawBody: BuildSubmitSMBody("1", testDest, []byte("hi")), NextAttempt: now.Add(-2 * time.Hour), Deadline: now.Add(-time.Hour),
-		LastError: &smpp.StatusError{Status: 8, TLVs: smpp.TLVSet{smpp.TagNetworkErrorCode: {3, 0, 6}}}}); err != nil {
-		t.Fatal(err)
-	}
-	d := g.collect(1, 5*time.Second)["GW-old"]
+		LastError: &smpp.StatusError{Status: 8, TLVs: smpp.TLVSet{smpp.TagNetworkErrorCode: {3, 0, 6}}}})
+	d := g.collect(1, 5*time.Second)[gwID("GW-old")]
 	if d == nil || !strings.Contains(string(d.Payload), "stat:EXPIRED err:006") {
 		t.Errorf("receipt %v", d)
 	}
@@ -630,11 +607,9 @@ func TestHeldMessageAfterARouteChange(t *testing.T) {
 		t.Fatal(err)
 	}
 	g.router.SetMTRoutes([]*MTRoute{{Prefix: "*", Strategy: "failover", Pools: []RoutePool{{Name: "plain"}}}})
-	if err := g.router.store.EnqueueSubmitRetry(&PendingSubmit{GwMsgID: "GW-1", ConnID: "engine", MSISDN: testDest, SourceAddr: "1",
-		RawBody: BuildSubmitSMBody("1", testDest, []byte("hi")), NextAttempt: time.Now(), Deadline: time.Now().Add(time.Hour)}); err != nil {
-		t.Fatal(err)
-	}
-	d := g.collect(1, 5*time.Second)["GW-1"]
+	storeWaiting(t, g.router.store, &PendingSubmit{GwMsgID: gwID("GW-1"), ConnID: "engine", MSISDN: testDest, SourceAddr: "1",
+		RawBody: BuildSubmitSMBody("1", testDest, []byte("hi")), NextAttempt: time.Now(), Deadline: time.Now().Add(time.Hour)})
+	d := g.collect(1, 5*time.Second)[gwID("GW-1")]
 	if d == nil || !strings.Contains(string(d.Payload), "stat:UNKNOWN") {
 		t.Errorf("receipt %v", d)
 	}
@@ -647,7 +622,7 @@ func TestRetriesToOneHandsetDoNotOverlap(t *testing.T) {
 	if !r.startRetrying("+111", "p") || r.startRetrying("111", "p") {
 		t.Error("two workers for one handset")
 	}
-	r.retryHeld([]*PendingSubmit{{GwMsgID: "a", MSISDN: "111", NextAttempt: time.Now(), Deadline: time.Now().Add(time.Hour)}})
+	r.retryHeld([]*PendingSubmit{{GwMsgID: gwID("a"), MSISDN: "111", NextAttempt: time.Now(), Deadline: time.Now().Add(time.Hour)}})
 	if n := r.store.PendingSubmitRetryCount(); n != 1 {
 		t.Errorf("%d messages put back, want 1", n)
 	}

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/idnteq/go-smsc/smpp"
@@ -43,7 +44,7 @@ func (r *Router) restFiltered(m *SMSSubmitRequest) (string, *FilterHit) {
 	if hit == nil {
 		return "", nil
 	}
-	id := fmt.Sprintf("rejected-%d", r.msgSeq.Add(1))
+	id := newMsgID()
 	r.metrics.FilteredTotal.WithLabelValues(hit.Filter).Inc()
 	r.metrics.Stage.count(stageRejected)
 	if r.store != nil {
@@ -52,11 +53,17 @@ func (r *Router) restFiltered(m *SMSSubmitRequest) (string, *FilterHit) {
 	return id, hit
 }
 
-// logRESTAccepted puts an accepted REST message in the message log.
-func (r *Router) logRESTAccepted(gwMsgID string, m *SMSSubmitRequest) {
-	if r.store != nil {
-		_ = r.store.LogMessage(&MessageLogEntry{GwMsgID: gwMsgID, ConnID: restAccount, SourceAddr: m.From, DestAddr: m.To, Status: "accepted"})
+// acceptREST stores a message from the REST API and sends it on its way.
+func (r *Router) acceptREST(m *SMSSubmitRequest, key string) (string, error) {
+	msg := &PendingSubmit{GwMsgID: newMsgID(), ConnID: restAccount, MSISDN: m.To, SourceAddr: m.From, RawBody: m.submitBody(), EnqueuedAt: time.Now(),
+		CallbackURL: m.CallbackURL, Reference: m.Reference, KeyID: key}
+	if err := r.acceptNow(msg); err != nil {
+		r.metrics.Stage.count(stageFailed)
+		return msg.GwMsgID, err
 	}
+	r.gwCorrelation.Set(msg.GwMsgID, newCorrelation(msg))
+	r.enqueueForward(forwardTask{msg: msg})
+	return msg.GwMsgID, nil
 }
 
 // SMSBatchRequest wraps multiple messages.
@@ -106,56 +113,12 @@ func (r *Router) HandleHTTPSubmit(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	// Generate gateway message ID
-	gwMsgID := r.nextMsgID()
-
-	// Build submit_sm PDU body
-	rawBody := body.submitBody()
-
-	// Store correlation
-	corr := &correlation{
-		GwMsgID:     gwMsgID,
-		NorthConnID: "rest-api", // Special marker for REST submissions
-		MSISDN:      body.To,
-		SubmittedAt: time.Now(),
-	}
-	r.gwCorrelation.Set(gwMsgID, corr)
-
 	// What is accepted must survive a crash.
-	stored := &PendingSubmit{GwMsgID: gwMsgID, ConnID: "rest-api", MSISDN: body.To, SourceAddr: body.From, RawBody: rawBody, EnqueuedAt: time.Now()}
-	if err := r.recordDelivery(stored); err != nil {
-		r.metrics.Stage.count(stageFailed)
+	gwMsgID, err := r.acceptREST(&body, keyID(req))
+	if err != nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "cannot store the message"})
 		return
 	}
-
-	// Write durable status for REST query lifecycle tracking.
-	if r.store != nil {
-		_ = r.store.SetMessageStatus(&MessageStatus{
-			GwMsgID:   gwMsgID,
-			To:        body.To,
-			From:      body.From,
-			Reference: body.Reference,
-			Status:    "accepted",
-			KeyID:     keyID(req),
-			UpdatedAt: time.Now(),
-		})
-	}
-	r.logRESTAccepted(gwMsgID, &body)
-
-	// Store callback record if callback URL provided
-	callbackURL := body.CallbackURL
-	if callbackURL != "" && r.store != nil {
-		_ = r.store.SetJSON("callback:"+gwMsgID, &CallbackRecord{
-			GwMsgID:     gwMsgID,
-			CallbackURL: callbackURL,
-			Reference:   body.Reference,
-		})
-	}
-
-	// Enqueue for southbound forwarding
-	r.enqueueForward(forwardTask{msg: stored})
-
 	r.metrics.SubmitTotal.WithLabelValues("rest_accepted").Inc()
 
 	writeJSON(w, http.StatusAccepted, SMSSubmitResponse{
@@ -202,7 +165,9 @@ func (r *Router) HandleHTTPBatchSubmit(w http.ResponseWriter, req *http.Request)
 		return
 	}
 
-	results := make([]SMSSubmitResponse, 0, len(batch.Messages))
+	// Side by side, so that they share a transaction.
+	results := make([]SMSSubmitResponse, len(batch.Messages))
+	var wg sync.WaitGroup
 	for i, msg := range batch.Messages {
 		if msg.CallbackURL == "" {
 			msg.CallbackURL = batch.CallbackURL
@@ -210,52 +175,19 @@ func (r *Router) HandleHTTPBatchSubmit(w http.ResponseWriter, req *http.Request)
 		if msg.Reference == "" && batch.ReferencePrefix != "" {
 			msg.Reference = fmt.Sprintf("%s-%d", batch.ReferencePrefix, i)
 		}
-		if id, hit := r.restFiltered(&msg); hit != nil {
-			results = append(results, SMSSubmitResponse{ID: id, Status: "rejected", To: msg.To, Reference: msg.Reference, Reason: hit.Reason()})
-			continue
-		}
-
-		gwMsgID := r.nextMsgID()
-		rawBody := msg.submitBody()
-
-		corr := &correlation{
-			GwMsgID: gwMsgID, NorthConnID: "rest-api",
-			MSISDN: msg.To, SubmittedAt: time.Now(),
-		}
-		r.gwCorrelation.Set(gwMsgID, corr)
-
-		stored := &PendingSubmit{GwMsgID: gwMsgID, ConnID: "rest-api", MSISDN: msg.To, SourceAddr: msg.From, RawBody: rawBody, EnqueuedAt: time.Now()}
-		if err := r.recordDelivery(stored); err != nil {
-			r.metrics.Stage.count(stageFailed)
-			results = append(results, SMSSubmitResponse{ID: gwMsgID, Status: "failed", To: msg.To, Reference: msg.Reference})
-			continue
-		}
-
-		// Write durable status for REST query lifecycle tracking.
-		if r.store != nil {
-			_ = r.store.SetMessageStatus(&MessageStatus{
-				GwMsgID:   gwMsgID,
-				To:        msg.To,
-				From:      msg.From,
-				Reference: msg.Reference,
-				Status:    "accepted",
-				KeyID:     keyID(req),
-				UpdatedAt: time.Now(),
-			})
-		}
-		r.logRESTAccepted(gwMsgID, &msg)
-
-		if msg.CallbackURL != "" && r.store != nil {
-			_ = r.store.SetJSON("callback:"+gwMsgID, &CallbackRecord{
-				GwMsgID: gwMsgID, CallbackURL: msg.CallbackURL,
-				Reference: msg.Reference,
-			})
-		}
-
-		r.enqueueForward(forwardTask{msg: stored})
-
-		results = append(results, SMSSubmitResponse{ID: gwMsgID, Status: "accepted", To: msg.To, Reference: msg.Reference})
+		wg.Go(func() {
+			if id, hit := r.restFiltered(&msg); hit != nil {
+				results[i] = SMSSubmitResponse{ID: id, Status: "rejected", To: msg.To, Reference: msg.Reference, Reason: hit.Reason()}
+				return
+			}
+			id, err := r.acceptREST(&msg, keyID(req))
+			results[i] = SMSSubmitResponse{ID: id, Status: "accepted", To: msg.To, Reference: msg.Reference}
+			if err != nil {
+				results[i].Status = "failed"
+			}
+		})
 	}
+	wg.Wait()
 
 	accepted := 0
 	for _, res := range results {
@@ -277,27 +209,21 @@ func (r *Router) HandleHTTPQuery(w http.ResponseWriter, req *http.Request) {
 
 	// Only the key that sent a message can read it.
 	if r.store != nil {
-		st, err := r.store.GetMessageStatus(id)
-		if err == nil && st != nil && st.KeyID != "" && st.KeyID == keyID(req) {
-			resp := map[string]any{
-				"id":     id,
-				"status": st.Status,
-				"to":     st.To,
+		e, err := r.store.GetMessage(id)
+		if err != nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "the database does not answer"})
+			return
+		}
+		if e != nil && e.keyID != "" && e.keyID == keyID(req) {
+			status := e.Status
+			if e.waiting {
+				status = "waiting" // for its next attempt
 			}
-			if st.From != "" {
-				resp["from"] = st.From
-			}
-			if st.Reference != "" {
-				resp["reference"] = st.Reference
-			}
-			if st.DLRStatus != "" {
-				resp["dlr_status"] = st.DLRStatus
-			}
-			if st.Reason != "" {
-				resp["reason"] = st.Reason
-			}
-			if st.SmscMsgID != "" {
-				resp["smsc_msg_id"] = st.SmscMsgID
+			resp := map[string]any{"id": id, "status": status, "to": e.DestAddr}
+			for k, v := range map[string]string{"from": e.SourceAddr, "reference": e.reference, "dlr_status": e.DLRStatus, "reason": e.Reason, "smsc_msg_id": e.SmscMsgID} {
+				if v != "" {
+					resp[k] = v
+				}
 			}
 			writeJSON(w, http.StatusOK, resp)
 			return

@@ -67,9 +67,8 @@ func TestNoWaySouthFailsVisibly(t *testing.T) {
 			if n := testutil.ToFloat64(g.router.metrics.RouteResolutions.WithLabelValues("mt", c.result)); n != 3 {
 				t.Errorf("%s counted %v, want 3 attempts", c.result, n)
 			}
-			log, err := g.router.store.QueryMessages(MessageFilter{})
-			if err != nil || len(log) != 1 || log[0].Status != "failed" || log[0].Reason != c.reason {
-				t.Errorf("message log %+v %v", log, err)
+			if log := endedLog(t, g.router.store, 1); log[0].Status != "failed" || log[0].Reason != c.reason {
+				t.Errorf("message log %+v", log[0])
 			}
 			if len(south.bodies) != 0 {
 				t.Error("sent to a pool that is down")
@@ -90,8 +89,10 @@ func TestHeldMessageKeepsItsDeadlineWhenTheRouteChanges(t *testing.T) {
 			routeAllTo(t, r, south)
 		}
 		// Held for hours: more attempts than an ordinary submit gets.
-		return r, &PendingSubmit{GwMsgID: "GW-1", ConnID: "engine", MSISDN: testDest, SourceAddr: "1234", Pool: "gone",
+		p := &PendingSubmit{GwMsgID: gwID("GW-1"), ConnID: "engine", MSISDN: testDest, SourceAddr: "1234", Pool: "gone",
 			RawBody: BuildSubmitSMBody("1234", testDest, []byte("hi")), RetryCount: r.maxSubmitRetries + 5, Deadline: time.Now().Add(20 * time.Hour)}
+		storeNew(t, r.store, p)
+		return r, p
 	}
 	held := func(t *testing.T, r *Router, routeNow string) *PendingSubmit {
 		t.Helper()
@@ -101,6 +102,7 @@ func TestHeldMessageKeepsItsDeadlineWhenTheRouteChanges(t *testing.T) {
 		if n := testutil.ToFloat64(r.metrics.SyntheticDLRTotal); n != 0 {
 			t.Fatal("the message was given up")
 		}
+		_ = r.store.Sync()
 		if n := r.store.PendingSubmitRetryCount(); n != 1 {
 			t.Fatalf("%d messages held, want 1", n)
 		}

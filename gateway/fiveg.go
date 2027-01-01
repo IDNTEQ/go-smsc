@@ -15,7 +15,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/cockroachdb/pebble"
 	"github.com/prometheus/client_golang/prometheus"
 	"go.uber.org/zap"
 
@@ -146,7 +145,7 @@ func (c *FiveGConfig) instanceIDs(store *MessageStore) error {
 	const key = "5g:nf-instance-ids"
 	var stored struct{ GMSC, IWMSC string }
 	if store != nil {
-		if err := store.GetJSON(key, &stored); err != nil && !errors.Is(err, pebble.ErrNotFound) {
+		if err := store.GetJSON(key, &stored); err != nil && !errors.Is(err, ErrNotFound) {
 			return fmt.Errorf("5G NF instance ids: %w", err)
 		}
 	}

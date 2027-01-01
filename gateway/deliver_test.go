@@ -254,14 +254,18 @@ func TestMOWaitsForItsClient(t *testing.T) {
 // as fast as another client takes them, next to many receipts that must wait.
 func TestStoredMOForAnyClient(t *testing.T) {
 	g := startNorth(t, answerWait, "a:pw")
+	var stored sync.WaitGroup // side by side, to share transactions
 	for i := range 3000 {
 		for _, pd := range []*PendingDeliver{{TargetConnID: "gone", ESMClass: 0x04}, {}, {TargetConnID: "gone"}} {
 			pd.EnqueuedAt, pd.PDUBody = time.Now(), BuildDeliverSMBody("1", "2", pd.ESMClass, fmt.Append(nil, pd.TargetConnID, i))
-			if err := g.store.EnqueueRetry(fmt.Sprint(pd.TargetConnID, pd.ESMClass, i), pd); err != nil {
-				t.Fatal(err)
-			}
+			stored.Go(func() {
+				if err := g.store.EnqueueRetry(fmt.Sprint(pd.TargetConnID, pd.ESMClass, i), pd); err != nil {
+					t.Error(err)
+				}
+			})
 		}
 	}
+	stored.Wait()
 	a := g.bind("a").thaw(0)
 	start := time.Now()
 	waitUntil(t, "all MO", func() bool { n, _ := a.count(); return n == 6000 })

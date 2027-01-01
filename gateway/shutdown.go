@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"cmp"
+	"errors"
 	"slices"
 	"time"
 
@@ -84,9 +85,9 @@ func (r *Router) putBack(p *PendingSubmit) {
 	p.NextAttempt = time.Now()
 	err := errNotKept
 	if r.store != nil {
-		err = r.store.EnqueueSubmitRetry(p)
+		err = r.store.Wait(p)
 	}
-	if err != nil {
+	if err != nil && !errors.Is(err, errStoreClosed) {
 		r.logger.Error("cannot put a message back at the stop", zap.String("gw_msg_id", p.GwMsgID), zap.Error(err))
 	}
 }

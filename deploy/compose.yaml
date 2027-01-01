@@ -1,16 +1,39 @@
-# docker compose example; build the image first: docker build -t smsc-gateway -f cmd/smsc-gateway/Dockerfile .
+# docker compose example. Build the image and make the secrets first:
+#   docker build -t smsc-gateway -f cmd/smsc-gateway/Dockerfile .
+#   openssl rand -hex 32 > secret.key
+#   echo "DB_PASSWORD=$(openssl rand -hex 16)" > .env
 services:
+  db:
+    image: postgres:18
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: smsc
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+    volumes:
+      - db:/var/lib/postgresql
+    shm_size: 256m
+    healthcheck:
+      test: pg_isready -U smsc
+      interval: 5s
+
   smsc-gateway:
     image: smsc-gateway
     restart: unless-stopped
+    depends_on:
+      db: {condition: service_healthy}
     ports: ["2776:2776", "8080:8080", "9090:9090"]
     environment:
-      GW_DATA_DIR: /data
+      GW_DATABASE_URL: postgres://smsc:${DB_PASSWORD}@db:5432/smsc
+      GW_SECRET_KEY_FILE: /run/secrets/smsc_key
+      GW_INSTANCE: smsc-1
     env_file: smsc-gateway.env           # the other GW_* settings
-    volumes:
-      - data:/data
+    secrets: [smsc_key]
     # Docker kills after 10 s unless told otherwise. GW_DRAIN_TIMEOUT_SEC (60) plus 15 s; raise them together.
     stop_grace_period: 75s
 
+secrets:
+  smsc_key:
+    file: secret.key
+
 volumes:
-  data:
+  db:

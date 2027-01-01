@@ -3,18 +3,18 @@ package gateway
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
-	"strconv"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
-	"github.com/cockroachdb/pebble"
 	"go.uber.org/zap"
 )
 
@@ -28,11 +28,10 @@ import (
 // pause after each failure, and one callback at a time tries it again.
 
 const (
-	webhookPrefix = "webhook:"
-	webhookFirst  = 10   // requests at the same time to a target at first
-	webhookMax    = 50   // and at most
-	webhookTotal  = 1000 // to all targets
-	webhookRead   = 64   // callbacks of a target in memory that wait
+	webhookFirst = 10   // requests at the same time to a target at first
+	webhookMax   = 50   // and at most
+	webhookTotal = 1000 // to all targets
+	webhookRead  = 64   // callbacks of a target in memory that wait
 	// webhookTimeout is how long a target has to answer.
 	webhookTimeout = 10 * time.Second
 	// webhookPause is the wait between two tries of a target that fails.
@@ -53,16 +52,22 @@ const (
 	callbackFailed    = "failed"
 )
 
-// queuedCallback is stored under "webhook:{target}:{due}:{n}" until its target
-// took it or it is given up.
+// queuedCallback is stored until its target took it or it is given up.
 type queuedCallback struct {
-	URL      string          `json:"url"`
-	GwMsgID  string          `json:"gw_msg_id,omitempty"` // of a receipt; an MO has none
-	Payload  json.RawMessage `json:"payload"`
-	Queued   time.Time       `json:"queued"`
-	Attempts int             `json:"attempts,omitempty"`
+	URL      string
+	GwMsgID  string // of a receipt; an MO has none
+	Payload  []byte
+	Queued   time.Time
+	Attempts int
 
-	key string
+	id  msgUUID
+	due time.Time
+}
+
+// newCallback returns a callback that is due now.
+func newCallback(url, gwMsgID string, payload []byte) *queuedCallback {
+	now := time.Now()
+	return &queuedCallback{URL: url, GwMsgID: gwMsgID, Payload: payload, Queued: now, due: now, id: newUUIDv7(now)}
 }
 
 type webhooks struct {
@@ -73,7 +78,6 @@ type webhooks struct {
 	maxAge  time.Duration
 	pause   time.Duration
 	total   int
-	seq     func() uint64
 
 	ctx    context.Context // of the requests
 	cancel context.CancelFunc
@@ -83,7 +87,7 @@ type webhooks struct {
 	targets map[string]*webhookTarget
 	flying  int              // requests now
 	blocked []*webhookTarget // wait for one of total
-	first   map[string]chan error
+	first   map[msgUUID]chan error
 	stopped bool
 	sending sync.WaitGroup
 }
@@ -91,9 +95,12 @@ type webhooks struct {
 // webhookTarget is a target with something in its queue. webhooks.mu guards it.
 type webhookTarget struct {
 	name    string
-	queued  int             // in the store, with those in flight
-	flying  map[string]bool // keys of those in flight
+	queued  int              // in the store, with those in flight
+	flying  map[msgUUID]bool // those in flight
 	next    []*queuedCallback
+	reading bool      // next is being read from the store
+	more    bool      // something came meanwhile
+	gone    int       // goes up when callbacks are given up without an attempt
 	limit   int       // requests at the same time
 	paused  time.Time // until then
 	blocked bool
@@ -101,31 +108,24 @@ type webhookTarget struct {
 	wake    time.Time // when timer fires
 }
 
-func newWebhooks(client *http.Client, store *MessageStore, metrics *Metrics, logger *zap.Logger, maxAge time.Duration, seq func() uint64) *webhooks {
+func newWebhooks(client *http.Client, store *MessageStore, metrics *Metrics, logger *zap.Logger, maxAge time.Duration) *webhooks {
 	if maxAge <= 0 {
 		maxAge = time.Hour
 	}
-	w := &webhooks{client: client, store: store, metrics: metrics, logger: logger, maxAge: maxAge, pause: webhookPause, total: webhookTotal, seq: seq,
-		targets: map[string]*webhookTarget{}, first: map[string]chan error{}}
+	w := &webhooks{client: client, store: store, metrics: metrics, logger: logger, maxAge: maxAge, pause: webhookPause, total: webhookTotal,
+		targets: map[string]*webhookTarget{}, first: map[msgUUID]chan error{}}
 	w.ctx, w.cancel = context.WithCancel(context.Background())
 	w.end = sync.OnceFunc(w.stop)
 	if store == nil {
 		return w
 	}
-	if err := w.takeOver(); err != nil {
-		logger.Error("cannot take over the callbacks of an earlier version", zap.Error(err))
-	}
-	err := store.ScanPrefix(webhookPrefix, func(key string, _ []byte) error {
-		if esc, _, ok := strings.Cut(key[len(webhookPrefix):], ":"); ok {
-			if name, err := url.QueryUnescape(esc); err == nil {
-				w.target(name).queued++
-				metrics.CallbacksWaiting.Inc()
-			}
-		}
-		return nil
-	})
+	targets, err := store.CallbackTargets()
 	if err != nil {
 		logger.Error("cannot read the callbacks that wait", zap.Error(err))
+	}
+	for name, n := range targets {
+		w.target(name).queued = n
+		metrics.CallbacksWaiting.Add(float64(n))
 	}
 	return w
 }
@@ -165,57 +165,56 @@ func targetOf(raw string) string {
 	return strings.ToLower(u.Scheme + "://" + u.Host)
 }
 
-func queuePrefix(target string) string { return webhookPrefix + url.QueryEscape(target) + ":" }
-
-func (w *webhooks) newKey(target string, due time.Time) string {
-	return fmt.Sprintf("%s%020d:%020d", queuePrefix(target), due.UnixNano(), w.seq())
-}
-
 // target returns the state of a target. Hold mu.
 func (w *webhooks) target(name string) *webhookTarget {
 	t := w.targets[name]
 	if t == nil {
-		t = &webhookTarget{name: name, flying: map[string]bool{}, limit: webhookFirst}
+		t = &webhookTarget{name: name, flying: map[msgUUID]bool{}, limit: webhookFirst}
 		w.targets[name] = t
 	}
 	return t
 }
 
-// add queues a callback, due now. It is in the store when add returns nil. done
-// lists keys that go in the same write. With first, the result of the first
-// attempt comes there.
-func (w *webhooks) add(c *queuedCallback, first chan error, done ...string) error {
-	name, now := targetOf(c.URL), time.Now()
-	key := w.newKey(name, now)
-	c.Queued, c.key = now, key
-	w.mu.Lock()
-	t := w.target(name)
-	t.queued++
-	if first != nil {
-		w.first[key] = first
-	}
-	w.mu.Unlock()
-	w.logState(c, callbackWaiting, nil) // before it can be sent
-	err := w.store.replace(done, key, c)
+// add queues a callback. It is in the store when add returns nil. With first,
+// the result of the first attempt comes there.
+func (w *webhooks) add(c *queuedCallback, first chan error) error {
+	w.coming(c, first)
+	err := w.store.PutCallback(c)
+	w.stored(c, err)
+	return err
+}
 
+// coming notes a callback that is being stored now, until stored.
+func (w *webhooks) coming(c *queuedCallback, first chan error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	w.target(targetOf(c.URL)).queued++
+	if first != nil {
+		w.first[c.id] = first
+	}
+}
+
+// stored sends a callback that is in the store now, unless err says it is not.
+func (w *webhooks) stored(c *queuedCallback, err error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	t := w.target(targetOf(c.URL))
 	if err != nil {
 		t.queued--
-		delete(w.first, key)
+		delete(w.first, c.id)
 		w.forget(t)
-		return err
+		return
 	}
 	w.metrics.CallbacksWaiting.Inc()
+	t.more = true
 	w.pump(t)
-	return nil
 }
 
 // notWaiting: nobody waits for the first attempt any more.
 func (w *webhooks) notWaiting(c *queuedCallback) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	delete(w.first, c.key)
+	delete(w.first, c.id)
 }
 
 // forget drops the state of a target with nothing queued. Hold mu.
@@ -244,21 +243,16 @@ func (w *webhooks) pump(t *webhookTarget) {
 			return
 		}
 		if len(t.next) == 0 {
-			due, err := w.read(t)
-			if err != nil {
-				w.logger.Error("cannot read the callbacks that wait", zap.String("target", t.name), zap.Error(err))
-				due = time.Now().Add(w.pause)
+			if !t.reading && t.queued > len(t.flying) {
+				t.reading, t.more = true, false
+				w.sending.Add(1)
+				go w.read(t, slices.Collect(maps.Keys(t.flying)), t.gone)
 			}
-			if len(t.next) == 0 {
-				if !due.IsZero() {
-					w.wakeAt(t, due)
-				}
-				return
-			}
+			return // read goes on
 		}
 		c := t.next[0]
 		t.next = t.next[1:]
-		t.flying[c.key] = true
+		t.flying[c.id] = true
 		w.flying++
 		w.sending.Add(1)
 		go w.send(t, c)
@@ -286,39 +280,34 @@ func (w *webhooks) wakeAt(t *webhookTarget, at time.Time) {
 	t.timer = timer
 }
 
-var errRead = errors.New("read enough")
-
-// read takes the next callbacks that are due from the store. If there are none
-// it returns when the first one is, zero if the queue is empty. Hold mu.
-func (w *webhooks) read(t *webhookTarget) (due time.Time, err error) {
-	prefix, now := queuePrefix(t.name), time.Now().UnixNano()
-	err = w.store.ScanPrefix(prefix, func(key string, data []byte) error {
-		if t.flying[key] {
-			return nil
-		}
-		digits, _, _ := strings.Cut(key[len(prefix):], ":")
-		at, err := strconv.ParseInt(digits, 10, 64)
-		if err != nil {
-			return nil
-		}
-		if at > now {
-			due = time.Unix(0, at)
-			return errRead
-		}
-		c := &queuedCallback{key: key}
-		if err := json.Unmarshal(data, c); err != nil {
-			w.logger.Error("a stored callback does not decode", zap.String("key", key), zap.Error(err))
-			return nil
-		}
-		if t.next = append(t.next, c); len(t.next) == webhookRead {
-			return errRead
-		}
-		return nil
-	})
-	if errors.Is(err, errRead) {
-		err = nil
+// read takes the next callbacks of a target that are due from the store, and
+// sends them. flying are those it does not want.
+func (w *webhooks) read(t *webhookTarget, flying []msgUUID, gone int) {
+	defer w.sending.Done()
+	list, err := w.store.NextCallbacks(t.name, flying, webhookRead)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	t.reading = false
+	if err != nil {
+		w.logger.Error("cannot read the callbacks that wait", zap.String("target", t.name), zap.Error(err))
+		w.wakeAt(t, time.Now().Add(w.pause))
+		return
 	}
-	return due, err
+	if t.gone != gone {
+		list, t.more = nil, true // some of them may be given up by now
+	}
+	now := time.Now()
+	for _, c := range list {
+		if c.due.After(now) {
+			w.wakeAt(t, c.due)
+			break
+		}
+		t.next = append(t.next, c)
+	}
+	if len(t.next) > 0 || t.more {
+		w.pump(t)
+	}
+	w.forget(t)
 }
 
 // send makes one attempt and records its result.
@@ -345,19 +334,19 @@ func (w *webhooks) send(t *webhookTarget, c *queuedCallback) {
 			zap.Int("attempts", c.Attempts), zap.Error(err))
 		w.metrics.CallbackTotal.WithLabelValues("retry").Inc()
 		w.logState(c, callbackWaiting, err)
-		due := time.Now().Add(webhookDelays[min(c.Attempts, len(webhookDelays))-1])
-		if err := w.store.replace([]string{c.key}, w.newKey(t.name, due), c); err != nil {
+		c.due = time.Now().Add(webhookDelays[min(c.Attempts, len(webhookDelays))-1])
+		if err := w.store.PutCallback(c); err != nil {
 			w.logger.Error("cannot store a callback for its next attempt", zap.String("gw_msg_id", c.GwMsgID), zap.Error(err))
 		}
 	}
 
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if ch := w.first[c.key]; ch != nil {
-		delete(w.first, c.key)
+	if ch := w.first[c.id]; ch != nil {
+		delete(w.first, c.id)
 		ch <- err
 	}
-	delete(t.flying, c.key)
+	delete(t.flying, c.id)
 	w.flying--
 	if gone {
 		t.queued--
@@ -388,38 +377,40 @@ func (w *webhooks) send(t *webhookTarget, c *queuedCallback) {
 // expire gives up what is too old for a target that fails, without an attempt
 // for each: its queue would only grow. Hold mu; expire lets go of it meanwhile.
 func (w *webhooks) expire(t *webhookTarget, reason error) {
-	var old []*queuedCallback
-	seen := 0
-	err := w.store.ScanPrefix(queuePrefix(t.name), func(key string, data []byte) error {
-		if seen++; seen > webhookExpire {
-			return errRead
-		}
-		c := &queuedCallback{key: key}
-		if !t.flying[key] && json.Unmarshal(data, c) == nil && time.Since(c.Queued) > w.maxAge {
-			old = append(old, c)
-			t.flying[key] = true // nobody else takes it
-		}
-		return nil
-	})
-	if err != nil && !errors.Is(err, errRead) {
+	skip := slices.Collect(maps.Keys(t.flying))
+	t.next = nil // may hold some of them
+	w.mu.Unlock()
+	old, err := w.store.OldCallbacks(t.name, time.Now().Add(-w.maxAge), skip, webhookExpire)
+	w.mu.Lock()
+	if err != nil {
 		w.logger.Error("cannot read the callbacks that wait", zap.String("target", t.name), zap.Error(err))
 	}
+	old = slices.DeleteFunc(old, func(c *queuedCallback) bool { return t.flying[c.id] }) // taken meanwhile
 	if len(old) == 0 {
 		return
 	}
-	t.next = nil // may hold some of them
+	for _, c := range old {
+		t.flying[c.id] = true // nobody else takes it
+	}
+	t.next = nil
+	t.gone++
 	w.mu.Unlock()
-	removed := 0
+	var removed atomic.Int64
+	var wg sync.WaitGroup
 	for _, c := range old {
 		w.giveUp(c, fmt.Errorf("too old, and the target fails: %w", reason))
-		if w.remove(c) {
-			removed++
-		}
+		wg.Go(func() {
+			if w.remove(c) {
+				removed.Add(1)
+			}
+		})
 	}
+	wg.Wait()
 	w.mu.Lock()
-	t.queued -= removed
+	t.gone++
+	t.queued -= int(removed.Load())
 	for _, c := range old {
-		delete(t.flying, c.key)
+		delete(t.flying, c.id)
 	}
 	w.logger.Error("callbacks given up: the target has failed for too long", zap.String("target", t.name),
 		zap.Int("callbacks", len(old)), zap.Duration("max_age", w.maxAge), zap.Error(reason))
@@ -431,7 +422,7 @@ func (w *webhooks) giveUp(c *queuedCallback, err error) {
 }
 
 func (w *webhooks) remove(c *queuedCallback) bool {
-	if err := w.store.replace([]string{c.key}, "", nil); err != nil {
+	if err := w.store.DropCallback(c); err != nil {
 		w.logger.Error("cannot remove a callback from the store", zap.String("gw_msg_id", c.GwMsgID), zap.Error(err))
 		return false
 	}
@@ -448,11 +439,7 @@ func (w *webhooks) logState(c *queuedCallback, state string, err error) {
 	if err != nil {
 		reason = fmt.Sprintf("%v (attempts: %d)", err, c.Attempts)
 	}
-	if err := w.store.UpdateMessageLog(c.GwMsgID, func(e *MessageLogEntry) {
-		e.Callback, e.CallbackReason = state, reason
-	}); err != nil {
-		w.logger.Error("cannot write the message log", zap.String("gw_msg_id", c.GwMsgID), zap.Error(err))
-	}
+	w.store.SetCallbackState(c.GwMsgID, state, reason)
 }
 
 // callbackStatus is an HTTP answer that is not 2xx.
@@ -490,69 +477,4 @@ func postCallback(ctx context.Context, client *http.Client, target string, body 
 		return callbackStatus(resp.StatusCode)
 	}
 	return nil
-}
-
-// replace writes an entry (none if key is "") and deletes others in one step.
-func (s *MessageStore) replace(old []string, key string, v any) error {
-	batch := s.db.NewBatch()
-	defer func() { _ = batch.Close() }()
-	for _, k := range old {
-		_ = batch.Delete([]byte(k), nil)
-	}
-	if key != "" {
-		data, err := json.Marshal(v)
-		if err != nil {
-			return err
-		}
-		_ = batch.Set([]byte(key), data, nil)
-	}
-	defer s.unsynced.Store(true)
-	return batch.Commit(pebble.NoSync)
-}
-
-// takeOver moves what earlier versions were sending again into the queue: MO
-// ("mo-callback:") and, up to 0.5, receipts ("callback-retry:").
-func (w *webhooks) takeOver() error {
-	if err := w.store.ScanPrefix("mo-callback:", func(key string, data []byte) error {
-		var mo struct {
-			URL     string          `json:"url"`
-			Payload json.RawMessage `json:"payload"`
-		}
-		if err := json.Unmarshal(data, &mo); err != nil {
-			return nil
-		}
-		c := &queuedCallback{URL: mo.URL, Payload: mo.Payload, Queued: time.Now()}
-		return w.store.replace([]string{key}, w.newKey(targetOf(c.URL), c.Queued), c)
-	}); err != nil {
-		return err
-	}
-	return w.store.ScanPrefix("callback-retry:", func(key string, data []byte) error {
-		var cb struct {
-			CallbackRecord
-			Payload json.RawMessage `json:"payload"` // not up to 0.5
-		}
-		if err := json.Unmarshal(data, &cb); err != nil {
-			return nil
-		}
-		move := func(c *queuedCallback) error {
-			c.Queued = time.Now()
-			return w.store.replace([]string{key, "callback:" + cb.GwMsgID}, w.newKey(targetOf(c.URL), c.Queued), c)
-		}
-		if len(cb.Payload) > 0 {
-			return move(&queuedCallback{URL: cb.CallbackURL, GwMsgID: cb.GwMsgID, Payload: cb.Payload})
-		}
-		st, err := w.store.GetMessageStatus(cb.GwMsgID)
-		if err != nil {
-			return err
-		}
-		if st == nil || st.DLRStatus == "" {
-			w.logger.Error("callback given up: the result of the message is unknown", zap.String("gw_msg_id", cb.GwMsgID))
-			return w.store.replace([]string{key, "callback:" + cb.GwMsgID}, "", nil)
-		}
-		c, err := receiptCallback(&cb.CallbackRecord, st.DLRStatus, st.To, st.From, st.UpdatedAt)
-		if err != nil {
-			return err
-		}
-		return move(c)
-	})
 }

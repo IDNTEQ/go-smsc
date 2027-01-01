@@ -27,7 +27,7 @@ type Config struct {
 	BootstrapFile string
 
 	// Store
-	DataDir         string // GW_DATA_DIR, required
+	DatabaseURL     string // GW_DATABASE_URL, required
 	MessageTTL      time.Duration
 	CleanupInterval time.Duration
 
@@ -90,8 +90,7 @@ type Config struct {
 	// trusted. Empty: the header is ignored.
 	IdentitySecretFile string
 	// SecretKeyFile (GW_SECRET_KEY_FILE) holds the key that seals the
-	// passwords of next-hop pools in the store. Empty: secret.key in the data
-	// directory, made on the first start.
+	// passwords of next-hop pools in the database. Empty: none can be stored.
 	SecretKeyFile string
 	// AuditRetentionDays (GW_AUDIT_RETENTION_DAYS) is how long the audit log
 	// keeps an entry (default 400).
@@ -137,8 +136,8 @@ func (c Config) InstanceName() string {
 // Validate refuses settings the gateway cannot start with, all at once.
 func (c Config) Validate() error {
 	var e envReader
-	if c.DataDir == "" {
-		e.bad("GW_DATA_DIR is required: the directory of the message store. It must survive a restart, or accepted messages are lost")
+	if c.DatabaseURL == "" {
+		e.bad("GW_DATABASE_URL is required: the PostgreSQL database for messages and settings, e.g. postgres://smsc:password@db:5432/smsc")
 	}
 	if c.Mode != "production" && c.Mode != "lab" {
 		e.bad("GW_MODE: production or lab")
@@ -197,7 +196,7 @@ func LoadConfig() (Config, error) {
 		BootstrapClients: e.list("GW_BOOTSTRAP_CLIENTS", ""),
 		BootstrapFile:    e.str("GW_BOOTSTRAP_FILE", ""),
 
-		DataDir:         e.str("GW_DATA_DIR", ""),
+		DatabaseURL:     e.str("GW_DATABASE_URL", ""),
 		MessageTTL:      e.units("GW_MESSAGE_TTL_HOURS", 24, 1, time.Hour),
 		CleanupInterval: e.units("GW_CLEANUP_INTERVAL_MIN", 5, 1, time.Minute),
 

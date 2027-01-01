@@ -57,8 +57,7 @@ func (r *Router) awaitRejectReceipt(p *PendingSubmit, status uint32) {
 	}
 	// If the gateway stops during the wait, the receipt is sent after the next start.
 	final := rs.receipt()
-	_ = r.recordDelivery(&PendingSubmit{GwMsgID: p.GwMsgID, ConnID: p.ConnID, MSISDN: p.MSISDN, SourceAddr: p.SourceAddr, RawBody: p.RawBody,
-		Sent: true, Final: &final})
+	r.setFinal(p, final)
 	// The timer is set under the lock, before a receipt can take the entry.
 	r.rejected.mu.Lock()
 	defer r.rejected.mu.Unlock()

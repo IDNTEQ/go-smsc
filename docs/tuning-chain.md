@@ -57,9 +57,7 @@ that allows 10,000.
 | go-smsc | its window. They are not sent again; the sender gets a receipt with `UNKNOWN` |
 | The gateway, or the network behind it | all it had in progress, reported in the same way |
 
-go-smsc writes to the disk every 10 ms. When it crashes, messages it accepted in the last 10 ms or so
-can be lost without a receipt, waiting ones too: at 1,000 per second about ten. The window does not
-change that.
+Messages that go-smsc had accepted and not sent yet are not lost; they go out after the restart.
 
 So the window between go-smsc and a gateway is most of the price of a crash. If a doubtful message is
 expensive, as for a SIM command, set it to rate × answer time and no higher.

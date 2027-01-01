@@ -81,8 +81,8 @@ func run(stop context.Context, cfg gateway.Config, logger *zap.Logger) error {
 	// 1. Metrics
 	metrics := gateway.NewMetrics(cfg.InstanceName())
 
-	// 2. Pebble message store
-	store, err := gateway.NewMessageStore(cfg.DataDir, logger.Named("store"))
+	// 2. Message store in PostgreSQL
+	store, err := gateway.NewMessageStore(ctx, cfg.DatabaseURL, cfg.InstanceName(), logger.Named("store"))
 	if err != nil {
 		return err
 	}
@@ -102,18 +102,16 @@ func run(stop context.Context, cfg gateway.Config, logger *zap.Logger) error {
 	}
 	router.SetSettings(settings)
 
-	// 4. Route config store (persists routes and pool configs in Pebble; pool
-	// passwords sealed with the secret key)
-	secretKey, err := cfg.SecretKey()
+	// 4. Route config store (persists routes and pool configs; pool passwords
+	// sealed with the secret key)
+	secretBox, err := cfg.SecretBox()
 	if err != nil {
 		return err
 	}
-	if cfg.SecretKeyFile == "" {
-		logger.Warn("GW_SECRET_KEY_FILE is not set: pool passwords are sealed with a key in the data directory; keep the data directory private or set GW_SECRET_KEY_FILE",
-			zap.String("key_file", cfg.SecretKeyPath()))
+	if secretBox == nil {
+		logger.Warn("GW_SECRET_KEY_FILE is not set: a next-hop pool with a password cannot be stored")
 	}
-	secretBox, err := gateway.NewSecretBox(secretKey)
-	if err != nil {
+	if err := secretBox.Check(store); err != nil {
 		return err
 	}
 	routeConfig := gateway.NewRouteConfigStore(store, secretBox)
@@ -144,7 +142,7 @@ func run(stop context.Context, cfg gateway.Config, logger *zap.Logger) error {
 	}
 	router.SetMORoutes(moRoutes)
 
-	// Load persisted pool configs from Pebble and connect each; one that does
+	// Load persisted pool configs and connect each; one that does
 	// not connect now is tried again in the background.
 	poolConfigs, err := routeConfig.LoadAllPoolConfigs()
 	if err != nil {
@@ -360,7 +358,15 @@ func run(stop context.Context, cfg gateway.Config, logger *zap.Logger) error {
 
 	// 13. Wait for shutdown
 	started() // from here on a stop drains first
-	<-stop.Done()
+	select {
+	case <-stop.Done():
+	case <-store.Lost():
+		// Another gateway sends these messages now. Nothing here may go on, not
+		// even to close: that would answer clients for messages of the other.
+		logger.Error("exiting at once", zap.Error(gateway.ErrClaimLost))
+		_ = logger.Sync()
+		os.Exit(1)
+	}
 	server.StopAccepting()
 	router.Drain(time.Duration(cfg.DrainTimeoutSec)*time.Second, secondSignal)
 	cancel()
@@ -373,7 +379,7 @@ func run(stop context.Context, cfg gateway.Config, logger *zap.Logger) error {
 			if err != nil {
 				logger.Error("cannot sync the store", zap.Error(err))
 			}
-		case <-time.After(time.Second): // the disk hangs: that must not hold up the exit
+		case <-time.After(time.Second): // that must not hold up the exit
 			logger.Error("the store does not sync: exiting without it")
 		}
 		_ = logger.Sync()

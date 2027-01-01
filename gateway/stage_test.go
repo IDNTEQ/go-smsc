@@ -12,6 +12,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"go.uber.org/zap/zaptest"
 
+	"github.com/idnteq/go-smsc/internal/pgtest"
 	"github.com/idnteq/go-smsc/smpp"
 )
 
@@ -98,33 +99,23 @@ func TestStageInstanceName(t *testing.T) {
 
 // The store counts its queues by what the messages wait for, also after a restart.
 func TestStageSubmitQueuesSurviveARestart(t *testing.T) {
-	dir := t.TempDir()
-	open := func() *MessageStore {
-		s, err := NewMessageStore(dir, zaptest.NewLogger(t))
-		if err != nil {
-			t.Fatal(err)
-		}
-		return s
-	}
-	s := open()
+	url := pgtest.URL(t)
+	s := openStore(t, url, zaptest.NewLogger(t))
 	now := time.Now()
 	for _, p := range []*PendingSubmit{
-		{GwMsgID: "ready", EnqueuedAt: now},
-		{GwMsgID: "retry", RetryCount: 1, EnqueuedAt: now},
-		{GwMsgID: "throttled", MSISDN: "1", EnqueuedAt: now, NextAttempt: now.Add(time.Hour), Deadline: now.Add(2 * time.Hour)},
-		{GwMsgID: "absent", MSISDN: "2", EnqueuedAt: now, NextAttempt: now.Add(time.Hour), Deadline: now.Add(2 * time.Hour), AwaitHandset: true},
+		{GwMsgID: gwID("ready"), EnqueuedAt: now},
+		{GwMsgID: gwID("retry"), RetryCount: 1, EnqueuedAt: now},
+		{GwMsgID: gwID("throttled"), MSISDN: "1", EnqueuedAt: now, NextAttempt: now.Add(time.Hour), Deadline: now.Add(2 * time.Hour)},
+		{GwMsgID: gwID("absent"), MSISDN: "2", EnqueuedAt: now, NextAttempt: now.Add(time.Hour), Deadline: now.Add(2 * time.Hour), AwaitHandset: true},
 	} {
-		if err := s.EnqueueSubmitRetry(p); err != nil {
-			t.Fatal(err)
-		}
+		storeWaiting(t, s, p)
 	}
 	want := [queueCount]int{1, 2, 1}
 	if got := s.SubmitQueues(); got != want {
 		t.Fatalf("queues %v, want %v", got, want)
 	}
 	_ = s.Close()
-	s = open()
-	defer func() { _ = s.Close() }()
+	s = openStore(t, url, s.logger)
 	if got := s.SubmitQueues(); got != want {
 		t.Fatalf("after a restart %v, want %v", got, want)
 	}
@@ -185,7 +176,9 @@ func TestStageBackpressureGiveUpCountsFailed(t *testing.T) {
 	failed := func() float64 { return outcomeTotal(r.metrics.Stage, stageFailed) }
 
 	msg := func(id string, retries int) *PendingSubmit {
-		return &PendingSubmit{GwMsgID: id, ConnID: "conn", MSISDN: "491700000001", SourceAddr: "1234", RawBody: []byte{0}, RetryCount: retries}
+		p := &PendingSubmit{GwMsgID: gwID(id), ConnID: "conn", MSISDN: "491700000001", SourceAddr: "1234", RawBody: []byte{0}, RetryCount: retries}
+		storeNew(t, r.store, p)
+		return p
 	}
 	old := msg("gw-1", r.maxSubmitRetries)
 	old.ThrottledSince = time.Now().Add(-throttledMaxAge)
@@ -204,12 +197,13 @@ func TestStageBackpressureGiveUpCountsFailed(t *testing.T) {
 		t.Fatalf("queued for a retry: failed = %v, want 1", got)
 	}
 
-	past := &PendingSubmit{GwMsgID: "gw-4", ConnID: "conn", MSISDN: "491700000001", Deadline: time.Now().Add(-time.Second)}
+	past := &PendingSubmit{GwMsgID: gwID("gw-4"), ConnID: "conn", MSISDN: "491700000001", Deadline: time.Now().Add(-time.Second)}
+	storeNew(t, r.store, past)
 	r.holdSubmit(past, time.Second, "throttled", true)
 	if got := failed(); got != 2 {
 		t.Fatalf("held past its deadline after back-pressure: failed = %v, want 2", got)
 	}
-	past2 := &PendingSubmit{GwMsgID: "gw-5", ConnID: "conn", MSISDN: "491700000001", Deadline: time.Now().Add(-time.Second)}
+	past2 := &PendingSubmit{GwMsgID: gwID("gw-5"), ConnID: "conn", MSISDN: "491700000001", Deadline: time.Now().Add(-time.Second)}
 	r.holdSubmit(past2, time.Second, "absent", false)
 	if got := failed(); got != 2 {
 		t.Fatalf("held past its deadline after a counted attempt: failed = %v, want 2", got)

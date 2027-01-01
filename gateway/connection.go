@@ -30,7 +30,8 @@ type Connection struct {
 	createdAt time.Time
 	logger    *zap.Logger
 
-	unanswered unanswered // deliver_sm without an answer (deliver.go)
+	submitAnswers submitAnswers // stored submits to be answered (accept.go)
+	unanswered    unanswered    // deliver_sm without an answer (deliver.go)
 
 	// Activity tracking for stale connection detection.
 	lastActivity atomic.Int64 // Unix nanoseconds of last PDU received
@@ -358,8 +359,10 @@ type writeGroup struct {
 // session, which answers each submit_sm, does not queue behind every receipt.
 // An engine that does not read for writeWait loses its session: part of the PDU
 // may be on the wire, and the writer must not wait for it forever.
-func (c *Connection) WritePDU(pdu *smpp.PDU) error {
-	data := smpp.EncodePDU(pdu)
+func (c *Connection) WritePDU(pdu *smpp.PDU) error { return c.write(smpp.EncodePDU(pdu)) }
+
+// write is WritePDU for one or more encoded PDUs.
+func (c *Connection) write(data []byte) error {
 	c.nextMu.Lock()
 	g := c.next
 	first := g == nil

@@ -106,17 +106,25 @@ func TestStoredMOAfterTheGrace(t *testing.T) {
 	srv.admit(tx)
 	tx.bound.Store(true)
 
-	mo, dlr := &PendingDeliver{TargetConnID: "gone"}, &PendingDeliver{TargetConnID: "gone", ESMClass: 0x04}
 	srv.disconnects["gone"] = time.Now()
-	if to := r.deliverTarget(mo); to != "" {
-		t.Errorf("an MO goes to %q within the grace", to)
+	if r.mayGoToAny("gone") {
+		t.Error("an MO goes to another client within the grace")
 	}
 	srv.disconnects["gone"] = time.Now().Add(-time.Hour)
-	if to := r.deliverTarget(mo); to != "other" {
-		t.Errorf("an MO goes to %q after the grace, want other", to)
+	if !r.mayGoToAny("gone") || srv.RoundRobinConnID() != "other" {
+		t.Error("an MO does not go to the other client after the grace")
 	}
-	if to := r.deliverTarget(dlr); to != "" {
-		t.Errorf("a receipt goes to %q", to)
+	for id, esm := range map[string]byte{"mo": 0, "receipt": 0x04} {
+		if err := r.store.EnqueueRetry(id, &PendingDeliver{TargetConnID: "gone", ESMClass: esm, EnqueuedAt: time.Now()}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	batch := r.claimStored("other", []string{"gone"})
+	if len(batch) != 1 || smpp.IsDLR(batch[0].ESMClass) {
+		t.Errorf("for the other client: %+v, want the MO only", batch)
+	}
+	if again := r.claimStored("other", []string{"gone"}); len(again) != 0 {
+		t.Errorf("claimed twice: %+v", again)
 	}
 }
 
@@ -128,7 +136,7 @@ func TestDropDeliverTwice(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	list, err := store.StoredDelivers(time.Hour, func() bool { return true }, func(*storedDeliver) bool { return true })
+	list, err := store.StoredDelivers("engine", false, []string{}, 10)
 	if err != nil || len(list) != 2 {
 		t.Fatalf("%d entries, %v", len(list), err)
 	}

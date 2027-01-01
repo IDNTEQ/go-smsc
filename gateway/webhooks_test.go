@@ -14,6 +14,7 @@ import (
 	"go.uber.org/zap/zaptest"
 
 	"github.com/idnteq/go-smsc/smpp"
+	"github.com/jackc/pgx/v5"
 )
 
 // callbackTarget is an HTTP target that answers with status after wait.
@@ -77,23 +78,27 @@ func webhookRouter(t *testing.T, store *MessageStore) *Router {
 // receiptFor registers a callback for a message and gives it its receipt.
 func receiptFor(t *testing.T, r *Router, id, url, status string) {
 	t.Helper()
-	if err := r.store.LogMessage(&MessageLogEntry{GwMsgID: id, Status: "delivered"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := r.store.replace(nil, "callback:"+id, &CallbackRecord{GwMsgID: id, CallbackURL: url, Reference: "ref"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := r.deliverDLRCallback(id, status, "491700000001", "SHOP"); err != nil {
+	id = gwID(id)
+	storeDelivery(t, r.store, &PendingSubmit{GwMsgID: id, ConnID: "rest-api", MSISDN: "491700000001", SourceAddr: "SHOP", CallbackURL: url, Reference: "ref", Sent: true, SmscMsgID: "S-" + id})
+	if err := r.endWithCallback(result{id: id, account: "rest-api", smscID: "S-" + id, stat: status,
+		http: receiptCallback(url, id, "ref", status, "491700000001", "SHOP")}); err != nil {
 		t.Fatal(err)
 	}
 }
 
+// receiptsFor is receiptFor for n messages, side by side.
+func receiptsFor(t *testing.T, r *Router, name string, n int, url func(i int) string) {
+	t.Helper()
+	var wg sync.WaitGroup
+	for i := range n {
+		wg.Go(func() { receiptFor(t, r, fmt.Sprint(name, i), url(i), "DELIVRD") })
+	}
+	wg.Wait()
+}
+
 func callbackEntry(store *MessageStore, id string) MessageLogEntry {
-	list, _ := store.QueryMessages(MessageFilter{Limit: 10000})
-	for _, e := range list {
-		if e.GwMsgID == id {
-			return *e
-		}
+	if e, _ := store.GetMessage(id); e != nil {
+		return *e
 	}
 	return MessageLogEntry{}
 }
@@ -101,17 +106,14 @@ func callbackEntry(store *MessageStore, id string) MessageLogEntry {
 func callbackState(store *MessageStore, id string) string { return callbackEntry(store, id).Callback }
 
 // queued returns what waits in the store.
-func queued(t *testing.T, store *MessageStore) map[string]queuedCallback {
+func queued(t *testing.T, store *MessageStore) []*queuedCallback {
 	t.Helper()
-	out := map[string]queuedCallback{}
-	if err := store.ScanPrefix(webhookPrefix, func(key string, data []byte) error {
-		var c queuedCallback
-		if err := json.Unmarshal(data, &c); err != nil {
-			return err
-		}
-		out[key] = c
-		return nil
-	}); err != nil {
+	rows, err := store.db.Query(t.Context(), "SELECT "+callbackColumns+" FROM to_http")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := pgx.CollectRows(rows, scanCallback)
+	if err != nil {
 		t.Fatal(err)
 	}
 	return out
@@ -122,11 +124,8 @@ func queued(t *testing.T, store *MessageStore) map[string]queuedCallback {
 func makeDue(t *testing.T, r *Router, age time.Duration) *Router {
 	t.Helper()
 	r.StopDeliveries()
-	for key, c := range queued(t, r.store) {
-		c.Queued = c.Queued.Add(-age)
-		if err := r.store.replace([]string{key}, r.webhooks.newKey(targetOf(c.URL), time.Now()), &c); err != nil {
-			t.Fatal(err)
-		}
+	if _, err := r.store.db.Exec(t.Context(), "UPDATE to_http SET due = now(), queued = queued - $1::float8 * interval '1 second'", age.Seconds()); err != nil {
+		t.Fatal(err)
 	}
 	next := webhookRouter(t, r.store)
 	next.webhooks.resume()
@@ -142,16 +141,14 @@ func TestReceiptCallbackSchedule(t *testing.T) {
 	receiptFor(t, r, "GW-1", target.URL+"/dlr?token=secret", "UNDELIV")
 	for i, wait := range []time.Duration{5 * time.Second, 30 * time.Second, 3 * time.Minute} {
 		waitUntil(t, "the attempt", func() bool {
-			return strings.Contains(callbackEntry(store, "GW-1").CallbackReason, fmt.Sprintf("attempts: %d", i+1))
+			return strings.Contains(callbackEntry(store, gwID("GW-1")).CallbackReason, fmt.Sprintf("attempts: %d", i+1))
 		})
-		if s := callbackState(store, "GW-1"); s != callbackWaiting {
+		if s := callbackState(store, gwID("GW-1")); s != callbackWaiting {
 			t.Errorf("state %q after attempt %d", s, i+1)
 		}
 		waitUntil(t, "the next attempt in the store", func() bool {
-			for key, c := range queued(t, store) {
-				var due int64
-				_, _ = fmt.Sscanf(key[strings.Index(key[len(webhookPrefix):], ":")+len(webhookPrefix)+1:], "%d", &due)
-				if left := time.Until(time.Unix(0, due)); c.Attempts == i+1 && left > wait-2*time.Second && left <= wait {
+			for _, c := range queued(t, store) {
+				if left := time.Until(c.due); c.Attempts == i+1 && left > wait-2*time.Second && left <= wait {
 					return true
 				}
 			}
@@ -159,9 +156,9 @@ func TestReceiptCallbackSchedule(t *testing.T) {
 		})
 		r = makeDue(t, r, 0)
 	}
-	waitUntil(t, "the end", func() bool { return callbackState(store, "GW-1") == callbackFailed })
-	e := callbackEntry(store, "GW-1")
-	if !strings.Contains(e.CallbackReason, "503") || strings.Contains(e.CallbackReason, "secret") || e.Status != "delivered" {
+	waitUntil(t, "the end", func() bool { return callbackState(store, gwID("GW-1")) == callbackFailed })
+	e := callbackEntry(store, gwID("GW-1"))
+	if !strings.Contains(e.CallbackReason, "503") || strings.Contains(e.CallbackReason, "secret") || e.Status != "failed" {
 		t.Errorf("log entry %+v", e)
 	}
 	waitUntil(t, "the queue empty", func() bool { return len(queued(t, store)) == 0 })
@@ -171,10 +168,10 @@ func TestReceiptCallbackSchedule(t *testing.T) {
 
 	target.set(http.StatusOK)
 	receiptFor(t, r, "GW-2", target.URL, "UNDELIV")
-	waitUntil(t, "the callback", func() bool { return callbackState(store, "GW-2") == callbackDelivered })
+	waitUntil(t, "the callback", func() bool { return callbackState(store, gwID("GW-2")) == callbackDelivered })
 	target.mu.Lock()
 	defer target.mu.Unlock()
-	if m := target.got[0]; m["id"] != "GW-2" || m["status"] != "UNDELIV" || m["to"] != "491700000001" || m["from"] != "SHOP" || m["reference"] != "ref" {
+	if m := target.got[0]; m["id"] != gwID("GW-2") || m["status"] != "UNDELIV" || m["to"] != "491700000001" || m["from"] != "SHOP" || m["reference"] != "ref" {
 		t.Errorf("callback %v", m)
 	}
 }
@@ -221,12 +218,8 @@ func TestHangingTargetIsAlone(t *testing.T) {
 	hangs.wait = time.Hour
 	const n = 1000
 	start := time.Now()
-	for i := range n {
-		receiptFor(t, r, fmt.Sprint("H", i), fmt.Sprintf("%s/%d", hangs.URL, i), "DELIVRD")
-	}
-	for i := range n {
-		receiptFor(t, r, fmt.Sprint("G", i), good.URL, "DELIVRD")
-	}
+	receiptsFor(t, r, "H", n, func(i int) string { return fmt.Sprintf("%s/%d", hangs.URL, i) })
+	receiptsFor(t, r, "G", n, func(_ int) string { return good.URL })
 	waitUntil(t, "the other target", func() bool { _, got := good.counts(); return got == n })
 	if took := time.Since(start); took > 10*time.Second {
 		t.Errorf("took %s", took)
@@ -260,9 +253,7 @@ func TestHangingTargetIsAlone(t *testing.T) {
 func TestRefusedCallbackIsNotTheTarget(t *testing.T) {
 	r := webhookRouter(t, openTestStore(t))
 	target := startCallbackTarget(t, http.StatusBadRequest)
-	for i := range 50 {
-		receiptFor(t, r, fmt.Sprint("GW", i), target.URL, "DELIVRD")
-	}
+	receiptsFor(t, r, "GW", 50, func(_ int) string { return target.URL })
 	waitUntil(t, "an attempt for each", func() bool { hits, _ := target.counts(); return hits == 50 })
 	r.webhooks.mu.Lock()
 	defer r.webhooks.mu.Unlock()
@@ -282,9 +273,7 @@ func TestFailingTargetExpires(t *testing.T) {
 	}
 	url := "http://" + ln.Addr().String()
 	_ = ln.Close()
-	for i := range 200 {
-		receiptFor(t, r, fmt.Sprint("GW", i), url, "DELIVRD")
-	}
+	receiptsFor(t, r, "GW", 200, func(_ int) string { return url })
 	makeDue(t, r, 2*time.Hour)
 	waitUntil(t, "the queue empty", func() bool { return len(queued(t, store)) == 0 })
 	list, err := store.QueryMessages(MessageFilter{Limit: 1000})
@@ -304,9 +293,7 @@ func TestStopWithHangingTarget(t *testing.T) {
 	r := webhookRouter(t, store)
 	target := startCallbackTarget(t, http.StatusOK)
 	target.wait = time.Hour
-	for i := range 20 {
-		receiptFor(t, r, fmt.Sprint("GW", i), target.URL, "DELIVRD")
-	}
+	receiptsFor(t, r, "GW", 20, func(_ int) string { return target.URL })
 	start := time.Now()
 	r.StopDeliveries()
 	if took := time.Since(start); took > receiptGrace+time.Second {
@@ -329,53 +316,10 @@ func TestNewTargetNextToBusyOnes(t *testing.T) {
 	r.webhooks.total = 4
 	busy, other := startCallbackTarget(t, http.StatusOK), startCallbackTarget(t, http.StatusOK)
 	busy.wait = 10 * time.Millisecond
-	for i := range 1000 {
-		receiptFor(t, r, fmt.Sprint("B", i), busy.URL, "DELIVRD")
-	}
+	receiptsFor(t, r, "B", 1000, func(_ int) string { return busy.URL })
 	receiptFor(t, r, "GW", other.URL, "DELIVRD")
 	waitUntil(t, "the callback", func() bool { _, got := other.counts(); return got == 1 })
 	if _, got := busy.counts(); got > 900 {
 		t.Errorf("only after %d of the busy target", got)
-	}
-}
-
-// Callbacks that earlier versions were sending again go on. A receipt says what
-// the message status says.
-func TestCallbacksOfEarlierVersions(t *testing.T) {
-	store := openTestStore(t)
-	target := startCallbackTarget(t, http.StatusOK)
-	old := map[string]any{"gw_msg_id": "GW-old", "callback_url": target.URL, "reference": "ref", "retries": 1, "next_attempt": time.Now().Add(time.Hour)}
-	for _, key := range []string{"callback:GW-old", "callback-retry:1:GW-old"} {
-		if err := store.SetJSON(key, old); err != nil {
-			t.Fatal(err)
-		}
-	}
-	// One with the content of its first attempt and no result in the status yet.
-	if err := store.SetJSON("callback-retry:2:GW-new", map[string]any{"gw_msg_id": "GW-new", "callback_url": target.URL,
-		"payload": DLRCallbackPayload{Event: "dlr", ID: "GW-new", Status: "UNDELIV"}}); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.SetMessageStatus(&MessageStatus{GwMsgID: "GW-old", To: "491700000002", From: "SHOP", Status: "failed", DLRStatus: "EXPIRED"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.SetJSON("mo-callback:1-1", map[string]any{"url": target.URL, "payload": MOCallbackPayload{Event: "mo", Body: "hello"}}); err != nil {
-		t.Fatal(err)
-	}
-	webhookRouter(t, store).webhooks.resume()
-	waitUntil(t, "the callbacks", func() bool { _, got := target.counts(); return got == 3 })
-	target.mu.Lock()
-	defer target.mu.Unlock()
-	got := map[any]map[string]any{}
-	for _, m := range target.got {
-		got[m["id"]] = m // an MO has none
-	}
-	if got[nil]["body"] != "hello" {
-		t.Errorf("MO %v", got[nil])
-	}
-	if got["GW-new"]["status"] != "UNDELIV" {
-		t.Errorf("callback %v", got["GW-new"])
-	}
-	if m := got["GW-old"]; m["status"] != "EXPIRED" || m["to"] != "491700000002" || m["reference"] != "ref" {
-		t.Errorf("callback %v", m)
 	}
 }

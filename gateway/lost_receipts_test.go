@@ -18,11 +18,9 @@ func TestReceiptsLostInACrash(t *testing.T) {
 		r.lostReceiptWait = time.Second
 		for _, id := range []string{"comes", "lost"} {
 			body := smpp.EncodeSubmitSM("OTA", 5, 0, testDest, 1, 1, 0, 0, 0, 1, []byte("hi"))
-			p := &PendingSubmit{GwMsgID: "GW-" + id, ConnID: "engine", MSISDN: testDest, SourceAddr: "OTA", RawBody: body,
+			p := &PendingSubmit{GwMsgID: gwID("GW-" + id), ConnID: "engine", MSISDN: testDest, SourceAddr: "OTA", RawBody: body,
 				Sent: true, SmscMsgID: "S-" + id, ReceiptDue: true}
-			if err := r.store.RecordDelivery(p); err != nil {
-				t.Fatal(err)
-			}
+			storeDelivery(t, r.store, p)
 		}
 		if err := r.RecoverDeliveries(); err != nil {
 			t.Fatal(err)
@@ -37,7 +35,7 @@ func TestReceiptsLostInACrash(t *testing.T) {
 	}
 	late("S-comes")
 	got := g.collect(2, 5*time.Second)
-	for id, stat := range map[string]string{"GW-comes": "DELIVRD", "GW-lost": "DELIVRD"} {
+	for id, stat := range map[string]string{gwID("GW-comes"): "DELIVRD", gwID("GW-lost"): "DELIVRD"} {
 		if got[id] == nil || !strings.Contains(string(got[id].Payload), "stat:"+stat) {
 			t.Errorf("%s: %v, want %s", id, got[id], stat)
 		}
@@ -59,15 +57,10 @@ func TestLostReceiptClaims(t *testing.T) {
 	r := NewRouter(store, newTestMetrics(), Config{}, store.logger)
 	r.lostReceiptWait = 200 * time.Millisecond
 	for _, id := range []string{"unusable", "on its way"} {
-		if err := store.SetMessageStatus(&MessageStatus{GwMsgID: id, Status: "accepted"}); err != nil {
-			t.Fatal(err)
-		}
-		if err := store.RecordDelivery(&PendingSubmit{GwMsgID: id, ConnID: "rest-api", MSISDN: testDest, Sent: true,
-			SmscMsgID: "S-" + id, ReceiptDue: true}); err != nil {
-			t.Fatal(err)
-		}
+		storeDelivery(t, store, &PendingSubmit{GwMsgID: gwID(id), ConnID: "rest-api", MSISDN: testDest, Sent: true,
+			SmscMsgID: "S-" + id, ReceiptDue: true})
 	}
-	r.lost.routing("on its way") // before the recovery: the pools connect first
+	r.lost.routing(gwID("on its way")) // before the recovery: the pools connect first
 	if err := r.RecoverDeliveries(); err != nil {
 		t.Fatal(err)
 	}
@@ -75,12 +68,12 @@ func TestLostReceiptClaims(t *testing.T) {
 	if err := r.routeReceipt(&smpp.Deliver{ESMClass: 0x04, Body: []byte{1}}, time.Now(), "S-unusable", "DELIVRD", corr, false); err == nil {
 		t.Fatal("the receipt was usable")
 	}
-	stat := func(id string) string { st, _ := store.GetMessageStatus(id); return st.DLRStatus }
+	stat := func(id string) string { return logEntry(t, store, gwID(id)).DLRStatus }
 	waitUntil(t, "the receipt of the gateway", func() bool { return stat("unusable") == "DELIVRD" })
-	store.EndDelivery("on its way")
-	r.lost.routed("on its way")
+	storeEnd(t, store, result{id: gwID("on its way"), smscID: "S-on its way", stat: "EXPIRED"})
+	r.lost.routed(gwID("on its way"))
 	r.StopDeliveries()
-	if s := stat("on its way"); s != "" {
+	if s := stat("on its way"); s != "EXPIRED" {
 		t.Errorf("a second receipt %s", s)
 	}
 }
@@ -94,18 +87,13 @@ func TestReceiptsAfterACrashSayWhatIsKnown(t *testing.T) {
 		t.Cleanup(r.StopDeliveries)
 		r.lostReceiptWait = 200 * time.Millisecond
 		for _, p := range []PendingSubmit{
-			{GwMsgID: "delivered", SmscMsgID: "S-1", ReceiptDue: true, DeliveredAt: at},
-			{GwMsgID: "failed", Final: refused},
-			{GwMsgID: "unanswered"},
+			{GwMsgID: gwID("delivered"), SmscMsgID: "S-1", ReceiptDue: true, DeliveredAt: at},
+			{GwMsgID: gwID("failed"), Final: refused},
+			{GwMsgID: gwID("unanswered")},
 		} {
 			p.ConnID, p.MSISDN, p.SourceAddr, p.Sent = "engine", testDest, "OTA", true
 			p.RawBody = smpp.EncodeSubmitSM("OTA", 5, 0, testDest, 1, 1, 0, 0, 0, 1, []byte("hi"))
-			if err := r.store.LogMessage(&MessageLogEntry{GwMsgID: p.GwMsgID, ConnID: p.ConnID, DestAddr: testDest, Status: "accepted"}); err != nil {
-				t.Fatal(err)
-			}
-			if err := r.store.RecordDelivery(&p); err != nil {
-				t.Fatal(err)
-			}
+			storeDelivery(t, r.store, &p)
 		}
 	})
 	if err := g.router.RecoverDeliveries(); err != nil {
@@ -117,21 +105,14 @@ func TestReceiptsAfterACrashSayWhatIsKnown(t *testing.T) {
 		"failed":     "dlvrd:000 submit date:0000000000 done date:0000000000 stat:UNDELIV err:001",
 		"unanswered": "dlvrd:000 submit date:0000000000 done date:0000000000 stat:UNKNOWN err:001",
 	} {
-		if got[id] == nil || !strings.Contains(string(got[id].Payload), want) {
-			t.Errorf("%s: %+v, want %s", id, got[id], want)
+		if r := got[gwID(id)]; r == nil || !strings.Contains(string(r.Payload), want) {
+			t.Errorf("%s: %+v, want %s", id, r, want)
 		}
 	}
-	log, err := g.router.store.QueryMessages(MessageFilter{Limit: 10})
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, e := range log {
-		if want := map[bool]string{true: "delivered", false: "failed"}[e.GwMsgID == "delivered"]; e.Status != want {
+	for _, e := range endedLog(t, g.router.store, 3) {
+		if want := map[bool]string{true: "delivered", false: "failed"}[e.GwMsgID == gwID("delivered")]; e.Status != want {
 			t.Errorf("log of %s: %s", e.GwMsgID, e.Status)
 		}
-	}
-	if len(log) != 3 {
-		t.Errorf("%d log entries", len(log))
 	}
 }
 
@@ -142,7 +123,11 @@ func TestReceiptDueRecordEnds(t *testing.T) {
 	sc.plans["1"] = []answer{{later: 300 * time.Millisecond}}
 	sc.plans["2"] = []answer{{later: time.Hour}}
 	g := deliveryGateway(t, sc, SouthboundPoolConfig{})
-	records := func() int { a, _ := g.router.store.ActiveDeliveries(); return len(a) }
+	records := func() int {
+		_ = g.router.store.Sync()
+		a, _ := g.router.store.ActiveDeliveries()
+		return len(a)
+	}
 	g.submit(t, "1")
 	waitUntil(t, "the answer", func() bool { return g.router.totalForwarded.Load() == 1 })
 	if n := records(); n != 1 {
@@ -166,45 +151,4 @@ func TestReceiptDueRecordEnds(t *testing.T) {
 		t.Fatalf("%d records after a minute", n)
 	}
 	g.router.smscCorrelation.Delete("D-2") // the cleanup waits for every correlation
-}
-
-// The receipt of a message that an SMSC only accepted ends a record that is
-// long gone: nothing is written, and the receipt does not wait for the disk.
-func TestStore_EndDeliveryWithoutRecord(t *testing.T) {
-	store := openTestStore(t)
-	p := &PendingSubmit{GwMsgID: "GW-1"}
-	if err := store.RecordDelivery(p); err != nil {
-		t.Fatal(err)
-	}
-	store.EndDelivery(p.GwMsgID)
-	if there, err := store.DeliveryRecorded(p.GwMsgID); err != nil || there {
-		t.Fatalf("still recorded: %v, %v", there, err)
-	}
-	for store.unsynced.Load() {
-		time.Sleep(time.Millisecond)
-	}
-	store.EndDelivery(p.GwMsgID)
-	if store.unsynced.Load() {
-		t.Error("ending it again wrote to the store")
-	}
-}
-
-// What a receipt changes goes to the disk by itself, also when no other
-// message comes after it.
-func TestStore_ReceiptIsSynced(t *testing.T) {
-	store := openTestStore(t)
-	for name, write := range map[string]func() error{
-		"DeleteSubmit":     func() error { return store.DeleteSubmit("S-1") },
-		"UpdateMessageLog": func() error { return store.UpdateMessageLog("GW-1", func(*MessageLogEntry) {}) },
-	} {
-		for store.unsynced.Load() {
-			time.Sleep(time.Millisecond)
-		}
-		if err := write(); err != nil {
-			t.Fatal(err)
-		}
-		if !store.unsynced.Load() {
-			t.Errorf("%s: nobody syncs it", name)
-		}
-	}
 }

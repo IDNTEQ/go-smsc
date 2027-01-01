@@ -13,8 +13,6 @@
 *.out
 *.prof
 
-# Pebble data
-/data/
 
 # IDE
 .idea/

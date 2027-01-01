@@ -4,13 +4,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 
-	"github.com/cockroachdb/pebble"
-
-	"github.com/idnteq/go-smsc/smpp"
+	"github.com/jackc/pgx/v5"
 )
 
 // queueReceipts counts the receipts and MO waiting for their client, next to
@@ -52,17 +51,24 @@ func (a *accountQueues) add(account string, queue, delta int) {
 	}
 }
 
-// addDeliver counts a stored receipt or MO in or out.
-func (a *accountQueues) addDeliver(d *PendingDeliver, delta int) {
-	a.add(d.TargetConnID, queueReceipts, delta)
-	if smpp.IsDLR(d.ESMClass) {
+// addDelivers counts stored receipts or MO in or out.
+func (a *accountQueues) addDelivers(account string, mo bool, delta int) {
+	a.add(account, queueReceipts, delta)
+	if !mo {
 		return
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.mo[d.TargetConnID] += delta; a.mo[d.TargetConnID] <= 0 {
-		delete(a.mo, d.TargetConnID)
+	if a.mo[account] += delta; a.mo[account] <= 0 {
+		delete(a.mo, account)
 	}
+}
+
+// pausedList returns the paused accounts, never nil: SQL has no use for that.
+func (a *accountQueues) pausedList() []string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return slices.AppendSeq([]string{}, maps.Keys(a.pause))
 }
 
 func (a *accountQueues) paused(account string) bool {
@@ -124,12 +130,11 @@ func (s *MessageStore) SetPaused(account string, paused bool) error {
 	if account == "" || strings.ContainsAny(account, "\x00") {
 		return fmt.Errorf("account required")
 	}
-	key := []byte(pausedPrefix + account)
 	var err error
 	if paused {
-		err = s.db.Set(key, []byte("1"), pebble.Sync)
+		err = s.SetJSON(pausedPrefix+account, 1)
 	} else {
-		err = s.db.Delete(key, pebble.Sync)
+		err = s.DeleteKey(pausedPrefix + account)
 	}
 	if err != nil {
 		return err
@@ -144,71 +149,30 @@ func (s *MessageStore) SetPaused(account string, paused bool) error {
 	return nil
 }
 
-func (s *MessageStore) loadPaused() error {
-	return s.ScanPrefix(pausedPrefix, func(key string, _ []byte) error {
-		s.accounts.pause[strings.TrimPrefix(key, pausedPrefix)] = true
-		return nil
-	})
-}
-
-// countReceiptQueue counts the receipt queue when the store opens.
-func (s *MessageStore) countReceiptQueue() error {
-	return s.ScanPrefix("retry:", func(_ string, data []byte) error {
-		var p PendingDeliver
-		if err := json.Unmarshal(data, &p); err != nil {
-			return nil
-		}
-		s.retryCount.Add(1)
-		s.accounts.addDeliver(&p, 1)
-		return nil
-	})
-}
-
-// PurgeSubmitRetries takes every stored message of the account out of the
-// submit queue, due or not. Each is recorded as active with final as its
-// outcome in the same write, so a crash before the receipts are sent still
-// ends them (RecoverDeliveries).
+// PurgeSubmitRetries takes every waiting message of the account out of the
+// queue, due or not, and stores final as its result, so that a crash before the
+// receipts are sent still ends them (RecoverDeliveries).
 func (s *MessageStore) PurgeSubmitRetries(account string, final finalReceipt) ([]*PendingSubmit, error) {
-	s.submitRetryMu.Lock()
-	defer s.submitRetryMu.Unlock()
-	batch := s.db.NewBatch()
-	defer func() { _ = batch.Close() }()
-	var out []*PendingSubmit
-	for _, prefix := range []string{submitRetryPrefix, submitLanePrefix} {
-		err := s.ScanPrefix(prefix, func(key string, val []byte) error {
-			var p PendingSubmit
-			if json.Unmarshal(val, &p) != nil || p.ConnID != account {
-				return nil
-			}
-			_ = batch.Delete([]byte(key), nil)
-			if _, wait := p.retryKeys(); wait != nil {
-				_ = batch.Delete(wait, nil)
-			}
-			f := final
-			p.Final = &f
-			data, err := json.Marshal(&p)
-			if err != nil {
-				return err
-			}
-			_ = batch.Set(p.activeKey(), data, nil)
-			p.Final = nil
-			out = append(out, &p)
-			return nil
-		})
-		if err != nil {
-			return nil, err
-		}
-	}
-	if len(out) == 0 {
-		return nil, nil
-	}
-	if err := batch.Commit(pebble.Sync); err != nil {
+	data, err := json.Marshal(&final)
+	if err != nil {
 		return nil, err
 	}
-	for _, p := range out {
-		s.countQueued(p, -1)
+	ctx, cancel := s.query()
+	defer cancel()
+	if err := s.w.flush(ctx); err != nil { // those on their way into the queue
+		return nil, err
 	}
-	return out, nil
+	rows, err := s.db.Query(ctx, `WITH u AS (UPDATE messages SET owner = $1, waits = false, final = $3::json WHERE waits AND account = $2 RETURNING *)
+		SELECT `+submitColumns+" FROM u ORDER BY id", s.id, pgText(account), string(data))
+	if err != nil {
+		return nil, err
+	}
+	out, err := pgx.CollectRows(rows, scanSubmit)
+	for _, p := range out {
+		s.countWaiting(p.ConnID, p.Lane, p.queue(), -1)
+		p.Lane, p.Final = "", nil
+	}
+	return out, err
 }
 
 // PurgeQueue removes the account's stored messages from the submit queue and

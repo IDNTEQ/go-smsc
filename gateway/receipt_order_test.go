@@ -242,7 +242,7 @@ func TestUnknownReceiptDropped(t *testing.T) {
 		t.Fatal("receipt still held after the wait")
 	}
 	// Correlating the id later finds nothing to release.
-	r.correlate("SMSC-X", &correlation{GwMsgID: "GW-X", NorthConnID: "engine"})
+	r.correlate("SMSC-X", &correlation{GwMsgID: gwID("GW-X"), NorthConnID: "engine"})
 	if logs.FilterMessage("held receipt released").Len() != 0 {
 		t.Fatal("expired receipt released")
 	}
@@ -261,7 +261,7 @@ func TestEarlyFailureNotTakenByRefusedSubmit(t *testing.T) {
 		routeAllTo(t, r, sub)
 	})
 	const dst = "99910000077"
-	g.router.awaitRejectReceipt(refusedMessage("GW-R", "engine", dst, "99900060"), 0x45)
+	storeRefused(t, g.router, refusedMessage(gwID("GW-R"), "engine", dst, "99900060"))
 	id := g.submit(t, dst)
 	got := g.collect(2, 5*time.Second)
 	d := got[id]
@@ -271,7 +271,7 @@ func TestEarlyFailureNotTakenByRefusedSubmit(t *testing.T) {
 	if r := smpp.ParseDLRReceipt(string(d.Payload)); r == nil || r.MessageID != id || r.Status != "UNDELIV" {
 		t.Fatalf("receipt text %q", d.Payload)
 	}
-	if got["GW-R"] == nil {
+	if got[gwID("GW-R")] == nil {
 		t.Fatal("no synthetic receipt for the refused submit")
 	}
 }
@@ -284,8 +284,8 @@ func TestRefusalsMatchHeldReceiptsInOrder(t *testing.T) {
 		Config{ForwardQueueSize: 10, RejectReceiptWaitMs: 60000, EarlyReceiptWaitMs: 60000}, zaptest.NewLogger(t))
 	r.SetServer(NewServer(Config{}, nil, newTestMetrics(), zap.NewNop()))
 	const dst = "99910000088"
-	r.awaitRejectReceipt(refusedMessage("GW-A", "engine", dst, "99900060"), 0x45)
-	r.awaitRejectReceipt(refusedMessage("GW-B", "engine", dst, "99900060"), 0x45)
+	storeRefused(t, r, refusedMessage(gwID("GW-A"), "engine", dst, "99900060"))
+	storeRefused(t, r, refusedMessage(gwID("GW-B"), "engine", dst, "99900060"))
 	for _, id := range []string{"SMSC-1", "SMSC-2"} {
 		d, err := smpp.ParseDeliver(receipt(dst, "99900060", id, "UNDELIV", nil))
 		if err != nil {
@@ -323,8 +323,8 @@ func TestHeldReceiptsMatchRefusalsInOrder(t *testing.T) {
 	})
 	r := g.router
 	const dst = "99910000089"
-	r.awaitRejectReceipt(refusedMessage("GW-A", "engine", dst, "99900060"), 0x45)
-	r.awaitRejectReceipt(refusedMessage("GW-B", "engine", dst, "99900060"), 0x45)
+	storeRefused(t, r, refusedMessage(gwID("GW-A"), "engine", dst, "99900060"))
+	storeRefused(t, r, refusedMessage(gwID("GW-B"), "engine", dst, "99900060"))
 	// Different senders: refusals are matched by the handset address only.
 	for i, id := range []string{"SMSC-1", "SMSC-2"} {
 		d, err := smpp.ParseDeliver(receipt(dst, fmt.Sprintf("9990006%d", i), id, "UNDELIV", []byte{byte(i + 1)}))
@@ -341,10 +341,10 @@ func TestHeldReceiptsMatchRefusalsInOrder(t *testing.T) {
 	r.early.mu.Unlock()
 	r.expireEarlyReceipt("SMSC-2", r2) // R2's timer runs first
 	got := g.collect(2, 5*time.Second)
-	if a := got["GW-A"]; a == nil || !bytes.Equal(a.TLVs[0x1400], []byte{1}) {
+	if a := got[gwID("GW-A")]; a == nil || !bytes.Equal(a.TLVs[0x1400], []byte{1}) {
 		t.Fatalf("GW-A did not get the older receipt: %+v", a)
 	}
-	if b := got["GW-B"]; b == nil || !bytes.Equal(b.TLVs[0x1400], []byte{2}) {
+	if b := got[gwID("GW-B")]; b == nil || !bytes.Equal(b.TLVs[0x1400], []byte{2}) {
 		t.Fatalf("GW-B did not get the newer receipt: %+v", b)
 	}
 }
@@ -396,7 +396,7 @@ func TestRefusalDoesNotTakeInflightReceipt(t *testing.T) {
 		}
 		routeAllTo(t, r, sub)
 	})
-	g.router.awaitRejectReceipt(refusedMessage("GW-R", "engine", dst, "99900060"), 0x45)
+	storeRefused(t, g.router, refusedMessage(gwID("GW-R"), "engine", dst, "99900060"))
 	id := g.submit(t, dst)
 	got := g.collect(1, 5*time.Second)
 	if got[id] == nil {
@@ -427,14 +427,14 @@ func TestExpiryDoesNotTakeInflightReceipt(t *testing.T) {
 		}
 		routeAllTo(t, r, sub)
 	})
-	g.router.awaitRejectReceipt(refusedMessage("GW-R", "engine", dst, "99900060"), 0x45)
+	storeRefused(t, g.router, refusedMessage(gwID("GW-R"), "engine", dst, "99900060"))
 	t.Cleanup(func() { g.router.takeRejected(dst, "") }) // stops its timer
 	id := g.submit(t, dst)
 	got := g.collect(1, 5*time.Second)
 	if got[id] == nil {
 		t.Fatalf("no receipt for the accepted submit %s (got %v)", id, got)
 	}
-	if got["GW-R"] != nil {
+	if got[gwID("GW-R")] != nil {
 		t.Fatal("the refused submit took the accepted submit's receipt")
 	}
 }
@@ -454,8 +454,8 @@ func TestReleasedReceiptDoesNotHoldTheForwardWorker(t *testing.T) {
 	r.StartForwardWorkers(1)
 	start := time.Now()
 	for i := range 5 {
-		r.enqueueForward(forwardTask{msg: &PendingSubmit{GwMsgID: fmt.Sprint("GW-", i), ConnID: "engine", MSISDN: "4917", SourceAddr: "1",
-			RawBody: BuildSubmitSMBody("1", "4917", []byte("hi")), EnqueuedAt: time.Now()}})
+		enqueue(t, r, &PendingSubmit{GwMsgID: gwID(fmt.Sprint("GW-", i)), ConnID: "engine", MSISDN: "4917", SourceAddr: "1",
+			RawBody: BuildSubmitSMBody("1", "4917", []byte("hi")), EnqueuedAt: time.Now()})
 	}
 	waitUntil(t, "messages behind the waiting receipt sent", func() bool { south.mu.Lock(); defer south.mu.Unlock(); return south.n == 5 })
 	if took := time.Since(start); took > releaseWait {
@@ -472,17 +472,17 @@ func TestRefusalsOfTwoSenders(t *testing.T) {
 		r := NewRouter(openTestStore(t), newTestMetrics(),
 			Config{ForwardQueueSize: 10, RejectReceiptWaitMs: 60000, EarlyReceiptWaitMs: 60000}, zaptest.NewLogger(t))
 		r.SetServer(NewServer(Config{}, nil, newTestMetrics(), zap.NewNop()))
-		r.awaitRejectReceipt(refusedMessage("GW-A", "shop", dst, "1111"), 0x45)
-		r.awaitRejectReceipt(refusedMessage("GW-B", "bank", dst, "2222"), 0x45)
+		storeRefused(t, r, refusedMessage(gwID("GW-A"), "shop", dst, "1111"))
+		storeRefused(t, r, refusedMessage(gwID("GW-B"), "bank", dst, "2222"))
 		return r, r.rejected.byDest[dst][0]
 	}
 	for name, addrs := range map[string][2]string{"swapped": {dst, "2222"}, "not swapped": {"2222", dst}} {
 		r, _ := setup(t)
-		if rs := r.takeRejected(addrs[0], addrs[1]); rs == nil || rs.gwMsgID != "GW-B" {
+		if rs := r.takeRejected(addrs[0], addrs[1]); rs == nil || rs.gwMsgID != gwID("GW-B") {
 			t.Errorf("%s: %+v", name, rs)
 		}
 		// Only A is left, and only one sender: the SMSC may have changed it.
-		if rs := r.takeRejected(dst, "3333"); rs == nil || rs.gwMsgID != "GW-A" {
+		if rs := r.takeRejected(dst, "3333"); rs == nil || rs.gwMsgID != gwID("GW-A") {
 			t.Errorf("%s: %+v", name, rs)
 		}
 	}

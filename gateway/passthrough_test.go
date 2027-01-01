@@ -271,8 +271,8 @@ func TestOTAReceiptPassthrough(t *testing.T) {
 func TestRefusedSubmitWithoutReceipt(t *testing.T) {
 	logger := zaptest.NewLogger(t)
 	r := NewRouter(openTestStore(t), newTestMetrics(), Config{ForwardQueueSize: 10, RejectReceiptWaitMs: 100}, logger)
-	r.awaitRejectReceipt(refusedMessage("gw-1", "conn-x", "99910000098", "99900050"), 0x45)
-	if rs := r.takeRejected("99910000098", "99900050"); rs == nil || rs.gwMsgID != "gw-1" {
+	storeRefused(t, r, refusedMessage(gwID("gw-1"), "conn-x", "99910000098", "99900050"))
+	if rs := r.takeRejected("99910000098", "99900050"); rs == nil || rs.gwMsgID != gwID("gw-1") {
 		t.Fatalf("refused submit not found by address")
 	}
 	if rs := r.takeRejected("99910000098", "99900050"); rs != nil {
@@ -298,13 +298,11 @@ func TestRefusedSubmitAlwaysEnds(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			store := openTestStore(t)
 			r := NewRouter(store, newTestMetrics(), Config{RejectReceiptWaitMs: 60000}, zaptest.NewLogger(t))
-			if err := store.SetMessageStatus(&MessageStatus{GwMsgID: "gw-1", Status: "accepted"}); err != nil {
-				t.Fatal(err)
-			}
-			r.awaitRejectReceipt(refusedMessage("gw-1", "rest-api", "99910000098", "99900050"), 0x45)
+			p := refusedMessage(gwID("gw-1"), "rest-api", "99910000098", "99900050")
+			storeRefused(t, r, p)
 			end(r)
-			if st, err := store.GetMessageStatus("gw-1"); err != nil || st.Status != "failed" || st.DLRStatus != "UNDELIV" {
-				t.Errorf("status %+v, %v", st, err)
+			if st := logEntry(t, store, p.GwMsgID); st.Status != "failed" || st.DLRStatus != "UNDELIV" {
+				t.Errorf("status %+v", st)
 			}
 			if left := activeIDs(t, store); len(left) != 0 {
 				t.Errorf("left in the store: %v", left)
@@ -318,10 +316,20 @@ func refusedMessage(gwMsgID, connID, dest, source string) *PendingSubmit {
 	return &PendingSubmit{GwMsgID: gwMsgID, ConnID: connID, MSISDN: dest, SourceAddr: source, RawBody: BuildSubmitSMBody(source, dest, []byte("hi"))}
 }
 
+// storeRefused stores a message as sent and refused by its SMSC.
+func storeRefused(t *testing.T, r *Router, p *PendingSubmit) {
+	t.Helper()
+	storeNew(t, r.store, p)
+	if err := r.markSent(p); err != nil {
+		t.Fatal(err)
+	}
+	r.awaitRejectReceipt(p, 0x45)
+}
+
 // A receipt that the gateway makes itself has the addresses of the message
 // swapped, each with its TON and NPI, like the receipt of an SMSC.
 func TestOwnReceiptAddresses(t *testing.T) {
-	p := refusedMessage("GW-1", "engine", "99910000098", "IDNTEQ")
+	p := refusedMessage(gwID("GW-1"), "engine", "99910000098", "IDNTEQ")
 	p.RawBody = []byte("\x00\x05\x00IDNTEQ\x00\x02\x0899910000098\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x02hi")
 	d, err := smpp.ParseDeliver(receiptBody(p, []byte("id:GW-1 stat:UNKNOWN")))
 	if err != nil {
@@ -340,7 +348,7 @@ func TestOwnReceiptAddresses(t *testing.T) {
 	r := NewRouter(store, newTestMetrics(), Config{ReconnectGraceSec: 60}, zaptest.NewLogger(t))
 	r.SetServer(NewServer(Config{}, nil, newTestMetrics(), r.logger))
 	r.giveUp(p, "UNKNOWN", nil, "test")
-	stored, err := store.StoredDelivers(time.Hour, func() bool { return true }, func(*storedDeliver) bool { return true })
+	stored, err := store.StoredDelivers("engine", false, []string{}, 10)
 	if err != nil || len(stored) != 1 {
 		t.Fatalf("stored %v, %v", stored, err)
 	}

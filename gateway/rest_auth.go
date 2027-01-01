@@ -6,13 +6,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/cockroachdb/pebble"
 )
 
 // APIKey represents a REST API authentication key.
@@ -25,13 +24,16 @@ type APIKey struct {
 	LastUsed  time.Time `json:"last_used"`
 }
 
-// APIKeyStore manages API keys in Pebble.
+// APIKeyStore manages API keys in the store.
 type APIKeyStore struct {
 	store *MessageStore
 
 	mu      sync.Mutex
 	buckets map[string]*keyBucket // key ID -> its rate limit
 }
+
+// errBadKey: there is no such API key.
+var errBadKey = errors.New("invalid API key")
 
 // keyBucket is a token bucket of one key's rate limit.
 type keyBucket struct {
@@ -102,8 +104,8 @@ func (ks *APIKeyStore) CreateKey(label string, rateLimit int) (string, string, e
 	}
 
 	// Store as apikey:{hash}
-	pebbleKey := "apikey:" + keyHash
-	if err := ks.store.SetJSON(pebbleKey, apiKey); err != nil {
+	storeKey := "apikey:" + keyHash
+	if err := ks.store.SetJSON(storeKey, apiKey); err != nil {
 		return "", "", err
 	}
 
@@ -115,19 +117,19 @@ func (ks *APIKeyStore) Validate(bearerToken string) (*APIKey, error) {
 	hash := sha256.Sum256([]byte(bearerToken))
 	keyHash := hex.EncodeToString(hash[:])
 
-	pebbleKey := "apikey:" + keyHash
+	storeKey := "apikey:" + keyHash
 	var apiKey APIKey
-	if err := ks.store.GetJSON(pebbleKey, &apiKey); err != nil {
-		return nil, fmt.Errorf("invalid API key")
+	if err := ks.store.GetJSON(storeKey, &apiKey); err != nil {
+		if !errors.Is(err, ErrNotFound) {
+			return nil, err
+		}
+		return nil, errBadKey
 	}
 
-	// Last used, at most once a minute and without a sync: a REST request
-	// must not wait for the disk for it.
+	// Last used, at most once a minute. The request does not wait for it.
 	if now := time.Now(); now.Sub(apiKey.LastUsed) >= time.Minute {
 		apiKey.LastUsed = now
-		if data, err := json.Marshal(&apiKey); err == nil {
-			_ = ks.store.db.Set([]byte(pebbleKey), data, pebble.NoSync)
-		}
+		go func() { _ = ks.store.touch(storeKey, now) }()
 	}
 
 	return &apiKey, nil
@@ -187,8 +189,11 @@ func APIKeyAuthMiddleware(ks *APIKeyStore) func(http.Handler) http.Handler {
 			token := strings.TrimPrefix(auth, "Bearer ")
 
 			apiKey, err := ks.Validate(token)
-			if err != nil {
+			if errors.Is(err, errBadKey) {
 				http.Error(w, `{"error":"invalid API key"}`, http.StatusUnauthorized)
+				return
+			} else if err != nil {
+				writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "the database does not answer"})
 				return
 			}
 			if !ks.Allow(apiKey, time.Now()) {
