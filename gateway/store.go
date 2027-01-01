@@ -36,6 +36,8 @@ type MessageStore struct {
 
 	lost     chan struct{} // closed: another gateway has the messages
 	lostOnce sync.Once
+	closing  func() // ends what waits for the database
+	closed   <-chan struct{}
 	cancel   context.CancelFunc
 	claims   sync.WaitGroup
 	close    func() error
@@ -178,6 +180,8 @@ func NewMessageStore(ctx context.Context, url, instance string, logger *zap.Logg
 		wdb.Close()
 		return nil, fmt.Errorf("PostgreSQL: %w", err)
 	}
+	closing, closeNow := context.WithCancel(context.Background())
+	s.closing, s.closed = closeNow, closing.Done()
 	s.w = newWriter(wdb, s.id, logger)
 	s.w.cdrs = func() bool { return s.cdrs.Load().enabled() }
 	s.w.claimLost = s.loseClaim
@@ -542,33 +546,67 @@ func (s *MessageStore) DrainLane(pool string, limit int) ([]*PendingSubmit, erro
 	return s.take(pool, limit)
 }
 
-func (s *MessageStore) take(lane string, limit int) (list []*PendingSubmit, err error) {
+func (s *MessageStore) take(lane string, limit int) ([]*PendingSubmit, error) {
 	if limit <= 0 {
 		limit = 1 << 30
 	}
+	list, err := s.takeWaiting(nil, "lane = $1 AND due <= $2 AND NOT account = ANY($3::text[]) ORDER BY due LIMIT $4",
+		pgText(lane), time.Now(), s.accounts.pausedList(), limit)
+	slices.SortStableFunc(list, func(a, b *PendingSubmit) int { return a.dueAt().Compare(b.dueAt()) })
+	return list, err
+}
+
+// takeWaiting takes the waiting messages of a condition out of the queue: they are
+// this instance's then, with a result if final is not nil. When the connection breaks
+// it is not known whether they are. So it goes on until the database says it, or the
+// store closes: nobody else would look after them.
+func (s *MessageStore) takeWaiting(final []byte, where string, args ...any) ([]*PendingSubmit, error) {
 	ctx, cancel := s.query()
 	defer cancel()
-	// Only rows that waited when the statement began: one that another
-	// instance has taken meanwhile is skipped or checked again.
-	b := &pgx.Batch{}
-	guard(b, s.id)
-	b.Queue(`UPDATE messages SET owner = $1, waits = false WHERE waits AND id = ANY(ARRAY(
-			SELECT id FROM messages WHERE waits AND lane = $2 AND due <= $3 AND NOT account = ANY($4::text[]) ORDER BY due LIMIT $5 FOR UPDATE SKIP LOCKED))
-		RETURNING `+submitColumns, s.id, pgText(lane), time.Now(), s.accounts.pausedList(), limit).Query(func(rows pgx.Rows) (err error) {
-		list, err = pgx.CollectRows(rows, scanSubmit)
-		return err
-	})
-	if err := s.db.SendBatch(ctx, b).Close(); claimLost(err) {
-		s.loseClaim()
-		return nil, ErrClaimLost
-	} else if err != nil {
+	rows, err := s.db.Query(ctx, "SELECT id FROM messages WHERE waits AND "+where, args...)
+	if err != nil {
 		return nil, err
 	}
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[msgUUID])
+	if err != nil || len(ids) == 0 {
+		return nil, err
+	}
+	var result *string
+	if final != nil {
+		f := string(final)
+		result = &f
+	}
+	var list []*PendingSubmit
+	try := func(again bool) error {
+		ctx, cancel := s.query()
+		defer cancel()
+		b := &pgx.Batch{}
+		guard(b, s.id)
+		b.Queue(`UPDATE messages SET owner = $1, waits = false, final = $3::json WHERE id = ANY($2::uuid[]) AND (waits OR $4 AND owner = $1 AND state = 0)
+			RETURNING `+submitColumns, s.id, ids, result, again).Query(func(rows pgx.Rows) (err error) {
+			list, err = pgx.CollectRows(rows, scanSubmit)
+			return err
+		})
+		return s.db.SendBatch(ctx, b).Close()
+	}
+	for err = try(false); err != nil; err = try(true) {
+		switch {
+		case claimLost(err):
+			s.loseClaim()
+			return nil, ErrClaimLost
+		case dataError(err):
+			return nil, err
+		}
+		select {
+		case <-time.After(200 * time.Millisecond):
+		case <-s.closed:
+			return nil, errStoreClosed
+		}
+	}
 	for _, p := range list {
-		s.countWaiting(p.ConnID, lane, p.queue(), -1)
+		s.countWaiting(p.ConnID, p.Lane, p.queue(), -1)
 		p.Lane = ""
 	}
-	slices.SortStableFunc(list, func(a, b *PendingSubmit) int { return a.dueAt().Compare(b.dueAt()) })
 	return list, nil
 }
 
@@ -875,6 +913,7 @@ func (s *MessageStore) Sync() error {
 func (s *MessageStore) Close() error { return s.close() }
 
 func (s *MessageStore) end() error {
+	s.closing()
 	ctx, cancel := context.WithTimeout(context.Background(), closeWait)
 	defer cancel()
 	err := s.w.close(ctx)
@@ -890,6 +929,7 @@ func (s *MessageStore) end() error {
 
 // abandon ends the store as a crash does.
 func (s *MessageStore) abandon() {
+	s.closing()
 	s.w.cancel()
 	s.cancel()
 	ctx, cancel := context.WithCancel(context.Background())

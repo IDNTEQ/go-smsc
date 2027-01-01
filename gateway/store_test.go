@@ -13,6 +13,7 @@ import (
 
 	"github.com/idnteq/go-smsc/internal/pgtest"
 	"github.com/idnteq/go-smsc/smpp"
+	"github.com/jackc/pgx/v5"
 )
 
 // shortClaims makes claims end soon, for one test.
@@ -264,6 +265,49 @@ func TestStore_AnswerOfACommitLost(t *testing.T) {
 	}
 	if list, _, err := cdrs.List(CDRQuery{}); err != nil || len(list) != 2 {
 		t.Errorf("%d CDRs, want 2, %v", len(list), err)
+	}
+}
+
+// The same while waiting messages are taken: the next attempt gets them.
+func TestStore_AnswerOfATakeLost(t *testing.T) {
+	proxy := pgtest.NewProxy(t, pgtest.URL(t))
+	s := openStore(t, proxy.URL, zap.NewNop())
+	p, warm := &PendingSubmit{GwMsgID: gwID("m"), ConnID: "a", MSISDN: "1"}, &PendingSubmit{GwMsgID: gwID("warm"), ConnID: "a", MSISDN: "1"}
+	storeWaiting(t, s, warm) // the statement is prepared with it
+	if err := s.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if list, err := s.take("", 0); err != nil || len(list) != 1 {
+		t.Fatal(list, err)
+	}
+	storeWaiting(t, s, p)
+	if err := s.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	direct, err := pgx.Connect(t.Context(), proxy.Direct)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = direct.Close(context.Background()) })
+	go func() { // the answer of the SELECT comes, that of the UPDATE does not
+		for taken := false; !taken; {
+			_ = direct.QueryRow(t.Context(), "SELECT NOT waits FROM messages WHERE id = $1", uuidOf(p.GwMsgID)).Scan(&taken)
+		}
+		proxy.Cut()
+		time.Sleep(50 * time.Millisecond)
+		proxy.Restore()
+	}()
+	id := uuidOf(p.GwMsgID)
+	proxy.MuteAfter(string(id[:]))
+	list, err := s.take("", 0)
+	if err != nil || len(list) != 1 || list[0].GwMsgID != p.GwMsgID {
+		t.Fatalf("%v, %v", list, err)
+	}
+	if n := s.PendingSubmitRetryCount(); n != 0 {
+		t.Errorf("%d wait", n)
+	}
+	if err := s.MarkSent(list[0]); err != nil {
+		t.Error(err)
 	}
 }
 

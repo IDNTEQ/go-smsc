@@ -115,7 +115,7 @@ func (r *Router) stopAwaitingReceipts() {
 	defer r.deliveries.Done()
 	oldest := time.Now().Add(-receiptPatience).UnixNano()
 	r.smscCorrelation.Range(func(_ string, c *correlation) bool {
-		if due := c.receiptDue.Load(); due != 0 && due < oldest && !c.recovered && c.receiptDue.CompareAndSwap(due, 0) {
+		if due := c.receiptDue.Load(); due != 0 && due < oldest && !c.recovered && c.receiptDue.CompareAndSwap(due, 0) && r.store != nil {
 			r.store.NoReceipt(c.GwMsgID)
 		}
 		return true

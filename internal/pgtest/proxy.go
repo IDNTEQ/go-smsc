@@ -1,7 +1,7 @@
 package pgtest
 
 import (
-	"io"
+	"bytes"
 	"net"
 	"net/url"
 	"sync"
@@ -10,11 +10,13 @@ import (
 
 // Proxy is a way to the database that a test can break.
 type Proxy struct {
-	URL string // through the proxy
+	URL    string // through the proxy
+	Direct string
 
 	server string
 	mu     sync.Mutex
 	mute   bool // answers of the server do not arrive
+	after  string
 	down   bool
 	conns  map[net.Conn]bool
 }
@@ -30,7 +32,7 @@ func NewProxy(t testing.TB, to string) *Proxy {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := &Proxy{server: u.Host, conns: map[net.Conn]bool{}}
+	p := &Proxy{Direct: to, server: u.Host, conns: map[net.Conn]bool{}}
 	u.Host = ln.Addr().String()
 	p.URL = u.String()
 	t.Cleanup(func() { _ = ln.Close(); p.Cut() })
@@ -67,8 +69,22 @@ func (p *Proxy) serve(client net.Conn) {
 		delete(p.conns, server)
 	}()
 	go func() {
-		_, _ = io.Copy(server, client)
-		_ = server.Close()
+		defer func() { _ = server.Close() }()
+		buf := make([]byte, 64<<10)
+		for {
+			n, err := client.Read(buf)
+			if err != nil {
+				return
+			}
+			p.mu.Lock()
+			if p.after != "" && bytes.Contains(buf[:n], []byte(p.after)) {
+				p.mute, p.after = true, ""
+			}
+			p.mu.Unlock()
+			if _, err := server.Write(buf[:n]); err != nil {
+				return
+			}
+		}
 	}()
 	buf := make([]byte, 64<<10)
 	for {
@@ -93,6 +109,13 @@ func (p *Proxy) Mute() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.mute = true
+}
+
+// MuteAfter does the same from the next message to the server on that has this text.
+func (p *Proxy) MuteAfter(text string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.after = text
 }
 
 // Cut ends every connection and takes no new one until Restore.

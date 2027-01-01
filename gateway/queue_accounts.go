@@ -8,8 +8,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-
-	"github.com/jackc/pgx/v5"
 )
 
 // queueReceipts counts the receipts and MO waiting for their client, next to
@@ -162,16 +160,11 @@ func (s *MessageStore) PurgeSubmitRetries(account string, final finalReceipt) ([
 	if err := s.w.flush(ctx); err != nil { // those on their way into the queue
 		return nil, err
 	}
-	rows, err := s.db.Query(ctx, `WITH u AS (UPDATE messages SET owner = $1, waits = false, final = $3::json WHERE waits AND account = $2 RETURNING *)
-		SELECT `+submitColumns+" FROM u ORDER BY id", s.id, pgText(account), string(data))
-	if err != nil {
-		return nil, err
-	}
-	out, err := pgx.CollectRows(rows, scanSubmit)
+	out, err := s.takeWaiting(data, "account = $1 ORDER BY id", pgText(account))
 	for _, p := range out {
-		s.countWaiting(p.ConnID, p.Lane, p.queue(), -1)
-		p.Lane, p.Final = "", nil
+		p.Final = nil
 	}
+	slices.SortFunc(out, func(a, b *PendingSubmit) int { return strings.Compare(a.GwMsgID, b.GwMsgID) })
 	return out, err
 }
 
