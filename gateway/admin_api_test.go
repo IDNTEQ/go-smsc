@@ -473,8 +473,8 @@ func TestAccountQueues_CountsPauseAndPurge(t *testing.T) {
 		storeWaiting(t, store, &p)
 	}
 	add("a1", "A", PendingSubmit{})
-	add("a2", "A", PendingSubmit{RetryCount: 1})
-	add("a3", "A", PendingSubmit{RetryCount: 1, AwaitHandset: true, NextAttempt: time.Now().Add(time.Hour)})
+	add("a2", "A", PendingSubmit{RetryCount: 1, Attempted: true})
+	add("a3", "A", PendingSubmit{RetryCount: 1, Attempted: true, AwaitHandset: true, NextAttempt: time.Now().Add(time.Hour)})
 	add("b1", "B", PendingSubmit{})
 	_ = store.EnqueueRetry("r1", &PendingDeliver{TargetConnID: "B", EnqueuedAt: time.Now()}, false)
 

@@ -38,6 +38,21 @@ func ParseQuerySMResp(body []byte) (messageID, finalDate string, messageState, e
 	return messageID, finalDate, messageState, errorCode
 }
 
+// queryRespTLVs returns the optional parameters behind the fields of a
+// query_sm_resp, nil without any.
+func queryRespTLVs(body []byte) TLVSet {
+	_, off := readCString(body, 0)
+	_, off = readCString(body, off)
+	if off+2 >= len(body) {
+		return nil
+	}
+	t, err := DecodeTLVs(body[off+2:])
+	if err != nil {
+		return nil
+	}
+	return t
+}
+
 // ---------------------------------------------------------------------------
 // cancel_sm (§4.9)
 // ---------------------------------------------------------------------------

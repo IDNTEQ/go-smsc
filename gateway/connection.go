@@ -44,6 +44,12 @@ type Connection struct {
 	// In-flight tracking for graceful shutdown.
 	inFlight atomic.Int32
 
+	// The load signal (load_signal.go).
+	smpp50   atomic.Bool   // bound with interface_version 5.0 or higher
+	queries  querySlots    // query_sm in progress
+	onQuery  SubmitHandler // answers a query_sm
+	loadTLVs func() []byte // for an enquire_link_resp
+
 	// Per-connection config (nil if using global auth).
 	connConfig *ConnectionConfig
 }
@@ -160,7 +166,18 @@ func (c *Connection) ReadLoop(
 			onSubmit(c, pdu.SequenceNumber, pdu.Body)
 
 		case smpp.CmdEnquireLink:
-			_ = c.sendResponse(smpp.CmdEnquireLinkResp, smpp.StatusOK, pdu.SequenceNumber, nil)
+			var load []byte
+			if c.bound.Load() && c.loadTLVs != nil {
+				load = c.loadTLVs()
+			}
+			_ = c.sendResponse(smpp.CmdEnquireLinkResp, smpp.StatusOK, pdu.SequenceNumber, load)
+
+		case smpp.CmdQuerySM:
+			if !c.bound.Load() || c.onQuery == nil {
+				_ = c.sendResponse(smpp.CmdQuerySMResp, smpp.StatusInvBnd, pdu.SequenceNumber, nil)
+				continue
+			}
+			c.onQuery(c, pdu.SequenceNumber, pdu.Body)
 
 		case smpp.CmdEnquireLinkResp, smpp.CmdGenericNack:
 			// Answers to our own keepalives (RunEnquireLink). Activity is already
@@ -170,6 +187,7 @@ func (c *Connection) ReadLoop(
 			onDeliverResp(c, pdu.SequenceNumber, pdu.CommandStatus)
 
 		case smpp.CmdUnbind:
+			c.queries.end()
 			_ = c.sendResponse(smpp.CmdUnbindResp, smpp.StatusOK, pdu.SequenceNumber, nil)
 			c.logger.Info("engine unbound")
 			return
@@ -295,6 +313,7 @@ func (c *Connection) handleBind(pdu *smpp.PDU, cfg BindConfig) bool {
 		return refuse(smpp.StatusBindFail, "too many binds")
 	}
 	_ = c.sendResponse(respCmdID, smpp.StatusOK, pdu.SequenceNumber, respBody)
+	c.smpp50.Store(version >= 0x50)
 	c.bound.Store(true)
 	return true
 }

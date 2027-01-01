@@ -84,6 +84,7 @@ type QuerySMResponse struct {
 	FinalDate    string
 	MessageState byte
 	ErrorCode    byte
+	TLVs         TLVSet // vendor parameters, nil without any
 }
 
 // ErrResponseTimeout means that the SMSC did not answer a submit_sm in time.
@@ -383,7 +384,7 @@ func (c *Client) operation(commandID uint32, body []byte, tlvs TLVSet) (*PDU, er
 	case resp == connectionLost:
 		return nil, &StatusError{Command: name, Status: StatusSysErr, ConnectionLost: true}
 	case resp.CommandStatus != StatusOK:
-		return nil, fmt.Errorf("%s failed with status 0x%08X", name, resp.CommandStatus)
+		return nil, &StatusError{Command: name, Status: resp.CommandStatus}
 	}
 	return resp, nil
 }
@@ -400,6 +401,7 @@ func (c *Client) QuerySM(messageID, sourceAddr string, sourceTON, sourceNPI byte
 		FinalDate:    finalDate,
 		MessageState: msgState,
 		ErrorCode:    errCode,
+		TLVs:         queryRespTLVs(resp.Body),
 	}, nil
 }
 
@@ -476,6 +478,8 @@ func (c *Client) CancelBroadcastSM(serviceType, messageID string, sourceTON, sou
 // session is one TCP connection to the SMSC and everything that serves it.
 // end stops it; wg counts its goroutines.
 type session struct {
+	congestion atomic.Pointer[congestion] // of the last response that had it
+
 	c    *Client
 	conn net.Conn
 	log  *zap.Logger
@@ -730,6 +734,7 @@ func (s *session) dispatch(pdu *PDU) {
 		CmdGenericNack:
 		// The response to a request: a generic_nack answers the request
 		// with its sequence number, like a negative *_resp.
+		s.noteCongestion(pdu)
 		if ch := s.unregister(pdu.SequenceNumber); ch != nil {
 			if pdu.CommandID == CmdGenericNack && pdu.CommandStatus == StatusOK {
 				pdu.CommandStatus = StatusSysErr // a generic_nack is never a success
@@ -792,6 +797,70 @@ func (s *session) dispatch(pdu *PDU) {
 		)
 		_ = s.write(&PDU{CommandID: CmdGenericNack, CommandStatus: StatusInvCmdID, SequenceNumber: pdu.SequenceNumber})
 	}
+}
+
+// NoCongestionState: the SMSC does not say how full it is.
+const NoCongestionState = -1
+
+// congestion is what the SMSC last said about its load.
+type congestion struct {
+	state int
+	at    time.Time
+}
+
+// noteCongestion keeps the congestion_state of a response. An SMSC that leaves it
+// out of an enquire_link_resp cannot be asked, so for the rest of the session it
+// counts as one that does not report it: who stops sending at a high value would
+// never learn that it is over.
+func (s *session) noteCongestion(pdu *PDU) {
+	if last := s.congestion.Load(); last != nil && last.state == NoCongestionState {
+		return
+	}
+	if pdu.CommandID == CmdEnquireLinkResp && pdu.CommandStatus != StatusOK {
+		return
+	}
+	state := NoCongestionState
+	switch pdu.CommandID {
+	case CmdSubmitSMResp:
+		if state = parseSubmitRespTLVs(pdu.Body).CongestionState(); state < 0 {
+			return
+		}
+	case CmdEnquireLinkResp:
+		if t, err := DecodeTLVs(pdu.Body); err == nil {
+			state = t.CongestionState()
+		}
+	default:
+		return
+	}
+	s.congestion.Store(&congestion{state: state, at: time.Now()})
+}
+
+// Congestion returns the last congestion_state of the SMSC, 0 to 100 and
+// 90 for nearly congested, and when it came. It is NoCongestionState if the SMSC
+// does not report it in answers to enquire_link, and the time is zero as long as nothing is known.
+func (c *Client) Congestion() (state int, at time.Time) {
+	if s := c.sess.Load(); s != nil {
+		if g := s.congestion.Load(); g != nil {
+			return g.state, g.at
+		}
+	}
+	return NoCongestionState, time.Time{}
+}
+
+// EnquireLink sends an enquire_link and waits for the answer, which also brings
+// the congestion_state. timeout is for the answer: a link that takes no data
+// holds it up longer, until WriteTimeout.
+func (c *Client) EnquireLink(timeout time.Duration) error {
+	resp, err := c.call(CmdEnquireLink, nil, nil, timeout)
+	switch {
+	case err != nil:
+		return err
+	case resp == connectionLost:
+		return ErrNotBound
+	case resp.CommandStatus != StatusOK:
+		return &StatusError{Command: "enquire_link", Status: resp.CommandStatus}
+	}
+	return nil
 }
 
 // enquireLinkLoop sends an enquire_link every EnquireLinkSec. Without a

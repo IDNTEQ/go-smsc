@@ -53,7 +53,7 @@ var stagePaths = []string{PathSMPP, PathMAP, PathDiameter, PathSMSF, PathIPSMGW,
 
 // Queues of the stage metric queue_depth.
 const (
-	queueReady    = iota // accepted, waiting for a forward worker
+	queueReady    = iota // accepted, waiting for its first attempt
 	queueRetry           // waiting for the next attempt
 	queueCoverage        // waiting for the handset to come back
 	queueCount

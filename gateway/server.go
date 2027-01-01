@@ -176,6 +176,8 @@ func (s *Server) handleConnection(c *Connection) {
 		c.endDelivers()
 	}()
 
+	c.onQuery = s.onQuery
+	c.loadTLVs = func() []byte { return s.router.loadTLVs(c) }
 	c.ReadLoop(
 		s.done,
 		BindConfig{
@@ -290,6 +292,11 @@ func (s *Server) Kick(systemID string) int {
 		}
 	}
 	return n
+}
+
+// onQuery handles query_sm from an engine.
+func (s *Server) onQuery(c *Connection, seqNum uint32, body []byte) {
+	s.router.HandleQuery(c, seqNum, body)
 }
 
 // onSubmit handles submit_sm from an engine.

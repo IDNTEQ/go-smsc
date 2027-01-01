@@ -52,6 +52,7 @@ type MessageStore struct {
 	laneCount    map[string]int  // messages waiting for room, by next hop
 	laneMore     map[string]bool // the last look found as many as it asked for
 	accounts     accountQueues   // queue_accounts.go
+	load         loadMeter       // what is in memory and was never sent (load_signal.go)
 
 	// Messages whose end is on its way to the database, by gateway id and by
 	// SMSC id. A second receipt must not find them there.
@@ -129,6 +130,9 @@ type PendingSubmit struct {
 	Reference   string
 	KeyID       string
 
+	// Attempted: a next hop has had it, and did not refuse it as one too many.
+	Attempted bool
+	first     bool   // the last MarkSent was for its first attempt
 	Sent      bool   // the SMSC may have the message
 	SmscMsgID string // the next hop accepted it
 	// ReceiptDue: it was delivered, and the receipt that its pool sends right
@@ -158,10 +162,11 @@ type progress struct {
 	Pool           string            `json:"pool,omitempty"`
 	AwaitHandset   bool              `json:"await_handset,omitempty"`
 	ThrottledSince time.Time         `json:"throttled_since,omitzero"`
+	Attempted      bool              `json:"attempted,omitempty"`
 }
 
 func (p *PendingSubmit) progress() (string, error) {
-	data, err := json.Marshal(&progress{p.RetryCount, p.EnqueuedAt, p.NextAttempt, p.Deadline, p.LastError, p.Route, p.Pool, p.AwaitHandset, p.ThrottledSince})
+	data, err := json.Marshal(&progress{p.RetryCount, p.EnqueuedAt, p.NextAttempt, p.Deadline, p.LastError, p.Route, p.Pool, p.AwaitHandset, p.ThrottledSince, p.Attempted})
 	return string(data), err
 }
 
@@ -250,6 +255,8 @@ func (s *MessageStore) open(ctx context.Context) error {
 func (s *MessageStore) count(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, 4*queryTimeout)
 	defer cancel()
+	s.accounts.startCount()
+	defer s.accounts.stopCount()
 	var queued [queueCount]int
 	lanes, accounts, mo, delivers := map[string]int{}, map[string]*[queueCount + 1]int{}, map[string]int{}, 0
 	of := func(account string) *[queueCount + 1]int {
@@ -300,9 +307,7 @@ func (s *MessageStore) count(ctx context.Context) error {
 	s.laneMu.Lock()
 	s.laneCount = lanes
 	s.laneMu.Unlock()
-	s.accounts.mu.Lock()
-	s.accounts.counts, s.accounts.mo = accounts, mo
-	s.accounts.mu.Unlock()
+	s.accounts.replace(accounts, mo)
 	return nil
 }
 
@@ -327,20 +332,41 @@ func uuidOf(id string) msgUUID {
 // Accept stores a new message. done gets the result when it is committed; it
 // must not wait for anything. After an error the message is not stored.
 func (s *MessageStore) Accept(p *PendingSubmit, done func(error)) {
-	s.w.put(&change{kind: changeAccept, id: uuidOf(p.GwMsgID), p: p, done: done})
+	account, id := p.ConnID, p.GwMsgID
+	s.load.add(account, id)
+	s.w.put(&change{kind: changeAccept, id: uuidOf(id), p: p, done: func(err error) {
+		if err != nil {
+			s.load.drop(account, id, false)
+		}
+		done(err)
+	}})
 }
 
 // MarkSent stores that a message is about to be sent. Only when it returns nil
 // may the message be sent: with errNotOurs another instance has it. While the
 // database is away it waits.
 func (s *MessageStore) MarkSent(p *PendingSubmit) error {
-	return s.w.write(&change{kind: changeSent, id: uuidOf(p.GwMsgID), again: p.Sent})
+	err := s.w.write(&change{kind: changeSent, id: uuidOf(p.GwMsgID), again: p.Sent})
+	s.load.drop(p.ConnID, p.GwMsgID, err == nil)
+	if err == nil {
+		p.first, p.Attempted = !p.Attempted, true
+	}
+	return err
 }
 
 // Unsent stores that a message of MarkSent was not sent after all and is sent
 // some other way.
 func (s *MessageStore) Unsent(p *PendingSubmit) error {
+	s.notTaken(p)
 	return s.w.write(&change{kind: changeUnsent, id: uuidOf(p.GwMsgID)})
+}
+
+// notTaken counts a message in again that no next hop has had after all.
+func (s *MessageStore) notTaken(p *PendingSubmit) {
+	if p.first {
+		p.first, p.Attempted = false, false
+		s.load.back(p.ConnID, p.GwMsgID)
+	}
 }
 
 // Answered stores that the next hop accepted a message (SmscMsgID, Route, Pool,
@@ -386,6 +412,7 @@ func logStatus(stat string) string {
 // End moves a message to the log, with its result. stored (may be nil) is
 // called when that is done.
 func (s *MessageStore) End(r result, stored func(error)) {
+	s.load.drop(r.account, r.id, false)
 	e := &ended{smscID: r.smscID, status: logStatus(r.stat), dlr: r.stat, reason: r.reason, http: r.http}
 	if e.status == "delivered" {
 		e.deliveredCost = s.cdrs.Load().costOf(r.account, CDRDelivery)
@@ -455,7 +482,7 @@ func scanSubmit(row pgx.CollectableRow) (*PendingSubmit, error) {
 			return nil, fmt.Errorf("message %s: %w", p.GwMsgID, err)
 		}
 		p.RetryCount, p.EnqueuedAt, p.NextAttempt, p.Deadline, p.LastError = g.RetryCount, g.EnqueuedAt, g.NextAttempt, g.Deadline, g.LastError
-		p.AwaitHandset, p.ThrottledSince = g.AwaitHandset, g.ThrottledSince
+		p.AwaitHandset, p.ThrottledSince, p.Attempted = g.AwaitHandset, g.ThrottledSince, g.Attempted
 		p.Route, p.Pool = cmp.Or(p.Route, g.Route), cmp.Or(p.Pool, g.Pool)
 	}
 	if held && due != nil {
@@ -491,8 +518,8 @@ func (p *PendingSubmit) queue() int {
 	switch {
 	case p.AwaitHandset:
 		return queueCoverage
-	case p.NextAttempt.IsZero() && p.RetryCount == 0 && p.ThrottledSince.IsZero():
-		return queueReady // waits for room
+	case !p.Attempted:
+		return queueReady
 	default:
 		return queueRetry
 	}
@@ -525,6 +552,7 @@ func (s *MessageStore) wait(p *PendingSubmit, lazy bool, done func(error)) {
 	}
 	// Counted first: it can be taken out as soon as it is written.
 	s.countWaiting(q.ConnID, q.Lane, q.queue(), 1)
+	s.load.drop(q.ConnID, q.GwMsgID, false)
 	s.w.put(&change{kind: changeWait, id: uuidOf(q.GwMsgID), p: &q, lazy: lazy, note: note, done: func(err error) {
 		if err != nil {
 			s.countWaiting(q.ConnID, q.Lane, q.queue(), -1)
@@ -643,6 +671,9 @@ func (s *MessageStore) takeWaiting(final []byte, where string, args ...any) ([]*
 		set: "waits = false, final = $3::json", setArg: result, mine: "state = 0", columns: submitColumns,
 	}, scanSubmit)
 	for _, p := range list {
+		if p.queue() == queueReady && final == nil {
+			s.load.add(p.ConnID, p.GwMsgID)
+		}
 		s.countWaiting(p.ConnID, p.Lane, p.queue(), -1)
 		p.Lane = ""
 	}

@@ -34,6 +34,8 @@ type MessageLogEntry struct {
 	// For GET /api/v1/sms/{id}.
 	reference, keyID string
 	waiting          bool // for another attempt
+	unsent           bool // not given to a next hop yet
+	held             bool // not with a next hop: it waits for another attempt or for its handset
 }
 
 // MessageFilter specifies criteria for querying message logs.
@@ -65,16 +67,16 @@ func (s *MessageStore) LogMessage(e *MessageLogEntry) error {
 
 const (
 	logOpen = `SELECT id, smsc_id, account, source, msisdn, CASE state WHEN 2 THEN 'forwarded' ELSE 'accepted' END, '', reason, route, pool,
-		'', '', coalesce(answered_at, to_timestamp(0)), reference, key_id, state < 2 AND queue > 0 FROM messages WHERE `
+		'', '', coalesce(answered_at, to_timestamp(0)), reference, key_id, state < 2 AND queue > 0, state = 0 AND queue = 0, state = 0 AND queue > 0 FROM messages WHERE `
 	logEnded = `SELECT id, smsc_id, account, source, msisdn, status, dlr_status, reason, route, pool,
-		callback, callback_reason, ended_at, reference, key_id, false FROM message_log WHERE `
+		callback, callback_reason, ended_at, reference, key_id, false, false, false FROM message_log WHERE `
 )
 
 func scanLog(row pgx.CollectableRow) (*MessageLogEntry, error) {
 	e := &MessageLogEntry{}
 	var id msgUUID
 	err := row.Scan(&id, &e.SmscMsgID, &e.ConnID, &e.SourceAddr, &e.DestAddr, &e.Status, &e.DLRStatus, &e.Reason, &e.Route, &e.Pool,
-		&e.Callback, &e.CallbackReason, &e.UpdatedAt, &e.reference, &e.keyID, &e.waiting)
+		&e.Callback, &e.CallbackReason, &e.UpdatedAt, &e.reference, &e.keyID, &e.waiting, &e.unsent, &e.held)
 	e.GwMsgID, e.CreatedAt = idString(id), idTime(id)
 	if e.UpdatedAt.Before(e.CreatedAt) {
 		e.UpdatedAt = e.CreatedAt
