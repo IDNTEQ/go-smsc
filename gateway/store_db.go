@@ -210,7 +210,7 @@ func (s *MessageStore) claim(ctx context.Context) error {
 			if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", int64(lockInstances)); err != nil {
 				return err
 			}
-			if _, err := tx.Exec(ctx, "DELETE FROM instances WHERE name = $1 OR expires < now()", s.instance); err != nil {
+			if err := removeGone(ctx, tx, s.instance); err != nil {
 				return err
 			}
 			err := tx.QueryRow(ctx, "SELECT name, extract(epoch FROM expires - now())::float8 FROM instances LIMIT 1").Scan(&other, &left)
@@ -245,6 +245,49 @@ func (s *MessageStore) claim(ctx context.Context) error {
 	}
 }
 
+// A statement that gives messages to an instance (Accept, take) runs behind
+// guard in its transaction: it fails when the instance has been removed, and the
+// removal waits for it. Otherwise one that was frozen could take messages after
+// its takeover, and nobody would look after them. An advisory lock, as a
+// lock on the row would write to the disk each time.
+const guardedOwners = 0x534d53 // the first key of these locks
+
+func guard(b *pgx.Batch, owner int32) {
+	b.Queue("SELECT pg_advisory_xact_lock_shared($1, $2)", int32(guardedOwners), owner)
+	// Division by zero ends the transaction.
+	b.Queue("SELECT 1 / count(*) FROM instances WHERE id = $1", owner)
+}
+
+// claimLost reports whether guard has ended a transaction.
+func claimLost(err error) bool {
+	var pe *pgconn.PgError
+	return errors.As(err, &pe) && pe.Code == "22012"
+}
+
+// removeGone removes the instances whose claim has ended, and the one with this
+// name. What they still have with the database is ended first.
+func removeGone(ctx context.Context, tx pgx.Tx, name string) error {
+	rows, err := tx.Query(ctx, "SELECT id FROM instances WHERE name = $1 OR expires < now() FOR UPDATE", name)
+	if err != nil {
+		return err
+	}
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[int32])
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		if _, err := tx.Exec(ctx, `SELECT pg_terminate_backend(pid) FROM pg_locks WHERE locktype = 'advisory' AND objsubid = 2 AND granted
+			AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) AND classid = $1::int4::oid AND objid = $2::int4::oid`, int32(guardedOwners), id); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1, $2)", int32(guardedOwners), id); err != nil {
+			return err
+		}
+	}
+	_, err = tx.Exec(ctx, "DELETE FROM instances WHERE id = ANY($1::int[])", notNil(ids))
+	return err
+}
+
 // takeOver makes the messages of instances that are gone this one's. What was
 // not sent waits to be sent. What may have been sent, or still owes its client
 // a receipt, is for RecoverDeliveries.
@@ -277,11 +320,17 @@ func (s *MessageStore) extendClaims(ctx context.Context) {
 		case err != nil:
 			s.logger.Warn("cannot extend the claim on the messages", zap.Error(err))
 		case tag.RowsAffected() == 0:
-			s.logger.Error("the claim on the messages is lost", zap.Error(ErrClaimLost))
-			close(s.lost)
+			s.loseClaim()
 			return
 		}
 	}
+}
+
+func (s *MessageStore) loseClaim() {
+	s.lostOnce.Do(func() {
+		s.logger.Error("the claim on the messages is lost", zap.Error(ErrClaimLost))
+		close(s.lost)
+	})
 }
 
 // Lost is closed when another gateway has taken over the messages of this one

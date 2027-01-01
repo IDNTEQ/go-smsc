@@ -105,6 +105,77 @@ func TestStore_FencedAfterATakeover(t *testing.T) {
 	}
 }
 
+// Until a gateway notices that it was taken over, it gets no new messages:
+// nobody would look after them.
+func TestStore_TakesNothingAfterATakeover(t *testing.T) {
+	old := claimEvery
+	claimEvery = time.Hour // it does not notice by itself
+	t.Cleanup(func() { claimEvery = old })
+	url := pgtest.URL(t)
+	first := openStore(t, url, zap.NewNop())
+	waits := &PendingSubmit{GwMsgID: gwID("waits"), ConnID: "a", MSISDN: "1"}
+	storeWaiting(t, first, waits)
+	if err := first.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	// A transaction of the first that hangs does not stop the takeover.
+	tx, err := first.db.Begin(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(t.Context(), "SELECT pg_advisory_xact_lock_shared($1, $2)", int32(guardedOwners), first.id); err != nil {
+		t.Fatal(err)
+	}
+	second := openStore(t, url, zap.NewNop())
+	_ = tx.Rollback(t.Context())
+
+	if list, err := first.take("", 0); !errors.Is(err, ErrClaimLost) || len(list) != 0 {
+		t.Errorf("the first took %d messages: %v", len(list), err)
+	}
+	res := make(chan error, 1)
+	first.Accept(&PendingSubmit{GwMsgID: gwID("late"), ConnID: "a", MSISDN: "1"}, func(err error) { res <- err })
+	if err := <-res; err == nil {
+		t.Error("the first accepted a message")
+	}
+	select {
+	case <-first.Lost():
+	default:
+		t.Error("the first does not know that it was taken over")
+	}
+	if n := countRows(t, second, "messages"); n != 1 {
+		t.Errorf("%d messages, want 1", n)
+	}
+	if list, err := second.take("", 0); err != nil || len(list) != 1 {
+		t.Errorf("the second got %v, %v", list, err)
+	}
+}
+
+// The answers to a receipt and to its repetition can come together.
+func TestStore_ReceiptDroppedTwice(t *testing.T) {
+	s := openTestStore(t)
+	for i := range 2 {
+		if err := s.EnqueueRetry(fmt.Sprint(i), &PendingDeliver{TargetConnID: "a", MSISDN: "1", PDUBody: []byte{byte(i)}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	list, err := s.StoredDelivers("a", false, nil, 10)
+	if err != nil || len(list) != 2 {
+		t.Fatal(list, err)
+	}
+	var wg sync.WaitGroup
+	for range 20 {
+		wg.Go(func() {
+			if err := s.DropDeliver(list[0]); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	if n := s.PendingRetryCount(); n != 1 {
+		t.Errorf("%d receipts wait, want 1", n)
+	}
+}
+
 // While the database is away, new messages are refused at once. The results of
 // others are kept and stored when it is back.
 func TestStore_DatabaseAway(t *testing.T) {

@@ -95,11 +95,12 @@ var (
 )
 
 type writer struct {
-	db     *pgxpool.Pool
-	owner  int32
-	logger *zap.Logger
-	cdrs   func() bool // whether CDRs are written
-	back   func()      // called when the database is there again
+	db        *pgxpool.Pool
+	owner     int32
+	logger    *zap.Logger
+	cdrs      func() bool // whether CDRs are written
+	back      func()      // called when the database is there again
+	claimLost func()
 
 	mu     sync.Mutex
 	work   sync.Cond // for the writers: something to do
@@ -124,7 +125,7 @@ type writer struct {
 }
 
 func newWriter(db *pgxpool.Pool, owner int32, logger *zap.Logger) *writer {
-	w := &writer{db: db, owner: owner, logger: logger, cdrs: func() bool { return true }, back: func() {}}
+	w := &writer{db: db, owner: owner, logger: logger, cdrs: func() bool { return true }, back: func() {}, claimLost: func() {}}
 	w.work.L, w.room.L = &w.mu, &w.mu
 	w.ctx, w.cancel = context.WithCancel(context.Background())
 	for range writers {
@@ -348,6 +349,18 @@ func (w *writer) commit(list []*change) (again []*change) {
 			}
 		}
 		return nil
+	case claimLost(err):
+		// Another instance has taken over. Results can still be written: their
+		// statements touch only what is still this one's.
+		w.claimLost()
+		for _, c := range list {
+			if c.kind == changeAccept {
+				c.done(errStoreClosed)
+			} else {
+				again = append(again, c)
+			}
+		}
+		return again
 	case dataError(err):
 		// One of them is at fault. It must not hold up the others for ever.
 		if len(list) == 1 {
@@ -401,6 +414,9 @@ func (w *writer) transaction(list []*change) error {
 		by[c.kind] = append(by[c.kind], c)
 	}
 	b := &pgx.Batch{}
+	if len(by[changeAccept]) > 0 {
+		guard(b, w.owner)
+	}
 	for kind, cs := range by {
 		if len(cs) > 0 {
 			if err := w.queue(b, changeKind(kind), cs); err != nil {
@@ -594,13 +610,15 @@ func (w *writer) queue(b *pgx.Batch, kind changeKind, cs []*change) error {
 			keys[i] = x.deliver.key
 		}
 		b.Queue(sqlKept, keys).Query(func(rows pgx.Rows) error {
-			gone := map[string]bool{}
+			gone, seen := map[string]bool{}, map[string]bool{}
 			var key string
 			if _, err := pgx.ForEachRow(rows, []any{&key}, func() error { gone[key] = true; return nil }); err != nil {
 				return err
 			}
 			for _, x := range cs {
-				x.no = !gone[x.deliver.key] && !x.again
+				// Of two for the same one, one has removed it.
+				x.no = !gone[x.deliver.key] && !x.again || seen[x.deliver.key]
+				seen[x.deliver.key] = true
 			}
 			return nil
 		})

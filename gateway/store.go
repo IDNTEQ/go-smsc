@@ -34,10 +34,11 @@ type MessageStore struct {
 	instance string // name
 	id       int32  // owner of this gateway's messages, new at every start
 
-	lost   chan struct{} // closed: another gateway has the messages
-	cancel context.CancelFunc
-	claims sync.WaitGroup
-	close  func() error
+	lost     chan struct{} // closed: another gateway has the messages
+	lostOnce sync.Once
+	cancel   context.CancelFunc
+	claims   sync.WaitGroup
+	close    func() error
 
 	// What waits, counted as it changes.
 	retryCount   atomic.Int64             // receipts and MO
@@ -179,6 +180,7 @@ func NewMessageStore(ctx context.Context, url, instance string, logger *zap.Logg
 	}
 	s.w = newWriter(wdb, s.id, logger)
 	s.w.cdrs = func() bool { return s.cdrs.Load().enabled() }
+	s.w.claimLost = s.loseClaim
 	s.w.back = func() { // the idle connections are those from before
 		db.Reset()
 		wdb.Reset()
@@ -540,7 +542,7 @@ func (s *MessageStore) DrainLane(pool string, limit int) ([]*PendingSubmit, erro
 	return s.take(pool, limit)
 }
 
-func (s *MessageStore) take(lane string, limit int) ([]*PendingSubmit, error) {
+func (s *MessageStore) take(lane string, limit int) (list []*PendingSubmit, err error) {
 	if limit <= 0 {
 		limit = 1 << 30
 	}
@@ -548,14 +550,18 @@ func (s *MessageStore) take(lane string, limit int) ([]*PendingSubmit, error) {
 	defer cancel()
 	// Only rows that waited when the statement began: one that another
 	// instance has taken meanwhile is skipped or checked again.
-	rows, err := s.db.Query(ctx, `UPDATE messages SET owner = $1, waits = false WHERE waits AND id = ANY(ARRAY(
+	b := &pgx.Batch{}
+	guard(b, s.id)
+	b.Queue(`UPDATE messages SET owner = $1, waits = false WHERE waits AND id = ANY(ARRAY(
 			SELECT id FROM messages WHERE waits AND lane = $2 AND due <= $3 AND NOT account = ANY($4::text[]) ORDER BY due LIMIT $5 FOR UPDATE SKIP LOCKED))
-		RETURNING `+submitColumns, s.id, pgText(lane), time.Now(), s.accounts.pausedList(), limit)
-	if err != nil {
-		return nil, err
-	}
-	list, err := pgx.CollectRows(rows, scanSubmit)
-	if err != nil {
+		RETURNING `+submitColumns, s.id, pgText(lane), time.Now(), s.accounts.pausedList(), limit).Query(func(rows pgx.Rows) (err error) {
+		list, err = pgx.CollectRows(rows, scanSubmit)
+		return err
+	})
+	if err := s.db.SendBatch(ctx, b).Close(); claimLost(err) {
+		s.loseClaim()
+		return nil, ErrClaimLost
+	} else if err != nil {
 		return nil, err
 	}
 	for _, p := range list {
