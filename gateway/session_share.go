@@ -218,16 +218,7 @@ func (s *Server) partOfTPS(connID string, limit int, second int64) int {
 // ---- the client of a number ----
 
 // An MO goes to the client that last sent to its number. The database knows it,
-// for all instances. Only a router without a store remembers it itself.
-
-// noteClientOf keeps which client sent to a number last.
-func (r *Router) noteClientOf(msisdn, connID string) {
-	if r.store == nil {
-		r.clients.Set(msisdn, connID)
-		return
-	}
-	r.store.SetClientOf(msisdn, connID)
-}
+// for all instances (Accept). Only a router without a store remembers it itself.
 
 // clientOf returns the client that last sent to a number, "" for none.
 func (r *Router) clientOf(msisdn string) (string, error) {

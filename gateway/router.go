@@ -426,9 +426,8 @@ func (r *Router) handleSubmit(c *Connection, connID string, seqNum uint32, body 
 		c.RecordSubmit()
 	}
 
-	// Update MSISDN → connID affinity.
-	if destAddr != "" {
-		r.noteClientOf(destAddr, connID)
+	if r.store == nil && destAddr != "" {
+		r.clients.Set(destAddr, connID)
 	}
 
 	// What is acknowledged must survive a crash, so it is stored first.

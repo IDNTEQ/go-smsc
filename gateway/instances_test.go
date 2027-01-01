@@ -4,12 +4,15 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"reflect"
 	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 
 	"github.com/idnteq/go-smsc/internal/pgtest"
 	"github.com/idnteq/go-smsc/smpp"
@@ -321,7 +324,6 @@ func TestInstances_ClientElsewhere(t *testing.T) {
 		t.Fatal(err, r)
 	}
 	<-got // its receipt
-	waitUntil(t, "the client of the number", func() bool { return lastClient(b.router, testDest) == "other" })
 	mo := smpp.EncodeSubmitSM(testDest, 1, 1, "123", 1, 1, 0, 0, 0, 0, []byte("hello"))
 	if err := b.router.HandleDeliver(&smpp.Deliver{SourceAddr: testDest, DestAddr: "123", Body: mo, Payload: []byte("hello")}); err != nil {
 		t.Fatal(err)
@@ -361,7 +363,6 @@ func TestInstances_ClientElsewhere(t *testing.T) {
 
 	// Another client sends to the number, at the other instance.
 	b.submit(t, testDest)
-	waitUntil(t, "the client of the number", func() bool { return lastClient(a.router, testDest) == "engine" })
 
 	if n := b.srv.Kick("other"); n != 2 {
 		t.Errorf("%d sessions closed", n)
@@ -591,41 +592,84 @@ func TestInstances_LowerMaxBinds(t *testing.T) {
 	}
 }
 
-// lastClient is clientOf, "" after an error.
-func lastClient(r *Router, msisdn string) string {
-	c, _ := r.clientOf(msisdn)
-	return c
+// acceptFrom stores a message of a client to a number.
+func acceptFrom(t *testing.T, s *MessageStore, client, msisdn string) {
+	t.Helper()
+	res := make(chan error, 1)
+	s.Accept(&PendingSubmit{GwMsgID: newMsgID(), ConnID: client, MSISDN: msisdn}, func(err error) { res <- err })
+	if err := <-res; err != nil {
+		t.Fatal(err)
+	}
 }
 
-// The last client that sent to a number gets its MO, whatever the instance.
+// The last client that sent to a number gets its MO, whatever the instance, as
+// soon as its message is accepted.
 func TestInstances_LastClientOfNumber(t *testing.T) {
 	a, b := twoStores(t)
-	ra, rb := &Router{store: a}, &Router{store: b}
-	for _, step := range []struct {
-		r  *Router
-		id string
-	}{{ra, "x"}, {rb, "y"}, {ra, "x"}, {rb, "y"}} {
-		step.r.noteClientOf("4917", step.id)
-		for _, r := range []*Router{ra, rb} {
-			waitUntil(t, step.id, func() bool { return lastClient(r, "4917") == step.id })
+	for i := range 50 {
+		s, client := a, "x"
+		if i%2 == 1 {
+			s, client = b, "y"
+		}
+		acceptFrom(t, s, client, "4917")
+		for _, other := range []*MessageStore{a, b} {
+			if c, err := other.ClientOf("4917"); err != nil || c != client {
+				t.Fatalf("%d: %q, %v instead of %q", i, c, err, client)
+			}
 		}
 	}
+	acceptFrom(t, a, restAccount, "4917") // gets no MO
 	a.abandon()
-	if _, err := ra.clientOf("4917"); err == nil {
+	if _, err := a.ClientOf("4917"); err == nil {
 		t.Error("no error without the database: the MO would go to any client")
 	}
-	if c := lastClient(rb, "4917"); c != "y" {
-		t.Errorf("%q after the other instance has gone", c)
+	if c, err := b.ClientOf("4917"); err != nil || c != "y" {
+		t.Errorf("%q, %v after the other instance has gone", c, err)
+	}
+}
+
+// Of messages to a number that are stored together the last one counts, and
+// two instances that write the same numbers do not block each other.
+func TestInstances_ClientsOfTheSameNumbers(t *testing.T) {
+	a, b := twoStores(t)
+	var wg sync.WaitGroup
+	for _, s := range []*MessageStore{a, b} {
+		for i := range 4000 {
+			wg.Add(1)
+			s.Accept(&PendingSubmit{GwMsgID: newMsgID(), ConnID: fmt.Sprint("c", i%7), MSISDN: fmt.Sprint(4917, i*31%200)}, func(err error) {
+				defer wg.Done()
+				if err != nil {
+					t.Error(err)
+				}
+			})
+		}
+	}
+	wg.Wait()
+
+	var accepted []*change
+	for i, client := range []string{"first", "second", "third"} {
+		accepted = append(accepted, &change{id: newUUIDv7(time.Now().Add(time.Duration(i) * time.Millisecond)),
+			p: &PendingSubmit{ConnID: client, MSISDN: "4918"}})
+	}
+	for range 3 {
+		accepted = append(accepted[1:], accepted[0])
+		var batch pgx.Batch
+		a.w.queueClients(&batch, accepted)
+		if got := batch.QueuedQueries[0].Arguments[1]; !reflect.DeepEqual(got, []string{"third"}) {
+			t.Errorf("%v is the last client", got)
+		}
 	}
 }
 
 // A router without a store remembers it by itself.
 func TestLastClientWithoutAStore(t *testing.T) {
 	r := NewRouter(nil, newTestMetrics(), Config{}, testLogger(t))
-	r.noteClientOf("4917", "x")
-	r.noteClientOf("4917", "y")
-	if c := lastClient(r, "4917"); c != "y" {
-		t.Errorf("%q", c)
+	r.SetServer(NewServer(Config{}, nil, newTestMetrics(), testLogger(t)))
+	for _, client := range []string{"x", "y"} {
+		r.HandleSubmit(client, 1, submitBody("1", 1, 1, "4917", 0, 0, 0, 0, []byte("x")))
+		if c, err := r.clientOf("4917"); err != nil || c != client {
+			t.Errorf("%q, %v", c, err)
+		}
 	}
 }
 
