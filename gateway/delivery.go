@@ -798,6 +798,7 @@ func (r *Router) RecoverDeliveries() error {
 // retry loops look by themselves.
 func (r *Router) lookAtStore(v *view) {
 	r.webhooks.look(v.targets)
+	r.trustClients(v)
 	if r.poolManager != nil {
 		r.poolManager.balance(v)
 	}
@@ -827,8 +828,6 @@ func (r *Router) noted(kind, arg string) {
 			})
 			r.redelivery.pokeSoon()
 		}
-	case noteNumber:
-		r.msisdnAffinity.Delete(arg)
 	case noteAlert:
 		r.handsetBack(arg)
 	}

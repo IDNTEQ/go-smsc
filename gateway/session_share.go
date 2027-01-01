@@ -24,6 +24,7 @@ const anySlots = 1 << 20
 // otherSessions are the sessions of a client at other instances.
 type otherSessions struct {
 	n        int
+	first    int // of these, at instances that started before this one
 	receives bool
 }
 
@@ -136,6 +137,9 @@ func (s *Server) look(v *view) {
 			}
 			o := others[id]
 			o.n++
+			if l.owner < store.id {
+				o.first++
+			}
 			o.receives = o.receives || l.up
 			others[id] = o
 		}
@@ -194,21 +198,43 @@ func (s *Server) receivesElsewhere(connID string) bool {
 }
 
 // partOfTPS is what the sessions here have of a limit for all sessions of a
-// client: its share by their number.
-func (s *Server) partOfTPS(connID string, limit int) int {
+// client in one second. Each session has its turn for one submit after the
+// other, so that the parts of all instances are the limit, also if that is less
+// than the number of sessions.
+func (s *Server) partOfTPS(connID string, limit int, second int64) int {
 	s.connMu.RLock()
 	defer s.connMu.RUnlock()
-	here, others := len(s.conns[connID]), s.others[connID].n
-	if others == 0 || here == 0 {
+	here, others := int64(len(s.conns[connID])), s.others[connID]
+	if others.n == 0 || here == 0 {
 		return limit
 	}
-	return max(1, limit*here/(here+others))
+	all := here + int64(others.n)
+	until := func(submits int64) int64 { // turns of the sessions here
+		return submits/all*here + min(max(submits%all-int64(others.first), 0), here)
+	}
+	return int(until((second+1)*int64(limit)) - until(second*int64(limit)))
 }
 
 // ---- the client of a number ----
 
-// An MO goes to the client that last sent to its number. Each instance knows
-// that of the submits it got; the database knows it for all of them.
+// An MO goes to the client that last sent to its number. The database knows it.
+// The memory of an instance does too, as long as it is the only one.
+
+// trustClients decides whether the memory knows the last client of a number. It
+// does not while other instances run, nor what they left.
+func (r *Router) trustClients(v *view) {
+	r.clientsMu.Lock()
+	defer r.clientsMu.Unlock()
+	alone := len(v.instances) == 1
+	if !alone || v.lastID != r.clientsSince {
+		r.clientsKnown.Store(false)
+	}
+	r.clientsSince = v.lastID
+	if alone && !r.clientsKnown.Load() {
+		r.msisdnAffinity.Clear()
+		r.clientsKnown.Store(true)
+	}
+}
 
 // noteClientOf keeps which client sent to a number last. The store gets it each
 // time: another client can have sent at another instance meanwhile.
@@ -222,7 +248,7 @@ func (r *Router) noteClientOf(msisdn, connID string) {
 // clientOf returns the client that last sent to a number, "" for none.
 func (r *Router) clientOf(msisdn string) string {
 	connID, ok := r.msisdnAffinity.Get(msisdn)
-	if r.store == nil || ok && r.store.Alone() {
+	if r.store == nil || ok && r.clientsKnown.Load() {
 		return connID
 	}
 	c, err := r.store.ClientOf(msisdn)

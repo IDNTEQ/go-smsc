@@ -74,7 +74,10 @@ type Router struct {
 	mtRoutes        *MTRouteTable
 	moRoutes        *MORouteTable
 	routeConfig     *RouteConfigStore
-	msisdnAffinity  *ShardMap[string]       // MSISDN → northbound connID
+	msisdnAffinity  *ShardMap[string] // MSISDN → northbound connID
+	clientsKnown    atomic.Bool       // msisdnAffinity has the last client of each number in it (trustClients)
+	clientsMu       sync.Mutex
+	clientsSince    int32                   // the last instance that had started then
 	smscCorrelation *ShardMap[*correlation] // downstream smscMsgID → correlation
 	gwCorrelation   *ShardMap[*correlation] // gwMsgID → correlation (for cleanup)
 	store           *MessageStore
@@ -404,7 +407,8 @@ func (r *Router) handleSubmit(c *Connection, connID string, seqNum uint32, body 
 		effectiveTPS = c.ConnConfig().MaxTPS
 	}
 	if c != nil && effectiveTPS > 0 {
-		if !r.server.takeTPS(connID, r.server.partOfTPS(connID, effectiveTPS), time.Now()) {
+		now := time.Now()
+		if !r.server.takeTPS(connID, r.server.partOfTPS(connID, effectiveTPS, now.Unix()), now) {
 			r.logger.Debug("submit throttled",
 				zap.String("conn_id", connID),
 				zap.Int("limit", effectiveTPS),

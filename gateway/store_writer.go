@@ -499,10 +499,8 @@ const (
 		SELECT k, a, mo, at, m, s, d, e, b, CASE WHEN mine THEN $11::int END
 		FROM unnest($1::text[], $2::text[], $3::boolean[], $4::timestamptz[], $5::text[], $6::text[], $7::text[], $8::smallint[], $9::bytea[], $10::boolean[]) AS u(k, a, mo, at, m, s, d, e, b, mine)
 		ON CONFLICT DO NOTHING`
-	// The others forget a client that is not the last one any more.
-	sqlClientOf = `WITH u AS (INSERT INTO number_clients AS n (msisdn, account) SELECT * FROM unnest($1::text[], $2::text[])
-			ON CONFLICT (msisdn) DO UPDATE SET account = excluded.account WHERE n.account <> excluded.account RETURNING msisdn, xmax <> 0 AS moved)
-		SELECT pg_notify($3, 'number:' || msisdn) FROM u WHERE moved`
+	sqlClientOf = `INSERT INTO number_clients AS n (msisdn, account) SELECT * FROM unnest($1::text[], $2::text[])
+		ON CONFLICT (msisdn) DO UPDATE SET account = excluded.account WHERE n.account <> excluded.account`
 	sqlLetGo = `UPDATE to_clients SET owner = NULL WHERE key = ANY($1::text[]) AND owner = $2`
 	sqlKept  = `DELETE FROM to_clients WHERE key = ANY($1::text[]) RETURNING key`
 	sqlHTTP  = `INSERT INTO to_http (id, target, due, queued, attempts, url, msg_id, payload)
@@ -644,7 +642,7 @@ func (w *writer) queue(b *pgx.Batch, kind changeKind, cs []*change) error {
 		for i, n := range numbers {
 			accounts[i] = last[n]
 		}
-		b.Queue(sqlClientOf, numbers, accounts, w.channel)
+		b.Queue(sqlClientOf, numbers, accounts)
 	case changeKept:
 		keys := make([]string, len(cs))
 		for i, x := range cs {

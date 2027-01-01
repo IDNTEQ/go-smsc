@@ -67,7 +67,6 @@ const (
 	noteLane   = "lane"   // messages for a next hop
 	noteClient = "client" // a receipt for an account
 	noteMO     = "mo"     // an MO for an account
-	noteNumber = "number" // another client has sent to this number
 	noteAlert  = "alert"  // the handset with this number is back
 )
 

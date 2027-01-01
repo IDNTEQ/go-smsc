@@ -350,11 +350,20 @@ func TestInstances_ClientElsewhere(t *testing.T) {
 	if _, err := bindTo(t, a, "other", func(*smpp.Deliver) {}); err == nil {
 		t.Error("a third session with max_binds 2")
 	}
-	waitUntil(t, "half of the rate", func() bool { return a.srv.partOfTPS("other", 10) == 5 && b.srv.partOfTPS("other", 10) == 5 })
+	waitUntil(t, "half of the rate", func() bool { return a.srv.partOfTPS("other", 10, 1) == 5 && b.srv.partOfTPS("other", 10, 1) == 5 })
+	for _, limit := range []int{1, 3, 7} {
+		for second := range int64(5) {
+			if x, y := a.srv.partOfTPS("other", limit, second), b.srv.partOfTPS("other", limit, second); x+y != limit {
+				t.Errorf("second %d: %d and %d of %d", second, x, y, limit)
+			}
+		}
+	}
+
 	// Another client sends to the number, at the other instance.
 	b.submit(t, testDest)
 	waitUntil(t, "the client of the number", func() bool { return a.router.clientOf(testDest) == "engine" })
-	waitUntil(t, "it is forgotten", func() bool { _, ok := a.router.msisdnAffinity.Get(testDest); return !ok })
+	b.router.noteClientOf("4919", "engine")
+	a.router.msisdnAffinity.Set("4919", "other") // from before that
 
 	if n := b.srv.Kick("other"); n != 2 {
 		t.Errorf("%d sessions closed", n)
@@ -581,5 +590,26 @@ func TestInstances_LastClientOfNumber(t *testing.T) {
 	}{{ra, "x"}, {rb, "y"}, {ra, "x"}} {
 		step.r.noteClientOf("4917", step.id)
 		waitUntil(t, step.id, func() bool { c, err := a.ClientOf("4917"); return err == nil && c == step.id })
+	}
+}
+
+// An instance that is alone again does not trust what it remembers from before.
+func TestInstances_LastClientAfterTakeover(t *testing.T) {
+	a, b := twoGateways(t, startDeliveringSMSC(t), SouthboundPoolConfig{Connections: 2})
+	stored := func(id string) {
+		waitUntil(t, id, func() bool { c, err := a.router.store.ClientOf("4917"); return err == nil && c == id })
+	}
+	a.router.noteClientOf("4917", "x")
+	stored("x")
+	b.router.noteClientOf("4917", "y")
+	stored("y")
+	b.router.store.abandon()
+	waitUntil(t, "a alone", func() bool { return a.router.store.Alone() && a.router.clientsKnown.Load() })
+	if c := a.router.clientOf("4917"); c != "y" {
+		t.Errorf("the client is %q", c)
+	}
+	a.router.noteClientOf("4917", "x")
+	if c := a.router.clientOf("4917"); c != "x" {
+		t.Errorf("the client is %q after another submit", c)
 	}
 }
