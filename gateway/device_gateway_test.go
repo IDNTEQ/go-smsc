@@ -20,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -974,24 +975,24 @@ func TestDeviceGateway_SubmitRefusals(t *testing.T) {
 		return r.Error.(*smpp.StatusError).Status
 	}
 	body := func(dst string, ud []byte) []byte { return submitBody("1", 1, 1, dst, 0, 0x7f, 0xf6, 1, ud) }
-	if s := status(gw.submit(submitBody("1", 1, 1, devMSISDN, 0, 0, 0x05, 1, []byte{1}))); s != smpp.StatusInvDCS {
+	if s := status(gw.submit(submitBody("1", 1, 1, devMSISDN, 0, 0, 0x05, 1, []byte{1}), nil)); s != smpp.StatusInvDCS {
 		t.Fatalf("data_coding 0x05: %x", s)
 	}
-	if s := status(gw.submit(body("99910000095", []byte{1}))); s != smpp.StatusInvDstAdr {
+	if s := status(gw.submit(body("99910000095", []byte{1}), nil)); s != smpp.StatusInvDstAdr {
 		t.Fatalf("unknown destination: %x", s)
 	}
-	if s := status(gw.submit(body(devMSISDN, bytes.Repeat([]byte{1}, 141)))); s != smpp.StatusInvMsgLen {
+	if s := status(gw.submit(body(devMSISDN, bytes.Repeat([]byte{1}, 141)), nil)); s != smpp.StatusInvMsgLen {
 		t.Fatalf("too long: %x", s)
 	}
-	if s := status(gw.submit([]byte{0, 1})); s != smpp.StatusSubmitFail {
+	if s := status(gw.submit([]byte{0, 1}, nil)); s != smpp.StatusSubmitFail {
 		t.Fatalf("malformed: %x", s)
 	}
 	for i := range 2 {
-		if r := gw.submit(body("+"+devMSISDN, []byte{1})); r.Error != nil || !strings.HasPrefix(r.MessageID, "dev-") {
+		if r := gw.submit(body("+"+devMSISDN, []byte{1}), nil); r.Error != nil || !strings.HasPrefix(r.MessageID, "dev-") {
 			t.Fatalf("submit %d: %+v", i, r)
 		}
 	}
-	if s := status(gw.submit(body(devMSISDN, []byte{1}))); s != smpp.StatusMsgQFull {
+	if s := status(gw.submit(body(devMSISDN, []byte{1}), nil)); s != smpp.StatusMsgQFull {
 		t.Fatalf("queue full: %x", s)
 	}
 	if !(&smpp.StatusError{Status: smpp.StatusMsgQFull}).Transient() {
@@ -1381,5 +1382,120 @@ func TestDeviceGateway_StopClosesConnectionsBeforeHello(t *testing.T) {
 	c := newDeviceConn(h.gw, nil, h.dev, "test")
 	if code, _ := h.gw.attach(c, &deviceMsg{Type: "hello", ID: "d-1", Protocol: 1}); code != websocket.StatusGoingAway {
 		t.Fatalf("attach after Stop: %d", code)
+	}
+}
+
+// After a crash, or a stop, a message that waited for its device is sent. The one
+// that the device had and did not answer ends as unknown.
+func TestDevice_Crash(t *testing.T) {
+	for _, stop := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stop=%v", stop), func(t *testing.T) {
+			h := newDevTest(t, func(c *DeviceConfig) { c.MTTimeout, c.Hold = time.Minute, time.Minute })
+			d, _ := h.connect(nil)
+			with := h.submit(devMSISDN)
+			d.expect("sms.mt")
+			first, second := h.submit(devMSISDN), h.submit(devMSISDN)
+			waitUntil(t, "two queued", func() bool { return h.gw.State(h.dev.ID).Queued == 2 })
+			if err := h.store.Sync(); err != nil {
+				t.Fatal(err)
+			}
+			url := h.store.db.Config().ConnString()
+			if stop {
+				h.gw.Stop()
+				h.router.StopDeliveries()
+				if err := h.store.Close(); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				h.store.abandon()
+			}
+
+			store := openStore(t, url, zap.NewNop())
+			r := NewRouter(store, newTestMetrics(), Config{}, zap.NewNop())
+			r.SetServer(NewServer(Config{}, nil, newTestMetrics(), zap.NewNop()))
+			t.Cleanup(r.StopDeliveries)
+			if err := r.RecoverDeliveries(); err != nil {
+				t.Fatal(err)
+			}
+			due, err := store.DrainSubmitRetries(0)
+			if err != nil || len(due) != 2 || due[0].GwMsgID != first || due[1].GwMsgID != second {
+				t.Errorf("waiting: %v, %v", due, err)
+			}
+			if e := endedLog(t, store, 1)[0]; e.GwMsgID != with || e.DLRStatus != "UNKNOWN" {
+				t.Errorf("%+v", e)
+			}
+		})
+	}
+}
+
+// A message whose client asked for no receipt ends too when its device stays away.
+func TestDevice_AwayWithoutReceipt(t *testing.T) {
+	h := newDevTest(t, func(c *DeviceConfig) { c.Hold = 50 * time.Millisecond })
+	resp, err := h.engine.Submit(&smpp.SubmitRequest{MSISDN: devMSISDN, DestTON: 1, DestNPI: 1, ESMClass: 0x40,
+		ProtocolID: 0x7f, DataCoding: 0xf6, Payload: otaPacket})
+	if err != nil || resp.Error != nil {
+		t.Fatal(err, resp)
+	}
+	if e := endedLog(t, h.store, 1)[0]; e.GwMsgID != resp.MessageID || e.DLRStatus != "UNDELIV" {
+		t.Errorf("%+v", e)
+	}
+	h.noDeliver(50 * time.Millisecond)
+}
+
+// A device that goes while its message is being stored as sent has not got it:
+// the message waits for the device as one that was not sent.
+func TestDevice_GoneWhileMarking(t *testing.T) {
+	h := newDevTest(t, func(c *DeviceConfig) { c.Hold = time.Minute })
+	d, _ := h.connect(nil)
+	marking, goOn := make(chan struct{}), make(chan error)
+	unsent, sent := make(chan struct{}, 1), make(chan string, 1)
+	k := &mtKeeper{
+		send:   func() error { marking <- struct{}{}; return <-goOn },
+		sent:   func(id string) { sent <- id },
+		unsent: func() { unsent <- struct{}{} },
+		quiet:  func(bool) {},
+	}
+	resp := h.gw.submit(submitBody("1", 1, 1, devMSISDN, 0, 0x7f, 0xf6, 1, []byte{1}), k)
+	<-marking
+	_ = d.ws.CloseNow()
+	waitUntil(t, "the device has gone", func() bool { return !h.gw.State(h.dev.ID).Connected })
+	goOn <- nil
+	<-unsent
+	waitUntil(t, "the message waits", func() bool { return h.gw.State(h.dev.ID).Queued == 1 })
+
+	d, _ = h.connect(nil)
+	<-marking
+	goOn <- nil
+	d.expect("sms.mt")
+	if id := <-sent; id != resp.MessageID {
+		t.Errorf("sent %q, submitted %q", id, resp.MessageID)
+	}
+}
+
+// A store that takes nothing now holds up the message's own receipt, and not the
+// other devices. Stop waits for what has to be stored.
+func TestDevice_SlowStore(t *testing.T) {
+	h := newDevTest(t, nil)
+	d, _ := h.connect(nil)
+	telling, goOn := make(chan struct{}), make(chan struct{})
+	var ended atomic.Bool
+	k := &mtKeeper{
+		send:   func() error { return nil },
+		sent:   func(string) { telling <- struct{}{}; <-goOn },
+		unsent: func() {},
+		quiet:  func(onWire bool) { time.Sleep(50 * time.Millisecond); ended.Store(onWire) },
+	}
+	h.gw.submit(submitBody("1", 1, 1, devMSISDN, 0, 0x7f, 0xf6, 0, []byte{1}), k)
+	<-telling
+	mt := d.expect("sms.mt")
+	d.send(map[string]any{"type": "sms.mt.result", "re": mt["id"], "outcome": "rp-ack"})
+	waitUntil(t, "the result", func() bool { return h.gw.State(h.dev.ID).InFlight == 0 })
+	if ended.Load() {
+		t.Error("ended before it was stored as sent")
+	}
+	close(goOn)
+	h.gw.Stop()
+	if !ended.Load() {
+		t.Error("Stop did not wait for the end to be stored")
 	}
 }

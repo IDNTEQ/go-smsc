@@ -724,7 +724,7 @@ func (r *Router) RecoverDeliveries() error {
 	var wg sync.WaitGroup
 	var lost []*PendingSubmit
 	for _, p := range active {
-		if p.Final == nil && p.SmscMsgID != "" && p.ReceiptDue {
+		if p.Final == nil && p.SmscMsgID != "" && p.ReceiptDue && p.Pool != DevicePoolName {
 			corr := newCorrelation(p)
 			corr.recovered = true
 			r.gwCorrelation.Set(p.GwMsgID, corr)
@@ -758,6 +758,9 @@ func (r *Router) recoverDelivery(p *PendingSubmit) error {
 	switch {
 	case p.Final != nil:
 		r.sendFinalReceipt(p, *p.Final)
+	case p.Pool == DevicePoolName && p.Sent:
+		// Its answer went to the gateway that had the connection.
+		r.giveUp(p, "UNKNOWN", nil, "the SMSC gateway restarted before the device answered")
 	case p.SmscMsgID != "":
 		if corr, ok := r.gwCorrelation.Get(p.GwMsgID); ok {
 			r.correlate(p.SmscMsgID, corr)

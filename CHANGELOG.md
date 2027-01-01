@@ -12,6 +12,8 @@
 - `GW_SECRET_KEY_FILE` has no default any more. Without it a pool with a password cannot be stored.
 - Message ids are 26 letters and digits instead of `GW-...`.
 - `GET /api/v1/sms/{id}`: the `status` of a message that was not delivered is `failed`. It was `delivered`, with the result in `dlr_status`.
+- Messages that wait for a connected handset app (the `device` pool) survive a stop and a crash: they are sent afterwards. One that the app
+  had and did not answer ends as `UNKNOWN`. Before, both got no result.
 - CDRs are written in the same transaction as the change of the message, so none is missing or there twice after a crash.
 - The message log and the CDRs are removed in whole partitions: of 6 hours or a day for the log, of a day for the CDRs.
 - Library: `NewMessageStore` takes a context, the database URL and the instance name; `Config.DataDir`, `SecretKey` and `SecretKeyPath` are gone, `Config.SecretBox` is new.

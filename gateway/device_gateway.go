@@ -131,6 +131,7 @@ type DeviceGateway struct {
 	cancel    context.CancelFunc
 	stopped   bool           // guarded by mu
 	receipts  sync.WaitGroup // receipts on their way to the router
+	marks     sync.WaitGroup // MTs that are being stored as sent
 	msgSeq    atomic.Uint64
 	msgPrefix string
 }
@@ -337,7 +338,16 @@ func (g *DeviceGateway) Stop() {
 		}
 		<-done
 	}
-	g.receipts.Wait()
+	stored := make(chan struct{})
+	go func() {
+		g.receipts.Wait()
+		g.marks.Wait()
+		close(stored)
+	}()
+	select {
+	case <-stored:
+	case <-time.After(stopCloseWait): // the database is away
+	}
 }
 
 // serveDevice authenticates an upgrade request and runs the connection.
@@ -538,7 +548,12 @@ type deviceSubmitter struct{ g *DeviceGateway }
 
 // SubmitRaw queues an MT for the device registered for the destination.
 func (s deviceSubmitter) SubmitRaw(body []byte) (*smpp.SubmitResponse, error) {
-	return s.g.submit(body), nil
+	return s.g.submit(body, nil), nil
+}
+
+// submitKept does the same for an MT that the router stores.
+func (s deviceSubmitter) submitKept(body []byte, k *mtKeeper) *smpp.SubmitResponse {
+	return s.g.submit(body, k)
 }
 
 // ActiveConnections returns the number of connected devices.
