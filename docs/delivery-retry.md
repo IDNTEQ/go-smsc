@@ -133,8 +133,9 @@ The sender decides, and can see it in these places:
 | Where | What |
 |---|---|
 | SMPP | a receipt with `stat:UNKNOWN` |
-| `GET /api/v1/sms/{id}`, HTTP callback | `dlr_status` `UNKNOWN`; the status is `failed` |
-| Message log and CDR | `dlr_status` `UNKNOWN` with the reason |
+| `GET /api/v1/sms/{id}` | `dlr_status` `UNKNOWN`; `status` is `failed` |
+| HTTP callback, CDR | `status` `UNKNOWN` |
+| Message log | `dlr_status` `UNKNOWN` with the reason |
 | Metric | `smscgw_submit_total{status="failed_unknown"}` |
 
 At most the messages in the window end this way. A client that sends such a message again has to accept that the handset can get it twice.
