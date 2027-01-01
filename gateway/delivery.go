@@ -298,7 +298,7 @@ func (r *Router) deliverSouth(sub Submitter, pol *DeliveryPolicy, p *PendingSubm
 		delay = pol.RetrySchedule[min(p.RetryCount, len(pol.RetrySchedule)-1)]
 		p.RetryCount++
 		if se != nil {
-			p.LastError = se
+			p.LastError, p.Attempted = se, p.Attempted || !notTaken(resp, err)
 			dfr, ok := se.TLVs.GetUint8(smpp.TagDeliveryFailureReason)
 			p.AwaitHandset = ok && dfr == failureDestUnavailable
 			if set, _ := se.TLVs.GetUint8(smpp.TagDPFResult); set == 1 {

@@ -104,13 +104,13 @@ func TestStageSubmitQueuesSurviveARestart(t *testing.T) {
 	now := time.Now()
 	for _, p := range []*PendingSubmit{
 		{GwMsgID: gwID("ready"), EnqueuedAt: now},
-		{GwMsgID: gwID("retry"), RetryCount: 1, EnqueuedAt: now},
+		{GwMsgID: gwID("retry"), RetryCount: 1, Attempted: true, EnqueuedAt: now},
 		{GwMsgID: gwID("throttled"), MSISDN: "1", EnqueuedAt: now, NextAttempt: now.Add(time.Hour), Deadline: now.Add(2 * time.Hour)},
 		{GwMsgID: gwID("absent"), MSISDN: "2", EnqueuedAt: now, NextAttempt: now.Add(time.Hour), Deadline: now.Add(2 * time.Hour), AwaitHandset: true},
 	} {
 		storeWaiting(t, s, p)
 	}
-	want := [queueCount]int{1, 2, 1}
+	want := [queueCount]int{2, 1, 1}
 	if got := s.SubmitQueues(); got != want {
 		t.Fatalf("queues %v, want %v", got, want)
 	}
@@ -123,7 +123,7 @@ func TestStageSubmitQueuesSurviveARestart(t *testing.T) {
 	if due, err := s.DrainSubmitRetries(0); err != nil || len(due) != 2 {
 		t.Fatalf("drained %d %v", len(due), err)
 	}
-	if got := s.SubmitQueues(); got != [queueCount]int{0, 1, 1} || s.PendingSubmitRetryCount() != 2 {
+	if got := s.SubmitQueues(); got != [queueCount]int{1, 0, 1} || s.PendingSubmitRetryCount() != 2 {
 		t.Fatalf("after the drain %v", got)
 	}
 }

@@ -73,12 +73,13 @@ func (r *Router) answerSubmits(c *Connection) {
 func (r *Router) answerStored(c *Connection, list []storedSubmit) {
 	if c != nil {
 		var out []byte
+		load := r.loadTLVs(c)
 		for _, s := range list {
-			status, id := uint32(smpp.StatusOK), s.msg.GwMsgID
+			status, body := uint32(smpp.StatusOK), append(writeCStringBytes(s.msg.GwMsgID), load...)
 			if s.err != nil {
-				status, id = smpp.StatusSysErr, ""
+				status, body = smpp.StatusSysErr, []byte{0}
 			}
-			out = append(out, smpp.EncodePDU(&smpp.PDU{CommandID: smpp.CmdSubmitSMResp, CommandStatus: status, SequenceNumber: s.seq, Body: writeCStringBytes(id)})...)
+			out = append(out, smpp.EncodePDU(&smpp.PDU{CommandID: smpp.CmdSubmitSMResp, CommandStatus: status, SequenceNumber: s.seq, Body: body})...)
 		}
 		_ = c.write(out) // before the message goes out: a receipt must not come first
 	}

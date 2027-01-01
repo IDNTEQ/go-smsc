@@ -24,6 +24,7 @@ type accountQueues struct {
 	counts map[string]*[queueCount + 1]int
 	mo     map[string]int // how many of the receipts and MO are MO
 	pause  map[string]bool
+	since  map[string]*[queueCount + 1]int // what add did while the database counts, nil if it does not
 }
 
 func (a *accountQueues) init() {
@@ -40,6 +41,12 @@ func (a *accountQueues) add(account string, queue, delta int) {
 		c = &[queueCount + 1]int{}
 		a.counts[account] = c
 	}
+	if a.since != nil {
+		if a.since[account] == nil {
+			a.since[account] = &[queueCount + 1]int{}
+		}
+		a.since[account][queue] += delta
+	}
 	c[queue] += delta
 	if c[queue] < 0 {
 		c[queue] = 0
@@ -47,6 +54,47 @@ func (a *accountQueues) add(account string, queue, delta int) {
 	if *c == [queueCount + 1]int{} {
 		delete(a.counts, account)
 	}
+}
+
+// startCount, replace and stopCount go around a count in the database, which
+// does not see what changes meanwhile. What changes in the moment before the
+// database takes its snapshot can be wrong by as much until the next count.
+func (a *accountQueues) startCount() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.since = map[string]*[queueCount + 1]int{}
+}
+
+func (a *accountQueues) stopCount() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.since = nil
+}
+
+func (a *accountQueues) replace(counts map[string]*[queueCount + 1]int, mo map[string]int) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for account, d := range a.since {
+		c := counts[account]
+		if c == nil {
+			c = &[queueCount + 1]int{}
+			counts[account] = c
+		}
+		for i := range c {
+			c[i] = max(0, c[i]+d[i])
+		}
+		if *c == [queueCount + 1]int{} {
+			delete(counts, account)
+		}
+	}
+	a.counts, a.mo = counts, mo
+}
+
+// names returns the accounts with something stored, and the paused ones.
+func (a *accountQueues) names() []string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return slices.AppendSeq(slices.Collect(maps.Keys(a.counts)), maps.Keys(a.pause))
 }
 
 // addDelivers counts stored receipts or MO in or out.
@@ -67,6 +115,16 @@ func (a *accountQueues) pausedList() []string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return slices.AppendSeq([]string{}, maps.Keys(a.pause))
+}
+
+// ready is how many stored messages of the account wait for their first attempt.
+func (a *accountQueues) ready(account string) int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if c := a.counts[account]; c != nil {
+		return c[queueReady]
+	}
+	return 0
 }
 
 func (a *accountQueues) paused(account string) bool {

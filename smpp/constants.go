@@ -92,6 +92,7 @@ const (
 	StatusInvBcastCntType   uint32 = 0x0000010B // Invalid broadcast content type
 	StatusInvBcastMsgClass  uint32 = 0x0000010C // Invalid broadcast message class
 	StatusBcastFail         uint32 = 0x0000010D // broadcast_sm failed
+	StatusQueryFail         uint32 = 0x00000067 // query_sm failed
 	StatusBcastQueryFail    uint32 = 0x0000010E // query_broadcast_sm failed
 	StatusBcastCancelFail   uint32 = 0x0000010F // cancel_broadcast_sm failed
 	StatusInvBcastRep       uint32 = 0x00000110 // Invalid number of repeated broadcasts
@@ -240,6 +241,7 @@ var statusNames = map[uint32]string{
 	StatusInvBcastCntType:   "ESME_RINVBCASTCNTTYPE",
 	StatusInvBcastMsgClass:  "ESME_RINVBCASTMSGCLASS",
 	StatusBcastFail:         "ESME_RBCASTFAIL",
+	StatusQueryFail:         "ESME_RQUERYFAIL",
 	StatusBcastQueryFail:    "ESME_RBCASTQUERYFAIL",
 	StatusBcastCancelFail:   "ESME_RBCASTCANCELFAIL",
 	StatusInvBcastRep:       "ESME_RINVBCASTREP",

@@ -148,7 +148,9 @@ var (
 )
 
 // RegisterMetrics registers the metrics of the next hops and their limits.
-func (r *Router) RegisterMetrics(reg prometheus.Registerer) { reg.MustRegister(laneCollector{r}) }
+func (r *Router) RegisterMetrics(reg prometheus.Registerer) {
+	reg.MustRegister(laneCollector{r}, loadCollector{r})
+}
 
 func (c laneCollector) Describe(ch chan<- *prometheus.Desc) {
 	for _, d := range poolDescriptors {

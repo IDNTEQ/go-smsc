@@ -18,8 +18,8 @@ traffic through all of them and find the stage that limits it. The series of thi
 
 | `queue` | Messages |
 |---|---|
-| `ready` | accepted and waiting for a forward worker, or stored because the forward queue was full |
-| `retry` | waiting for the next attempt: after a failed submit, after back-pressure, or while their pool is down |
+| `ready` | accepted and never with a next hop: waiting for a forward worker, for room, after back-pressure, or while their pool is down |
+| `retry` | waiting for the next attempt after a failed one |
 | `coverage` | waiting for the handset to come back: the last answer had `delivery_failure_reason` 0 (destination unavailable) |
 
 ## Outcomes
