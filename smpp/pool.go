@@ -165,7 +165,10 @@ func (p *Pool) Connect(ctx context.Context) error {
 	return nil
 }
 
-var errStopped = errors.New("the pool sends no more: it is closed or stopping")
+var errStopped = fmt.Errorf("the pool sends no more, it is closed or stopping: %w", ErrNotBound)
+
+// errNoRoom: every window was full for SubmitTimeout, or nothing was bound.
+var errNoRoom = errors.New("no bound connections with available window capacity")
 
 // Submit sends an SMS on the next connection with room in its window and waits
 // for the response. If every window is full it waits up to SubmitTimeout.
@@ -197,7 +200,13 @@ type Slot struct {
 // SubmitTimeout, and then for the message's turn under MaxTPS. A caller that
 // records what it sends does so between Reserve and SubmitRaw: until then
 // nothing is on its way.
-func (p *Pool) Reserve() (*Slot, error) {
+func (p *Pool) Reserve() (*Slot, error) { return p.ReserveUnless(nil) }
+
+// ReserveUnless is Reserve for a caller that may have another SMSC for the
+// message. While no connection is bound it asks leave, and ends with
+// ErrNotBound once that returns true. Without one (nil) the message waits for
+// the connection to come back.
+func (p *Pool) ReserveUnless(leave func() bool) (*Slot, error) {
 	p.mu.RLock()
 	conns := p.conns
 	p.mu.RUnlock()
@@ -212,15 +221,16 @@ func (p *Pool) Reserve() (*Slot, error) {
 		if s == nil {
 			p.stats.windowWaits.Add(1)
 			p.stats.waitingWindow.Add(1)
-			s = p.awaitSlot(conns)
+			var err error
+			s, err = p.awaitSlot(conns, leave)
 			p.stats.waitingWindow.Add(-1)
-			if s == nil {
-				return nil, fmt.Errorf("no bound connections with available window capacity")
+			if err != nil {
+				return nil, err
 			}
 		}
-		if !p.awaitTurn() {
+		if err := p.awaitTurn(leave); err != nil {
 			s.Release()
-			return nil, errStopped
+			return nil, err
 		}
 		if s.conn.client.IsBound() {
 			return s, nil
@@ -257,7 +267,12 @@ func (p *Pool) tryReserve(conns []*poolConn) *Slot {
 // again; a place that becomes free wakes it at once.
 const rebindCheck = 50 * time.Millisecond
 
-func (p *Pool) awaitSlot(conns []*poolConn) *Slot {
+// lost reports whether no connection is bound and the message goes elsewhere.
+func (p *Pool) lost(leave func() bool) bool {
+	return leave != nil && p.ActiveConnections() == 0 && leave()
+}
+
+func (p *Pool) awaitSlot(conns []*poolConn, leave func() bool) (*Slot, error) {
 	deadline := time.NewTimer(p.poolConfig.SubmitTimeout)
 	defer deadline.Stop()
 	check := time.NewTicker(rebindCheck)
@@ -267,12 +282,15 @@ func (p *Pool) awaitSlot(conns []*poolConn) *Slot {
 		case <-p.freed:
 		case <-check.C:
 		case <-p.sending.Done():
-			return nil
+			return nil, errStopped
 		case <-deadline.C:
-			return nil
+			return nil, errNoRoom
 		}
 		if s := p.tryReserve(conns); s != nil {
-			return s
+			return s, nil
+		}
+		if p.lost(leave) {
+			return nil, ErrNotBound
 		}
 	}
 }
@@ -302,11 +320,11 @@ func (s *Slot) Release() {
 	}
 }
 
-// awaitTurn waits until the next submit may go under MaxTPS; false when the
-// pool sends no more.
-func (p *Pool) awaitTurn() bool {
+// awaitTurn waits until the next submit may go under MaxTPS. It fails when the
+// pool sends no more, or when its connections are gone and leave says so.
+func (p *Pool) awaitTurn(leave func() bool) error {
 	if p.pace.gap == 0 {
-		return true
+		return nil
 	}
 	waited := false
 	wait := func() {
@@ -325,10 +343,19 @@ func (p *Pool) awaitTurn() bool {
 	case p.pace.turn <- struct{}{}:
 	default:
 		wait()
-		select {
-		case p.pace.turn <- struct{}{}:
-		case <-p.sending.Done():
-			return false
+		check := time.NewTicker(rebindCheck)
+		defer check.Stop()
+		for first := false; !first; {
+			select {
+			case p.pace.turn <- struct{}{}:
+				first = true
+			case <-check.C:
+				if p.lost(leave) {
+					return ErrNotBound
+				}
+			case <-p.sending.Done():
+				return errStopped
+			}
 		}
 	}
 	defer func() { <-p.pace.turn }()
@@ -341,7 +368,10 @@ func (p *Pool) awaitTurn() bool {
 		case <-p.sending.Done():
 		}
 	}
-	return p.sending.Err() == nil
+	if p.sending.Err() != nil {
+		return errStopped
+	}
+	return nil
 }
 
 // pacer spaces submits evenly: gap apart, no bursts after a pause. An SMSC

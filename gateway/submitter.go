@@ -27,8 +27,9 @@ type pathed interface {
 type reserver interface {
 	pathed
 	// Reserve waits until a message can be sent now. The caller sends exactly
-	// one with the returned function.
-	Reserve() (send func(body []byte) (*smpp.SubmitResponse, error), err error)
+	// one with the returned function. While the next hop is not connected it asks
+	// leave, and fails with smpp.ErrNotBound once the message can go elsewhere.
+	Reserve(leave func() bool) (send func(body []byte) (*smpp.SubmitResponse, error), err error)
 }
 
 // pathSubmitter is a submitter that chooses the delivery path per message and

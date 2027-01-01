@@ -89,8 +89,11 @@ type QuerySMResponse struct {
 // ErrResponseTimeout means that the SMSC did not answer a submit_sm in time.
 var ErrResponseTimeout = errors.New("submit_sm response timeout")
 
-// errNotBound: there is no session, or it ended before the request was sent.
-var errNotBound = errors.New("not bound to SMSC")
+// ErrNotBound means that the SMSC did not get a submit_sm: there was no bound
+// connection for it, or the connection ended before the whole PDU was written.
+// It can go to another SMSC without the risk of a second copy. A connection
+// that ends later gives a StatusError with ConnectionLost instead.
+var ErrNotBound = errors.New("not bound to SMSC")
 
 // errTimeout: a request got no response in time.
 var errTimeout = errors.New("response timeout")
@@ -304,11 +307,11 @@ func (c *Client) NegotiatedVersion() byte {
 
 // call sends a request on the bound session and waits for its response:
 // the matching *_resp, a generic_nack, or connectionLost when the session
-// ends first. errNotBound and write errors mean that the request was not sent.
+// ends first. ErrNotBound and write errors mean that the request was not sent.
 func (c *Client) call(commandID uint32, body []byte, tlvs TLVSet, timeout time.Duration) (*PDU, error) {
 	s := c.sess.Load()
 	if s == nil {
-		return nil, errNotBound
+		return nil, ErrNotBound
 	}
 	return s.call(&PDU{CommandID: commandID, CommandStatus: StatusOK, SequenceNumber: c.nextSeq(), Body: body, TLVs: tlvs}, timeout, nil)
 }
@@ -345,14 +348,16 @@ func (c *Client) SubmitRaw(body []byte) (*SubmitResponse, error) {
 
 // submit sends a submit_sm body. A response, a generic_nack or the end of
 // the session after the request was sent is a SubmitResponse; an error means
-// that the request was not sent, or ErrResponseTimeout.
+// that the request was not sent (ErrNotBound), or ErrResponseTimeout.
 func (c *Client) submit(body []byte) (*SubmitResponse, error) {
 	resp, err := c.call(CmdSubmitSM, body, nil, c.config.ResponseTimeout)
 	switch {
 	case errors.Is(err, errTimeout):
 		return nil, ErrResponseTimeout
-	case err != nil:
+	case errors.Is(err, ErrNotBound):
 		return nil, fmt.Errorf("send submit_sm: %w", err)
+	case err != nil: // the write failed: the SMSC cannot use the part it may have
+		return nil, fmt.Errorf("send submit_sm: %w: %w", ErrNotBound, err)
 	case resp == connectionLost:
 		return &SubmitResponse{
 			Error: &StatusError{Command: "submit_sm", Status: StatusSysErr, ConnectionLost: true},
@@ -544,7 +549,7 @@ func (s *session) bind(ctx context.Context) (string, error) {
 func (s *session) call(req *PDU, timeout time.Duration, cancel <-chan struct{}) (*PDU, error) {
 	ch, ok := s.register(req.SequenceNumber)
 	if !ok {
-		return nil, errNotBound
+		return nil, ErrNotBound
 	}
 	if err := s.write(req); err != nil {
 		s.unregister(req.SequenceNumber)
@@ -675,7 +680,7 @@ func (s *session) write(pdu *PDU) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	if s.isEnded() {
-		return errNotBound
+		return ErrNotBound
 	}
 	_ = s.conn.SetWriteDeadline(time.Now().Add(s.c.config.WriteTimeout))
 	if _, err := s.conn.Write(data); err != nil {

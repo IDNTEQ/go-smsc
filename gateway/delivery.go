@@ -199,10 +199,18 @@ func (r *Router) deliverSouth(sub Submitter, pol *DeliveryPolicy, p *PendingSubm
 	sent.Sent = true
 	// Recorded as sent only when it is its turn: a crash while it waits for
 	// room in the window leaves no doubt about it.
-	resp, path, release, err := r.submitSouth(sub, p.MSISDN, body, func() { _ = r.recordDelivery(&sent) })
+	resp, path, release, err := r.submitSouth(sub, p, body, func() { _ = r.recordDelivery(&sent) })
+	// The pool provably did not take the message: the next one gets it now.
 	var ns *notServedError
-	if err == nil && resp.Error != nil && errors.As(resp.Error, &ns) {
-		if next, npol, ok := r.nextSouth(p, ns.Reason); ok {
+	why := ""
+	switch {
+	case r.neverSent(err):
+		why = reasonNotConnected
+	case err == nil && resp.Error != nil && errors.As(resp.Error, &ns):
+		why = ns.Reason
+	}
+	if why != "" {
+		if next, npol, ok := r.nextSouth(p, why); ok {
 			release()
 			alerted := r.endAttempt(p.MSISDN, start)
 			if p.inLane && !alerted && r.handOver(p) {
@@ -489,8 +497,33 @@ func (r *Router) endAttempt(msisdn string, start time.Time) bool {
 	return !h.alertAt.Before(start)
 }
 
-// nextSouth finds the next pool of the route for a message whose pool does
-// not serve its destination (reason says why), in the same attempt.
+// Reasons in smscgw_path_fallback_total besides the conditions of fallback_on:
+// the pool is as good as down, which every route strategy skips.
+const (
+	reasonNotConnected = "not_connected" // the connection was gone before the message was sent
+	reasonNotReady     = "not_ready"     // the network gateway stops or has no network, and refused it
+)
+
+// neverSent reports whether a submit failed before it was sent, other than by
+// the stop of this gateway.
+func (r *Router) neverSent(err error) bool {
+	return errors.Is(err, smpp.ErrNotBound) && !r.Stopping()
+}
+
+// hasOtherPool reports whether the route of a message has a connected pool
+// besides its own that it can go to in this attempt.
+func (r *Router) hasOtherPool(p *PendingSubmit) bool {
+	if r.poolManager == nil || r.mtRoutes == nil {
+		return false
+	}
+	route := r.mtRoutes.Match(p.MSISDN)
+	return route != nil && slices.ContainsFunc(route.Pools, func(rp RoutePool) bool {
+		return rp.Name != p.Pool && !p.Tried[rp.Name] && r.poolManager.Health(rp.Name).Healthy
+	})
+}
+
+// nextSouth finds the next pool of the route for a message that its pool did
+// not take or does not serve (reason says why), in the same attempt.
 func (r *Router) nextSouth(p *PendingSubmit, reason string) (Submitter, *DeliveryPolicy, bool) {
 	if r.poolManager == nil || r.mtRoutes == nil {
 		return nil, nil, false
@@ -506,7 +539,7 @@ func (r *Router) nextSouth(p *PendingSubmit, reason string) (Submitter, *Deliver
 	}
 	p.Route, p.Pool = via.Route, via.Pool
 	r.metrics.PathFallback.WithLabelValues(from, via.Pool, reason).Inc()
-	r.logger.Info("pool does not serve the destination, next pool of the route",
+	r.logger.Info("the pool did not take the message, next pool of the route",
 		zap.String("gw_msg_id", p.GwMsgID), zap.String("dest", p.MSISDN),
 		zap.String("from", from), zap.String("to", via.Pool), zap.String("reason", reason))
 	return sub, r.poolManager.Policy(via.Pool), true

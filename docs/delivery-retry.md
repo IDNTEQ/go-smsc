@@ -45,6 +45,7 @@ settings as `GW_5G_*` variables.
 |----------|-----------------------|
 | Success | `forwarded`; the receipt follows as usual |
 | Temporary failure | Keeps the message and tries again on the schedule |
+| Refused because the network gateway stops or has no network | Goes to the route's next pool at once; without one it is a temporary failure |
 | `ESME_RTHROTTLED`, `ESME_RMSGQFUL` | Tries again after 5 seconds; does not count as an attempt |
 | Permanent failure | Receipt with `UNDELIV` |
 | Outcome unknown | Receipt with `UNKNOWN`; the message is not sent again |
@@ -107,6 +108,20 @@ Example: 4G over Diameter, MAP for subscribers that are only on 2G or 3G.
   "mt_routes": [{"prefix": "*", "strategy": "failover", "pools": [{"name": "sgd"}, {"name": "ss7"}]}]
 }
 ```
+
+### When a gateway goes
+
+With two gateways in a route (`round_robin` or `failover`), a message that one of them did not get goes to the other at
+once, in the same attempt. `fallback_on` is not needed for this. It applies to two kinds of message:
+
+- Not sent yet when the connection was lost (`reason` `not_connected`). This also holds for pools without
+  `response_after_delivery`. A connection that hangs counts as lost when an `enquire_link` gets no answer.
+- Refused by a network gateway (`path` `map` or `diameter`) before it did anything, because it stops or has no connection to
+  the network (`reason` `not_ready`): cause `0x1401` with stage 3, class temporary, layer 4 and code 301.
+
+A message that was sent and has no answer when the connection breaks has an unknown outcome and never goes to the other
+gateway. If no other pool of the route is connected, a message that was not sent waits for the connection, and a refused one
+is tried again on the schedule.
 
 ## Reason of a failure
 

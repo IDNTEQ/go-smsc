@@ -108,10 +108,19 @@ func lookupFallback(path string, se *smpp.StatusError) string {
 	return ""
 }
 
-// notServed marks a response that fallback_on lists, so that the router tries
-// the route's next pool.
+// refusedUnsent reports whether a network gateway refused a message before it
+// did anything with it, because it stops or has no connection to the network.
+func refusedUnsent(se *smpp.StatusError) bool {
+	cause := se.TLVs[tagFailureCause]
+	return !se.ConnectionLost && se.Status != statusOutcomeUnknown && len(cause) == 7 &&
+		cause[0] == stageGateway && cause[1] == classTemporary && cause[2] == layerGateway &&
+		binary.BigEndian.Uint16(cause[3:]) == gwNotAvailable
+}
+
+// notServed marks a response on which the router tries the route's next pool:
+// one that fallback_on lists, or that the network gateway is not ready.
 func (s *SMPPSubmitter) notServed(resp *smpp.SubmitResponse) *smpp.SubmitResponse {
-	if resp == nil || len(s.fallbackOn) == 0 {
+	if resp == nil || s.Path() == PathSMPP {
 		return resp
 	}
 	se, ok := resp.Error.(*smpp.StatusError)
@@ -120,6 +129,9 @@ func (s *SMPPSubmitter) notServed(resp *smpp.SubmitResponse) *smpp.SubmitRespons
 	}
 	if c := lookupFallback(s.path, se); c != "" && slices.Contains(s.fallbackOn, c) {
 		return &smpp.SubmitResponse{Error: &notServedError{StatusError: se, Reason: c}}
+	}
+	if refusedUnsent(se) {
+		return &smpp.SubmitResponse{Error: &notServedError{StatusError: se, Reason: reasonNotReady}}
 	}
 	return resp
 }
