@@ -603,7 +603,7 @@ func (s *MessageStore) runs(id int32) bool {
 
 // SetClientOf stores that a client was the last one that sent to a number.
 func (s *MessageStore) SetClientOf(msisdn, account string) {
-	s.w.put(&change{kind: changeClientOf, id: keyShard(msisdn), number: pgText(msisdn), account: pgText(account), lazy: true})
+	s.w.put(&change{kind: changeClientOf, id: keyShard(msisdn), number: pgText(msisdn), account: pgText(account)})
 }
 
 // ClientOf returns the client that sent to a number last, "" for none.

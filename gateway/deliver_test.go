@@ -231,7 +231,7 @@ func TestSlowClient(t *testing.T) {
 func TestMOWaitsForItsClient(t *testing.T) {
 	g := startNorth(t, answerWait, "a:pw", "b:pw")
 	g.router.noteClientOf("4917", "a")
-	waitUntil(t, "the client of the number", func() bool { return g.router.clientOf("4917") == "a" })
+	waitUntil(t, "the client of the number", func() bool { return lastClient(g.router, "4917") == "a" })
 	g.bind("a")
 	b := g.bind("b").thaw(0)
 	for i := range 2 * sessionWindow {

@@ -8,7 +8,6 @@ type Metrics struct {
 	SubmitTotal           *prometheus.CounterVec
 	DLRTotal              *prometheus.CounterVec
 	MOTotal               *prometheus.CounterVec
-	AffinityTableSize     prometheus.Gauge
 	CorrelationTableSize  prometheus.Gauge
 	StoreMessages         prometheus.Gauge
 	DatabaseUp            prometheus.Gauge
@@ -77,10 +76,6 @@ func NewMetrics(instance string) *Metrics {
 			Name: "smscgw_mo_total",
 			Help: "Total MO deliver_sm messages received",
 		}, []string{"routed"}),
-		AffinityTableSize: prometheus.NewGauge(prometheus.GaugeOpts{
-			Name: "smscgw_affinity_table_size",
-			Help: "Number of MSISDN affinity entries",
-		}),
 		CorrelationTableSize: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "smscgw_correlation_table_size",
 			Help: "Number of pending SMPP correlations",
@@ -191,7 +186,6 @@ func NewMetrics(instance string) *Metrics {
 		m.SubmitTotal,
 		m.DLRTotal,
 		m.MOTotal,
-		m.AffinityTableSize,
 		m.CorrelationTableSize,
 		m.StoreMessages,
 		m.DatabaseUp,

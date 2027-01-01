@@ -320,7 +320,6 @@ func (a *AdminAPI) handleStats(w http.ResponseWriter, r *http.Request) {
 		"total_mo":         totals.MO,
 		"total_forwarded":  totals.Forwarded,
 		"total_throttled":  totals.Throttled,
-		"affinity_size":    a.router.AffinitySize(),
 		"correlation_size": a.router.CorrelationSize(),
 		"submit_retries":   a.router.SubmitRetryCount(),
 		"pool_names":       a.poolManager.Names(),

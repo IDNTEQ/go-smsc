@@ -321,7 +321,7 @@ func TestInstances_ClientElsewhere(t *testing.T) {
 		t.Fatal(err, r)
 	}
 	<-got // its receipt
-	waitUntil(t, "the client of the number", func() bool { return b.router.clientOf(testDest) == "other" })
+	waitUntil(t, "the client of the number", func() bool { return lastClient(b.router, testDest) == "other" })
 	mo := smpp.EncodeSubmitSM(testDest, 1, 1, "123", 1, 1, 0, 0, 0, 0, []byte("hello"))
 	if err := b.router.HandleDeliver(&smpp.Deliver{SourceAddr: testDest, DestAddr: "123", Body: mo, Payload: []byte("hello")}); err != nil {
 		t.Fatal(err)
@@ -361,9 +361,7 @@ func TestInstances_ClientElsewhere(t *testing.T) {
 
 	// Another client sends to the number, at the other instance.
 	b.submit(t, testDest)
-	waitUntil(t, "the client of the number", func() bool { return a.router.clientOf(testDest) == "engine" })
-	b.router.noteClientOf("4919", "engine")
-	a.router.msisdnAffinity.Set("4919", "other") // from before that
+	waitUntil(t, "the client of the number", func() bool { return lastClient(a.router, testDest) == "engine" })
 
 	if n := b.srv.Kick("other"); n != 2 {
 		t.Errorf("%d sessions closed", n)
@@ -593,38 +591,41 @@ func TestInstances_LowerMaxBinds(t *testing.T) {
 	}
 }
 
-// The last client that sent to a number gets its MO, also if an instance does
-// not know yet that another client sent to it elsewhere.
+// lastClient is clientOf, "" after an error.
+func lastClient(r *Router, msisdn string) string {
+	c, _ := r.clientOf(msisdn)
+	return c
+}
+
+// The last client that sent to a number gets its MO, whatever the instance.
 func TestInstances_LastClientOfNumber(t *testing.T) {
 	a, b := twoStores(t)
-	ra, rb := &Router{store: a, msisdnAffinity: NewShardMap[string]()}, &Router{store: b, msisdnAffinity: NewShardMap[string]()}
+	ra, rb := &Router{store: a}, &Router{store: b}
 	for _, step := range []struct {
 		r  *Router
 		id string
-	}{{ra, "x"}, {rb, "y"}, {ra, "x"}} {
+	}{{ra, "x"}, {rb, "y"}, {ra, "x"}, {rb, "y"}} {
 		step.r.noteClientOf("4917", step.id)
-		waitUntil(t, step.id, func() bool { c, err := a.ClientOf("4917"); return err == nil && c == step.id })
+		for _, r := range []*Router{ra, rb} {
+			waitUntil(t, step.id, func() bool { return lastClient(r, "4917") == step.id })
+		}
+	}
+	a.abandon()
+	if _, err := ra.clientOf("4917"); err == nil {
+		t.Error("no error without the database: the MO would go to any client")
+	}
+	if c := lastClient(rb, "4917"); c != "y" {
+		t.Errorf("%q after the other instance has gone", c)
 	}
 }
 
-// An instance that is alone again does not trust what it remembers from before.
-func TestInstances_LastClientAfterTakeover(t *testing.T) {
-	a, b := twoGateways(t, startDeliveringSMSC(t), SouthboundPoolConfig{Connections: 2})
-	stored := func(id string) {
-		waitUntil(t, id, func() bool { c, err := a.router.store.ClientOf("4917"); return err == nil && c == id })
-	}
-	a.router.noteClientOf("4917", "x")
-	stored("x")
-	b.router.noteClientOf("4917", "y")
-	stored("y")
-	b.router.store.abandon()
-	waitUntil(t, "a alone", func() bool { return a.router.store.Alone() && a.router.clientsKnown.Load() })
-	if c := a.router.clientOf("4917"); c != "y" {
-		t.Errorf("the client is %q", c)
-	}
-	a.router.noteClientOf("4917", "x")
-	if c := a.router.clientOf("4917"); c != "x" {
-		t.Errorf("the client is %q after another submit", c)
+// A router without a store remembers it by itself.
+func TestLastClientWithoutAStore(t *testing.T) {
+	r := NewRouter(nil, newTestMetrics(), Config{}, testLogger(t))
+	r.noteClientOf("4917", "x")
+	r.noteClientOf("4917", "y")
+	if c := lastClient(r, "4917"); c != "y" {
+		t.Errorf("%q", c)
 	}
 }
 

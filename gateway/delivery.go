@@ -798,7 +798,6 @@ func (r *Router) RecoverDeliveries() error {
 // retry loops look by themselves.
 func (r *Router) lookAtStore(v *view) {
 	r.webhooks.look(v.targets)
-	r.trustClients(v)
 	if r.poolManager != nil {
 		r.poolManager.balance(v)
 	}

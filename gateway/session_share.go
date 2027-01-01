@@ -217,44 +217,23 @@ func (s *Server) partOfTPS(connID string, limit int, second int64) int {
 
 // ---- the client of a number ----
 
-// An MO goes to the client that last sent to its number. The database knows it.
-// The memory of an instance does too, as long as it is the only one.
+// An MO goes to the client that last sent to its number. The database knows it,
+// for all instances. Only a router without a store remembers it itself.
 
-// trustClients decides whether the memory knows the last client of a number. It
-// does not while other instances run, nor what they left.
-func (r *Router) trustClients(v *view) {
-	r.clientsMu.Lock()
-	defer r.clientsMu.Unlock()
-	alone := len(v.instances) == 1
-	if !alone || v.lastID != r.clientsSince {
-		r.clientsKnown.Store(false)
-	}
-	r.clientsSince = v.lastID
-	if alone && !r.clientsKnown.Load() {
-		r.msisdnAffinity.Clear()
-		r.clientsKnown.Store(true)
-	}
-}
-
-// noteClientOf keeps which client sent to a number last. The store gets it each
-// time: another client can have sent at another instance meanwhile.
+// noteClientOf keeps which client sent to a number last.
 func (r *Router) noteClientOf(msisdn, connID string) {
-	r.msisdnAffinity.Set(msisdn, connID)
-	if r.store != nil {
-		r.store.SetClientOf(msisdn, connID)
+	if r.store == nil {
+		r.clients.Set(msisdn, connID)
+		return
 	}
+	r.store.SetClientOf(msisdn, connID)
 }
 
 // clientOf returns the client that last sent to a number, "" for none.
-func (r *Router) clientOf(msisdn string) string {
-	connID, ok := r.msisdnAffinity.Get(msisdn)
-	if r.store == nil || ok && r.clientsKnown.Load() {
-		return connID
+func (r *Router) clientOf(msisdn string) (string, error) {
+	if r.store == nil {
+		connID, _ := r.clients.Get(msisdn)
+		return connID, nil
 	}
-	c, err := r.store.ClientOf(msisdn)
-	if err != nil {
-		r.logger.Warn("cannot read which client a number belongs to", zap.Error(err))
-		return connID
-	}
-	return c
+	return r.store.ClientOf(msisdn)
 }
