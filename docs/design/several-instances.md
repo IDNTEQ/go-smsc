@@ -249,13 +249,36 @@ Step 1 repeats this with real code before anything is replaced. The mark: one in
 least as fast as go-smsc is now on the same server, and two instances on two servers reach 1.7 times one. If that fails, this plan has to be
 looked at again before step 3.
 
+### Result of step 1
+
+1 January 2027, a prototype on the branch `postgres-benchmark`. EPYC cores on rented virtual servers, PostgreSQL 18, one client connection with
+2,000 submits in progress, as fast as it goes. The next SMSC answers after 200 ms, window 5,000. Each message is accepted, marked as sent, answered and ended in the database, and the
+commit waits for a standby on another server. Three runs each, no message lost or sent twice.
+
+| | Accepted per second | Sent per second | Time to receipt, p50 |
+|---|---|---|---|
+| 4 cores, Pebble | 21,700 to 22,900 | 7,400 to 7,700 | 13 to 14 s |
+| The same server with go-smsc and PostgreSQL | 29,600 to 31,200 | 11,000 to 11,300 | 8 to 9 s |
+| 2 cores, Pebble | 15,600 to 16,400 | 4,160 to 4,230 | 18 to 19 s |
+| 2 cores, PostgreSQL on a server of its own | 23,700 to 25,700 | 9,700 to 10,100 | 7 s |
+| Two such instances, the same PostgreSQL | 43,100 to 47,200 | 19,600 to 20,100 | 6 to 8 s |
+
+The times to the receipt are long because messages were accepted faster than they were sent. At 3,000 per second the receipt came after 201 ms with Pebble and 211 ms
+with PostgreSQL. There go-smsc and PostgreSQL together used 2.7 to 2.8 cores, and Pebble 1.4, because the batches are small.
+
+So the mark is met: 1.5 times Pebble on the same server, and two instances reach 2.0 times one. PostgreSQL wrote 3.9 kB per message on the primary,
+Pebble 13 kB. In a run of 1.5 million messages PostgreSQL sent 10,200 per second and Pebble 4,600.
+
+What the prototype does not have: takeover, claims, recovery after a restart, callbacks and REST statuses in the database. Its history holds less than the message log of today, which is part of the
+gain. Not measured: hours of load, the failover of the database, and disks that are slower than these (0.1 ms per sync).
+
 ## Steps
 
 Each is a pull request. Between 3 and 6 there are two stores in the code, so no release is made in between.
 
 | | Step | Done when |
 |---|---|---|
-| 1 | Benchmark of the statements from Go, in batches, with a synchronous standby | the mark above |
+| 1, done | Benchmark of the statements from Go, in batches, with a synchronous standby | the mark above |
 | 2 | UUIDv7 ids; receipts found by pool and SMSC id | useful without the rest |
 | 3 | PostgreSQL connection, schema, migrations; settings, accounts, routes, users, keys and audit there, with the revision number | a change on one instance works on another after a second |
 | 4 | `message_events`: message log, REST status, CDRs, client of an MO | |
