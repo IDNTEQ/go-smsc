@@ -249,8 +249,8 @@ func TestInstances_OneConnection(t *testing.T) {
 	}
 	// The connection goes, and with it the instance.
 	sub, _ := a.router.poolManager.GetSubmitter("sb")
+	a.router.store.abandon() // first, or it can take the connection again
 	sub.(*SMPPSubmitter).pool.Drop()
-	a.router.store.abandon()
 	id := b.submit(t, testDest)
 	if d := b.collect(1, 10*time.Second)[id]; d == nil {
 		t.Error("no receipt")

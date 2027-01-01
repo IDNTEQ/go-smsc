@@ -96,3 +96,27 @@ func TestInstances_RevokeDevice(t *testing.T) {
 	}
 	waitUntil(t, "no lease left", func() bool { return countRows(t, a.store, "leases WHERE name LIKE 'device:%'") == 0 })
 }
+
+// The device connects to another instance while its message, which could not be
+// sent here, is being stored as not sent.
+func TestDeviceMovesWhileUnsent(t *testing.T) {
+	g := &DeviceGateway{sessions: map[string]*deviceSession{}}
+	e := &mtEntry{}
+	s := &deviceSession{id: "x", inflight: e}
+	g.sessions["x"] = s
+	passed := int32(0)
+	e.keeper = &mtKeeper{
+		send: func() error { return nil },
+		unsent: func() {
+			g.mu.Lock()
+			defer g.mu.Unlock()
+			e.moved, s.inflight = 7, nil // as passOnDevice does
+			delete(g.sessions, "x")
+		},
+		pass: func(to int32) { passed = to },
+	}
+	g.markMT("x", e)
+	if passed != 7 {
+		t.Errorf("passed on to %d, want 7", passed)
+	}
+}

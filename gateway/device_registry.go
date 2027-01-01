@@ -216,8 +216,12 @@ func (g *DeviceGateway) markMT(device string, e *mtEntry) {
 			s.queue = append([]*mtEntry{e}, s.queue...)
 			back = false
 		}
+		to := e.moved
 		g.mu.Unlock()
 		if !back {
+			if to != 0 {
+				e.keeper.pass(to)
+			}
 			return
 		}
 	}
