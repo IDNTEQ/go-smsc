@@ -62,10 +62,8 @@ default schedule (every 30 seconds while there is no way south). It is not lost,
 outcome is still not sent again. Each such attempt is a warning in the log and counts in
 `smscgw_held_route_changed_total`, because the change can also be a mistake.
 
-The outcome is unknown when the message may have reached the handset but no result came back: the
-response timed out, the connection broke, the gateway restarted, or the SMSC answered with
-`command_status` 0x00000400. A second copy of a SIM OTA command is a replay, so the gateway leaves
-the decision to the application.
+A pool with `response_after_delivery` can also answer that it does not know the outcome, with
+`command_status` 0x00000400.
 
 Receipts that the gateway creates for a failed message carry the network error in `err` and
 `network_error_code`, and any vendor parameters (0x1400 to 0x3FFF) of the response. The text of the
@@ -123,6 +121,25 @@ A message that was sent and has no answer when the connection breaks has an unkn
 gateway. If no other pool of the route is connected, a message that was not sent waits for the connection, and a refused one
 is tried again on the schedule.
 
+## Unknown outcomes
+
+This holds for every pool, also for an SMSC that accepts first. The outcome of a message is unknown when it was sent and no
+answer came: the response timed out, the connection broke, or go-smsc itself crashed. The next hop may have the message, and a second copy of
+a SIM OTA command is a replay, so go-smsc never sends it again. It sends again only what was certainly not sent, or what the next hop
+refused.
+
+The sender decides, and can see it in these places:
+
+| Where | What |
+|---|---|
+| SMPP | a receipt with `stat:UNKNOWN` |
+| `GET /api/v1/sms/{id}` | `dlr_status` `UNKNOWN`; `status` is `failed` |
+| HTTP callback, CDR | `status` `UNKNOWN` |
+| Message log | `dlr_status` `UNKNOWN` with the reason |
+| Metric | `smscgw_submit_total{status="failed_unknown"}` |
+
+At most the messages in the window end this way. A client that sends such a message again has to accept that the handset can get it twice.
+
 ## Reason of a failure
 
 The reason comes in the optional parameters of the negative `submit_sm_resp`. SMPP 5.0 is not
@@ -159,14 +176,9 @@ room. A pool that is slow or does not answer holds up its own messages only.
 ## Stop and crash
 
 An accepted message stays in the store until its result is stored there, also while it waits in
-memory for its turn. After a stop or a crash the gateway sends what was not sent yet. For a message
-that was being delivered it depends on the pool:
-
-- With `response_after_delivery` the outcome is unknown: the sender gets a receipt with `UNKNOWN`
-  and the message is not sent again. These are the messages in the window at that moment; one that
-  still waited for its turn was not sent and follows.
-- Other pools send it again, as they do when a submit gets no answer. The SMSC can then have two
-  copies.
+memory for its turn. After a stop or a crash the gateway sends what was not sent yet. The outcome of a message
+that was sent and had no answer is [unknown](#unknown-outcomes). These are the messages in the window at that moment; one that
+still waited for its turn was not sent and follows.
 
 A pool with `response_after_delivery` sends the receipt of a delivered message right behind its answer, and only once. If
 the gateway stopped or crashed between the two, or before the client or the store had the receipt, it waits 10 seconds

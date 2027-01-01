@@ -719,9 +719,7 @@ func (r *Router) StopDeliveries() {
 // RecoverDeliveries ends what was in progress when the gateway stopped without
 // StopDeliveries, and queues again what was not sent yet. If the result was
 // known it is reported, possibly for the second time. The outcome of any other
-// message that a delivery policy sent is unknown. Other pools do not record
-// that a message was sent: it is sent again, as after a submit without an
-// answer. A message whose receipt was on its way gets one a little later
+// message that was sent is unknown. A message whose receipt was on its way gets one a little later
 // (lost_receipts.go). Call it before the first message can arrive.
 func (r *Router) RecoverDeliveries() error {
 	r.webhooks.resume()
