@@ -31,6 +31,7 @@ type hop struct {
 	taken    map[string]int // destination -> submits it did not refuse
 	refused  int
 	binds    int
+	receipts int // not confirmed yet
 }
 
 type heldSubmit struct {
@@ -86,6 +87,8 @@ func (h *hop) handle(c net.Conn, cmd, seq uint32, body []byte) {
 		h.write(smpp.CmdBindTransceiverResp, 0, seq, []byte("hop\x00"))
 	case smpp.CmdEnquireLink:
 		h.write(smpp.CmdEnquireLinkResp, 0, seq, nil)
+	case smpp.CmdDeliverSMResp:
+		h.receipts--
 	case smpp.CmdSubmitSM:
 		if h.stopping {
 			h.refused++
@@ -111,9 +114,33 @@ func (h *hop) write(cmd, status, seq uint32, body []byte) {
 
 // deliver answers a submit with success and sends its receipt.
 func (h *hop) deliver(m heldSubmit) {
-	id := fmt.Sprint(h.ln.Addr().(*net.TCPAddr).Port, "-", m.dst)
-	h.write(smpp.CmdSubmitSMResp, 0, m.seq, append([]byte(id), 0))
-	h.write(smpp.CmdDeliverSM, 0, 1<<20+m.seq, receipt(m.dst, m.src, id, "DELIVRD", nil))
+	h.answer(m)
+	h.receipt(m)
+}
+
+func (h *hop) id(m heldSubmit) string { return fmt.Sprint(h.ln.Addr().(*net.TCPAddr).Port, "-", m.dst) }
+
+func (h *hop) answer(m heldSubmit) {
+	h.write(smpp.CmdSubmitSMResp, 0, m.seq, append([]byte(h.id(m)), 0))
+}
+
+func (h *hop) receipt(m heldSubmit) {
+	h.receipts++
+	h.write(smpp.CmdDeliverSM, 0, 1<<20+m.seq, receipt(m.dst, m.src, h.id(m), "DELIVRD", nil))
+}
+
+// unbind waits until every receipt is confirmed, as a gateway that stops does.
+func (h *hop) unbind() {
+	for {
+		h.mu.Lock()
+		if h.receipts == 0 {
+			h.write(smpp.CmdUnbind, 0, 1, nil)
+			h.mu.Unlock()
+			return
+		}
+		h.mu.Unlock()
+		time.Sleep(time.Millisecond)
+	}
 }
 
 func (h *hop) holding() int { h.mu.Lock(); defer h.mu.Unlock(); return len(h.held) }
@@ -136,24 +163,33 @@ func (h *hop) cutOff() {
 	h.cut = true
 }
 
-// stop delivers what it has, refuses what comes during the next refusing, and
-// unbinds.
-func (h *hop) stop(refusing time.Duration) {
+// stopRefusing delivers what it has, refuses what comes meanwhile, and unbinds.
+func (h *hop) stopRefusing() {
 	_ = h.ln.Close()
 	h.mu.Lock()
 	h.stopping = true
-	if refusing == 0 {
-		h.write(smpp.CmdUnbind, 0, 1, nil) // crosses what is being sent
-	}
 	for _, m := range h.held {
 		h.deliver(m)
 	}
 	h.mu.Unlock()
-	if refusing > 0 {
-		time.Sleep(refusing)
-		h.mu.Lock()
-		h.write(smpp.CmdUnbind, 0, 1, nil)
-		h.mu.Unlock()
+	time.Sleep(500 * time.Millisecond)
+	h.unbind()
+}
+
+// stopAtOnce unbinds while its window is still full and then answers what it
+// has: the receipts come first, so that they are confirmed before the unbind.
+func (h *hop) stopAtOnce() {
+	_ = h.ln.Close()
+	h.mu.Lock()
+	for _, m := range h.held {
+		h.receipt(m)
+	}
+	h.mu.Unlock()
+	h.unbind()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, m := range h.held {
+		h.answer(m)
 	}
 }
 
@@ -190,8 +226,8 @@ func TestNextHopGoes(t *testing.T) {
 	}{
 		"killed":                        {(*hop).kill, window, false},
 		"network cut":                   {(*hop).cutOff, window, false},
-		"planned stop":                  {func(h *hop) { h.stop(500 * time.Millisecond) }, 0, true},
-		"planned stop, unbinds at once": {func(h *hop) { h.stop(0) }, 0, false},
+		"planned stop":                  {(*hop).stopRefusing, 0, true},
+		"planned stop, unbinds at once": {(*hop).stopAtOnce, 0, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			lost, other := startHop(t, true), startHop(t, false)
@@ -218,6 +254,15 @@ func TestNextHopGoes(t *testing.T) {
 
 			receipts := g.collect(messages, 15*time.Second)
 			if len(receipts) != messages {
+				lost.mu.Lock()
+				defer lost.mu.Unlock()
+				other.mu.Lock()
+				defer other.mu.Unlock()
+				for id, dst := range dests {
+					if receipts[id] == nil {
+						t.Logf("no receipt for %s: %d times to the lost gateway, %d to the other", dst, lost.taken[dst], other.taken[dst])
+					}
+				}
 				t.Fatalf("%d receipts, want %d", len(receipts), messages)
 			}
 			time.Sleep(200 * time.Millisecond) // a second copy would come now
