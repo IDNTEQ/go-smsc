@@ -23,6 +23,7 @@ import (
 
 	"github.com/idnteq/go-smsc/gateway"
 	"github.com/idnteq/go-smsc/internal/pgtest"
+	"github.com/idnteq/go-smsc/internal/testport"
 	"github.com/idnteq/go-smsc/mocksmsc"
 	"github.com/idnteq/go-smsc/smpp"
 )
@@ -65,12 +66,7 @@ func openStore(t *testing.T, url string) *gateway.MessageStore {
 
 func freeAddr(t *testing.T) string {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = ln.Close() }()
-	return ln.Addr().String()
+	return fmt.Sprintf("127.0.0.1:%d", testport.Free(t))
 }
 
 // startGateway runs the gateway until the test ends or stop is called.

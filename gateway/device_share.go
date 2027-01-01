@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -169,11 +168,15 @@ func withLease(all map[string][]lease, name string, list []lease) map[string][]l
 		out[k] = l
 	}
 	out[name] = list
+	if len(list) == 0 { // as the database has it: no row, no entry
+		delete(out, name)
+	}
 	return out
 }
 
 // passOnDevice ends the session of a device that another instance has: its
-// connection is closed (4409), and what was not sent goes to the other.
+// connection is closed (4409), and what was not sent goes to the other. A
+// message that nobody stores cannot go there, it ends with the session.
 func (g *DeviceGateway) passOnDevice(id string, v *view) {
 	owner, elsewhere := otherOwner(g.store.store, v, id)
 	if !elsewhere {
@@ -187,9 +190,16 @@ func (g *DeviceGateway) passOnDevice(id string, v *view) {
 	}
 	c := s.conn
 	s.conn = nil
-	move := slices.Clone(s.queue)
-	s.queue = nil
-	if e := s.inflight; e != nil && !e.onWire { // markMT passes it on
+	var move, end []*mtEntry
+	for _, e := range s.queue {
+		if e.keeper != nil {
+			move = append(move, e)
+		} else {
+			end = append(end, e)
+		}
+	}
+	s.queue = end
+	if e := s.inflight; e != nil && !e.onWire && e.keeper != nil { // markMT passes it on
 		e.moved = owner
 		s.inflight = nil
 	}

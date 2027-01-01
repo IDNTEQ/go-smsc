@@ -38,8 +38,12 @@ func TestInstances_Devices(t *testing.T) {
 	}
 
 	// Two messages wait for the device at one instance, and it connects to the other.
+	// A third one is from a program that uses the library and does not store it.
 	first, second := a.submit(devMSISDN), a.submit(devMSISDN)
-	waitUntil(t, "the messages to wait", func() bool { return a.gw.State(a.dev.ID).Queued == 2 })
+	if r, err := a.gw.Submitter().SubmitRaw(submitBody("1", 1, 1, devMSISDN, 0, 0x7f, 0xf6, 1, []byte("x"))); err != nil || r.Error != nil {
+		t.Fatalf("%v, %v", r, err)
+	}
+	waitUntil(t, "the messages to wait", func() bool { return a.gw.State(a.dev.ID).Queued == 3 })
 	atB, _ := b.connect(nil)
 	m1 := atB.expect("sms.mt")
 	atB.send(map[string]any{"type": "sms.mt.result", "re": m1["id"], "outcome": "rp-ack"})
@@ -95,6 +99,17 @@ func TestInstances_RevokeDevice(t *testing.T) {
 		t.Errorf("close %d, want 4410", code)
 	}
 	waitUntil(t, "no lease left", func() bool { return countRows(t, a.store, "leases WHERE name LIKE 'device:%'") == 0 })
+}
+
+// A device whose lease is gone has no entry, which look relies on.
+func TestWithLease(t *testing.T) {
+	all := withLease(nil, "device:x", []lease{{owner: 1}})
+	if len(all["device:x"]) != 1 {
+		t.Errorf("%v", all)
+	}
+	if all = withLease(all, "device:x", nil); len(all) != 0 {
+		t.Errorf("%v after the lease has gone", all)
+	}
 }
 
 // The device connects to another instance while its message, which could not be
