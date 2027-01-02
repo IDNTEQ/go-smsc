@@ -75,10 +75,7 @@ type Router struct {
 	moRoutes        *MORouteTable
 	routeConfig     *RouteConfigStore
 	devices         *DeviceGateway
-	msisdnAffinity  *ShardMap[string] // MSISDN → northbound connID
-	clientsKnown    atomic.Bool       // msisdnAffinity has the last client of each number in it (trustClients)
-	clientsMu       sync.Mutex
-	clientsSince    int32                   // the last instance that had started then
+	clients         *ShardMap[string]       // MSISDN → client that sent to it last, without a store
 	smscCorrelation *ShardMap[*correlation] // downstream smscMsgID → correlation
 	gwCorrelation   *ShardMap[*correlation] // gwMsgID → correlation (for cleanup)
 	store           *MessageStore
@@ -147,7 +144,7 @@ func NewRouter(store *MessageStore, metrics *Metrics, cfg Config, logger *zap.Lo
 	}
 
 	r := &Router{
-		msisdnAffinity:    NewShardMap[string](),
+		clients:           NewShardMap[string](),
 		smscCorrelation:   NewShardMap[*correlation](),
 		gwCorrelation:     NewShardMap[*correlation](),
 		mtRoutes:          NewMTRouteTable(),
@@ -429,9 +426,8 @@ func (r *Router) handleSubmit(c *Connection, connID string, seqNum uint32, body 
 		c.RecordSubmit()
 	}
 
-	// Update MSISDN → connID affinity.
-	if destAddr != "" {
-		r.noteClientOf(destAddr, connID)
+	if r.store == nil && destAddr != "" {
+		r.clients.Set(destAddr, connID)
 	}
 
 	// What is acknowledged must survive a crash, so it is stored first.
@@ -795,7 +791,10 @@ func (r *Router) handleMO(d *smpp.Deliver, start time.Time, wait time.Duration) 
 
 	// Existing MSISDN affinity fallback.
 	r.metrics.RouteResolutions.WithLabelValues("mo", "fallback").Inc()
-	connID := r.clientOf(sourceAddr) // none: any engine
+	connID, err := r.clientOf(sourceAddr) // none: any engine
+	if err != nil {
+		return false, fmt.Errorf("%w: %w", errNotKept, err) // the SMSC keeps it
+	}
 	return r.sendMO(connID, "true", d, start, wait)
 }
 
@@ -826,7 +825,6 @@ func (r *Router) RunMetricsUpdater(ctx context.Context) {
 	for {
 		select {
 		case <-ticker.C:
-			r.metrics.AffinityTableSize.Set(float64(r.msisdnAffinity.Len()))
 			r.metrics.CorrelationTableSize.Set(float64(r.smscCorrelation.Len()))
 			if r.store != nil {
 				up := 0.0
@@ -895,9 +893,6 @@ func (r *Router) CleanupCorrelations(ctx context.Context, maxAge time.Duration) 
 		}
 	}
 }
-
-// AffinitySize returns the number of MSISDN affinity entries.
-func (r *Router) AffinitySize() int { return r.msisdnAffinity.Len() }
 
 // CorrelationSize returns the number of pending SMSC correlations.
 func (r *Router) CorrelationSize() int { return r.smscCorrelation.Len() }

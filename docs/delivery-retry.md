@@ -185,8 +185,8 @@ the gateway stopped or crashed between the two, or before the client or the stor
 after the restart for the pool's own receipt. Then the client gets one from the gateway: `DELIVRD`, as the pool had answered,
 with the time of that answer as `done date`. It has no vendor parameters such as an OTA proof of receipt. A receipt that comes
 later still is dropped, and the message is not sent again. Its `reason` says that the gateway made the receipt. After a crash in the
-moment in which a receipt was being handed over, the client can get a second one for the same message id. If a pool sends
-no receipts at all, this concerns only the messages of the last two minutes before the stop.
+moment in which a receipt was being handed over, the client can get a second one for the same message id, which can say `UNKNOWN`. The
+first one counts. If a pool sends no receipts at all, this concerns only the messages of the last two minutes before the stop.
 
 Other pools are SMSCs: they keep a receipt that the gateway did not confirm and send it again, and it can come hours
 later. The gateway knows the message for `GW_MESSAGE_TTL_HOURS` (24) and sends no receipt of its own. SMPP has no time limit for receipts.

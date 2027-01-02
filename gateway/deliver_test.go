@@ -230,8 +230,7 @@ func TestSlowClient(t *testing.T) {
 // client, as it would when its own is away.
 func TestMOWaitsForItsClient(t *testing.T) {
 	g := startNorth(t, answerWait, "a:pw", "b:pw")
-	g.router.noteClientOf("4917", "a")
-	waitUntil(t, "the client of the number", func() bool { return g.router.clientOf("4917") == "a" })
+	acceptFrom(t, g.store, "a", "4917")
 	g.bind("a")
 	b := g.bind("b").thaw(0)
 	for i := range 2 * sessionWindow {

@@ -47,9 +47,6 @@ func newTestMetrics() *Metrics {
 		MOTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "test_smscgw_mo_total",
 		}, []string{"routed"}),
-		AffinityTableSize: prometheus.NewGauge(prometheus.GaugeOpts{
-			Name: "test_smscgw_affinity_table_size",
-		}),
 		CorrelationTableSize: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "test_smscgw_correlation_table_size",
 		}),

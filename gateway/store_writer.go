@@ -56,7 +56,6 @@ const (
 	changeKeep                        // a receipt or MO that waits for its client (deliver)
 	changeLetGo                       // the client did not take it: any instance can try it
 	changeKept                        // the client has it
-	changeClientOf                    // a client sent to a number (number, account)
 	changeHTTP                        // a callback that waits (http), new or for its next attempt
 	changeHTTPDone                    // the target has it, or it is given up
 	changeCallback                    // the state of a callback in the log (log)
@@ -74,19 +73,18 @@ type ended struct {
 
 // change is one change of a message. Which fields count depends on kind.
 type change struct {
-	kind            changeKind
-	id              msgUUID
-	p               *PendingSubmit
-	at              time.Time
-	cost            float64
-	end             *ended
-	log             *MessageLogEntry
-	deliver         *storedDeliver
-	http            *queuedCallback
-	number, account string
-	again           bool   // it may have been written already
-	mine            bool   // changeKeep: a session here has it
-	note            string // for the other instances, when it is committed
+	kind    changeKind
+	id      msgUUID
+	p       *PendingSubmit
+	at      time.Time
+	cost    float64
+	end     *ended
+	log     *MessageLogEntry
+	deliver *storedDeliver
+	http    *queuedCallback
+	again   bool   // it may have been written already
+	mine    bool   // changeKeep: a session here has it
+	note    string // for the other instances, when it is committed
 
 	// done gets the result; it must not wait for anything. Nil: nobody wants it.
 	done func(error)
@@ -499,7 +497,9 @@ const (
 		SELECT k, a, mo, at, m, s, d, e, b, CASE WHEN mine THEN $11::int END
 		FROM unnest($1::text[], $2::text[], $3::boolean[], $4::timestamptz[], $5::text[], $6::text[], $7::text[], $8::smallint[], $9::bytea[], $10::boolean[]) AS u(k, a, mo, at, m, s, d, e, b, mine)
 		ON CONFLICT DO NOTHING`
-	sqlClientOf = `INSERT INTO number_clients AS n (msisdn, account) SELECT * FROM unnest($1::text[], $2::text[])
+	// Most numbers have their client already, and are only read.
+	sqlClientOf = `INSERT INTO number_clients AS n (msisdn, account) SELECT * FROM unnest($1::text[], $2::text[]) AS u(msisdn, account)
+		WHERE NOT EXISTS (SELECT FROM number_clients o WHERE o.msisdn = u.msisdn AND o.account = u.account)
 		ON CONFLICT (msisdn) DO UPDATE SET account = excluded.account WHERE n.account <> excluded.account`
 	sqlLetGo = `UPDATE to_clients SET owner = NULL WHERE key = ANY($1::text[]) AND owner = $2`
 	sqlKept  = `DELETE FROM to_clients WHERE key = ANY($1::text[]) RETURNING key`
@@ -538,6 +538,7 @@ func (w *writer) queue(b *pgx.Batch, kind changeKind, cs []*change) error {
 			bodies[i] = bytesOf(p.RawBody)
 		}
 		b.Queue(sqlAccept, w.owner, c.ids, c.text[0], c.text[1], c.text[2], c.text[3], c.text[4], c.text[5], bodies)
+		w.queueClients(b, cs)
 	case changeDiscard:
 		b.Queue(sqlDiscard, ids(), w.owner)
 	case changeUnsent:
@@ -632,17 +633,6 @@ func (w *writer) queue(b *pgx.Batch, kind changeKind, cs []*change) error {
 			keys[i] = x.deliver.key
 		}
 		b.Queue(sqlLetGo, keys, w.owner)
-	case changeClientOf:
-		last := map[string]string{}
-		for _, x := range cs {
-			last[x.number] = x.account
-		}
-		numbers := slices.Sorted(maps.Keys(last)) // two instances lock them in the same order
-		accounts := make([]string, len(numbers))
-		for i, n := range numbers {
-			accounts[i] = last[n]
-		}
-		b.Queue(sqlClientOf, numbers, accounts)
 	case changeKept:
 		keys := make([]string, len(cs))
 		for i, x := range cs {
@@ -694,4 +684,28 @@ func (w *writer) queue(b *pgx.Batch, kind changeKind, cs []*change) error {
 		b.Queue(sqlCallback, c.ids, c.text[0], c.text[1], since)
 	}
 	return nil
+}
+
+// queueClients stores the client of each number that new messages go to, in the
+// transaction that accepts them: an MO that follows one finds it.
+func (w *writer) queueClients(b *pgx.Batch, accepted []*change) {
+	last := map[string]*change{} // the changes come from several shards, so not in order
+	for _, x := range accepted {
+		if x.p.MSISDN == "" || x.p.ConnID == restAccount { // the REST API gets no MO
+			continue
+		}
+		n := pgText(x.p.MSISDN)
+		if o := last[n]; o == nil || x.p.EnqueuedAt.After(o.p.EnqueuedAt) {
+			last[n] = x
+		}
+	}
+	if len(last) == 0 {
+		return
+	}
+	numbers := slices.Sorted(maps.Keys(last)) // all transactions lock them in the same order
+	accounts := make([]string, len(numbers))
+	for i, n := range numbers {
+		accounts[i] = pgText(last[n].p.ConnID)
+	}
+	b.Queue(sqlClientOf, numbers, accounts)
 }
